@@ -30,8 +30,6 @@ pub(crate) struct Version {
     git_sha: &'static str,
     /// The controller crate's version.
     version: &'static str,
-    /// Whether the autoresearch lane is running: built in and switched on.
-    autoresearch: bool,
 }
 
 /// `GET /api/version` — the commit this controller is running.
@@ -48,7 +46,6 @@ pub(crate) async fn version() -> Json<Version> {
     Json(Version {
         git_sha: env!("CRUCIBLE_GIT_SHA"),
         version: env!("CARGO_PKG_VERSION"),
-        autoresearch: false,
     })
 }
 
@@ -72,11 +69,9 @@ pub(crate) struct Whoami {
     /// The teams the caller reaches in their own right, with the role held and how: every team
     /// they may act as, whichever one this request acts as.
     teams: Vec<crate::authz::api::TeamMembershipDto>,
-    /// The team this request acts as (RFC-0003 C-ACT-AS). `role`, `admin` and `entitlements`
-    /// answer for it while set.
+    /// The team this request acts as (RFC-0003 C-ACT-AS). `role` and `admin` answer for it while
+    /// set.
     acting_as: Option<crate::authz::model::TeamSlug>,
-    /// The lanes the subject may see and use.
-    entitlements: Vec<crate::authz::entitlement::Entitlement>,
     /// What this deployment has switched on.
     features: Features,
     /// Set while a platform administrator's session views as this user.
@@ -123,7 +118,6 @@ pub(crate) async fn whoami(
         proves_groups: caller.path.carries_groups(),
         teams,
         acting_as: caller.acting_as.as_ref().map(|acting| acting.team.clone()),
-        entitlements: crate::authz::entitlement::of(&state, &caller),
         features: Features {
             agent_tools: state.agent_tools,
             identities: state.identities,

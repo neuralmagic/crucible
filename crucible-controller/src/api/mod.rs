@@ -438,7 +438,6 @@ pub(crate) mod tests;
         crate::authz::impersonation::StartImpersonationBody,
         crate::authz::explain::ExplanationDto,
         crate::identity::session::Impersonation,
-        crate::authz::entitlement::Entitlement,
         crate::authz::api::TeamDto,
         crate::authz::api::MemberDto,
         crate::authz::api::MemberBody,

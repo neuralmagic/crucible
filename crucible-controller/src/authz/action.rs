@@ -30,8 +30,6 @@ pub enum ResourceType {
     UserPrefs,
     PolicySet,
     Team,
-    /// The autoresearch lane as a whole: `autoresearch:access` is the entitlement to see and use it.
-    Autoresearch,
 }
 
 wire_enum!(ResourceType, "resource type", both, {
@@ -53,11 +51,10 @@ wire_enum!(ResourceType, "resource type", both, {
     ResourceType::UserPrefs => "user_prefs",
     ResourceType::PolicySet => "policy_set",
     ResourceType::Team => "team",
-    ResourceType::Autoresearch => "autoresearch",
 });
 
 impl ResourceType {
-    pub const ALL: [ResourceType; 19] = [
+    pub const ALL: [ResourceType; 18] = [
         ResourceType::Platform,
         ResourceType::Issue,
         ResourceType::Repo,
@@ -76,7 +73,6 @@ impl ResourceType {
         ResourceType::UserPrefs,
         ResourceType::PolicySet,
         ResourceType::Team,
-        ResourceType::Autoresearch,
     ];
 
     /// The Cedar entity type name for the resource.
@@ -100,16 +96,11 @@ impl ResourceType {
             ResourceType::UserPrefs => "UserPrefs",
             ResourceType::PolicySet => "PolicySet",
             ResourceType::Team => "Team",
-            ResourceType::Autoresearch => "Autoresearch",
         }
     }
 
-    /// The verbs the type defines: the six every type has, then the RFC's per-type additions. A
-    /// lane is not a record anyone creates or edits; its only verb is `access`.
+    /// The verbs the type defines: the six every type has, then the RFC's per-type additions.
     pub fn verbs(self) -> Vec<Verb> {
-        if self == ResourceType::Autoresearch {
-            return vec![Verb::Access];
-        }
         let mut verbs = vec![
             Verb::Read,
             Verb::Create,
@@ -160,7 +151,6 @@ pub enum Verb {
     Activate,
     ManageMembers,
     Impersonate,
-    Access,
     Use,
     Attach,
 }
@@ -181,7 +171,6 @@ wire_enum!(Verb, "action verb", both, {
     Verb::Activate => "activate",
     Verb::ManageMembers => "manage-members",
     Verb::Impersonate => "impersonate",
-    Verb::Access => "access",
     Verb::Use => "use",
     Verb::Attach => "attach",
 });
@@ -260,10 +249,7 @@ mod tests {
 
     #[test]
     fn every_type_defines_the_six_base_verbs_and_the_rfc_extras() {
-        for resource in ResourceType::ALL
-            .into_iter()
-            .filter(|r| *r != ResourceType::Autoresearch)
-        {
+        for resource in ResourceType::ALL {
             for verb in [
                 Verb::Read,
                 Verb::Create,
@@ -291,8 +277,6 @@ mod tests {
         assert!(ResourceType::Platform.defines(Verb::Impersonate));
         assert!(!ResourceType::Team.defines(Verb::Impersonate));
         assert!(!ResourceType::Secret.defines(Verb::Launch));
-        assert_eq!(ResourceType::Autoresearch.verbs(), vec![Verb::Access]);
-        assert!(!ResourceType::Playbook.defines(Verb::Access));
     }
 
     #[test]

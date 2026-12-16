@@ -1027,19 +1027,10 @@ static AGENT_TOOL_BINDINGS: &[Binding] = &[
 
 /// Every binding this build serves.
 pub fn bindings() -> impl Iterator<Item = &'static Binding> {
-    let core = BINDINGS
+    BINDINGS
         .iter()
         .chain(IDENTITY_BINDINGS)
-        .chain(AGENT_TOOL_BINDINGS);
-    core
-}
-
-/// Whether `binding` belongs to the autoresearch lane, which only an entitled caller may reach.
-fn in_autoresearch_lane(binding: &Binding) -> bool {
-    {
-        let _ = binding;
-        false
-    }
+        .chain(AGENT_TOOL_BINDINGS)
 }
 
 /// The binding for a served method and matched path template.
@@ -1066,9 +1057,8 @@ pub async fn enforce(State(state): State<ApiState>, req: Request, next: Next) ->
         )
             .into_response();
     };
-    let lane = in_autoresearch_lane(binding);
     let acting = req.headers().contains_key(crate::authz::ACT_AS_HEADER);
-    if binding.resolver == Resolver::Route && !lane && !acting {
+    if binding.resolver == Resolver::Route && !acting {
         return next.run(req).await;
     }
     let (mut parts, body) = req.into_parts();
@@ -1076,13 +1066,6 @@ pub async fn enforce(State(state): State<ApiState>, req: Request, next: Next) ->
         Ok(caller) => caller,
         Err(refusal) => return refusal,
     };
-    if lane && !crate::authz::entitlement::autoresearch(&state, &caller) {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(ErrorBody::new(format!("no route {method} {matched}"))),
-        )
-            .into_response();
-    }
     if binding.resolver == Resolver::Route {
         return next.run(Request::from_parts(parts, body)).await;
     }

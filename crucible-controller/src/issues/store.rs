@@ -474,25 +474,6 @@ pub(crate) async fn set_priority(
     Ok(res.rows_affected() >= 1)
 }
 
-/// Record the approval PR opened for a pack (the approval gate's evidence pointer). The
-/// approval watch later stamps `approved_by`/`approved_at` on the same row.
-#[tracing::instrument(name = "db.set_scope_approval_pr", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub async fn set_scope_approval_pr(
-    ex: impl PgExecutor<'_>,
-    scope_id: i64,
-    pr_url: &str,
-) -> Result<()> {
-    sqlx::query!(
-        "UPDATE scopes SET approval_pr = $1 WHERE id = $2",
-        pr_url,
-        scope_id,
-    )
-    .execute(ex)
-    .await
-    .context("set_scope_approval_pr")?;
-    Ok(())
-}
-
 /// Count scope turns ledgered on a UTC day (`YYYY-MM-DD`) — the `max_scopes_per_day` cap. Every
 /// scope appends one `kind = 'scope'` ledger row, so the cap is a COUNT over the ledger.
 #[tracing::instrument(name = "db.count_scopes_on_day", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", day = %day), err)]

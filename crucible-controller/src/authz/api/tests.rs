@@ -1684,7 +1684,7 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
     let explain = |who: &str, login: &str| {
         as_user(
             "GET",
-            &format!("/api/authz/explain?login={login}&action=autoresearch:access"),
+            &format!("/api/authz/explain?login={login}&action=policy_set:activate"),
             Some(who),
             &[],
             None,
@@ -1694,8 +1694,8 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
     let (status, body) = call(&app, explain("root", "Bob")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["login"], "bob");
-    assert_eq!(body["action"], "autoresearch:access");
-    assert_eq!(body["resource"], "autoresearch");
+    assert_eq!(body["action"], "policy_set:activate");
+    assert_eq!(body["resource"], "policy_set");
     assert_eq!(body["owner"], "team:platform-administrators");
     assert_eq!(body["allowed"], false);
     assert_eq!(body["rules"], json!([]));
@@ -1705,7 +1705,7 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
     let default_digest = body["policy"].as_str().expect("policy").to_string();
 
     let text = format!(
-        "{}\n@id(\"mlr-autoresearch\")\npermit(principal, action == Action::\"autoresearch:access\", resource)\nwhen {{ principal.hasTag(\"group:/groups/mlr\") }};\n",
+        "{}\n@id(\"mlr-activate\")\npermit(principal, action == Action::\"policy_set:activate\", resource)\nwhen {{ principal.hasTag(\"group:/groups/mlr\") }};\n",
         crate::authz::policy::DEFAULT_POLICY
     );
     let (status, body) = call(
@@ -1742,7 +1742,7 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
     let (status, body) = call(&app, explain("root", "bob")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["allowed"], true);
-    assert_eq!(body["rules"], json!(["mlr-autoresearch"]));
+    assert_eq!(body["rules"], json!(["mlr-activate"]));
     assert_eq!(body["policy"], digest.as_str());
 
     for refused in ["op", "bob", "zed"] {
@@ -1755,7 +1755,7 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
         &app,
         as_user(
             "GET",
-            "/api/authz/explain?login=bob&action=autoresearch:fly",
+            "/api/authz/explain?login=bob&action=policy_set:fly",
             Some("root"),
             &[],
             None,

@@ -51,7 +51,7 @@ pub mod testing;
 mod wire_enum;
 
 pub use client::{Db, MAINTENANCE_ADVISORY_LOCK, connect, sibling_db_url, try_maintenance_lock};
-pub use config::{ControllerCfg, GroundedExecutor, PlaybookExecutor, Profile, ScopeExecutor};
+pub use config::{ControllerCfg, PlaybookExecutor, Profile};
 pub use daemon::overrides::{OverrideStore, QueueOverrideSink};
 pub use daemon::overrides_store::{ConfigStore, KubeConfigMapApi};
 pub use daemon::queue::{IssueKey, Override, QueueConfig, WorkQueue};

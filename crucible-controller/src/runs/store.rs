@@ -46,19 +46,6 @@ pub(crate) async fn set_run_image(
     Ok(())
 }
 
-/// Every run launched from one scope, oldest first.
-#[tracing::instrument(name = "db.list_runs_for_scope", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", scope = scope), err)]
-pub async fn list_runs_for_scope(ex: impl PgExecutor<'_>, scope: i64) -> Result<Vec<Run>> {
-    let sql = const_format::formatcp!(
-        "SELECT {RUN_COLS} FROM runs WHERE scope = $1 ORDER BY created_at, seq"
-    );
-    sqlx::query_as::<_, Run>(sql)
-        .bind(scope)
-        .fetch_all(ex)
-        .await
-        .context("list_runs_for_scope")
-}
-
 /// Fetch one run by id, or `None` if untracked.
 #[tracing::instrument(name = "db.get_run", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
 pub(crate) async fn get_run(ex: impl PgExecutor<'_>, run_id: &str) -> Result<Option<Run>> {

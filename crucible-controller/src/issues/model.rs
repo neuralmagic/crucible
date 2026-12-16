@@ -1,6 +1,6 @@
 //! The issue slice's row and query types.
 
-use crate::model::{ParkedBy, SortDir, Status};
+use crate::model::{ParkedBy, Status};
 use crate::wire_enum::wire_enum;
 
 use anyhow::{Context, Result};
@@ -250,20 +250,6 @@ pub struct NewIssue {
     pub upstream_updated_at: Option<String>,
 }
 
-/// One `issue_comments` row: the local mirror of one upstream GitHub comment (migration 0011).
-/// `id` is GitHub's comment id (the upsert key); a discovery sweep replaces an issue's whole set,
-/// deleting rows whose comment vanished upstream.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IssueComment {
-    pub(crate) id: i64,
-    pub(crate) issue_key: String,
-    /// The comment author's login, or `None` for a deleted account (GitHub omits `user`).
-    pub(crate) author: Option<String>,
-    pub(crate) created_at: String,
-    pub(crate) updated_at: String,
-    pub(crate) body: String,
-}
-
 /// One `scopes` row: the frozen pack an issue produced, its check outcome, and the approval-gate
 /// state. `approved_at` being set is the approval signal reconcile waits on
 /// before it launches a run; the approval watch is what sets it.
@@ -335,29 +321,6 @@ pub struct NewScope {
     pub check_outcome: Option<String>,
 }
 
-/// One `scope_reports` row read back; the latest per issue is what
-/// `GET /api/issues/{key}/scope-report` serves.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScopeReportRow {
-    pub(crate) id: i64,
-    pub(crate) issue_key: String,
-    pub(crate) pod_name: Option<String>,
-    pub(crate) survived: bool,
-    pub(crate) report_json: String,
-    pub(crate) created_at: String,
-}
-
-/// One `scope_transcripts` row read back; the latest per issue is what
-/// `GET /api/issues/{key}/scope-transcript` serves (decompressed).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScopeTranscriptRow {
-    pub(crate) id: i64,
-    pub(crate) scope_report_id: i64,
-    pub(crate) issue_key: String,
-    pub(crate) transcript_gz: Vec<u8>,
-    pub(crate) created_at: String,
-}
-
 /// The columns the issues table can be sorted by (the `/`  and `/api/issues` `sort=` param).
 /// A closed enum, not a raw string, so [`crate::issues::store::list_issues_filtered`] can whitelist
 /// the ORDER BY column instead of interpolating user input into SQL.
@@ -391,31 +354,6 @@ pub enum IssueKind {
 
 impl IssueKind {}
 
-/// The `status=`/`tier=`/`repo=` filter set + `sort=`/`dir=` — shared by the `/` UI page and
-/// `GET /api/issues` so both call the same [`crate::issues::store::list_issues_filtered`].
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct IssueQuery {
-    pub(crate) status: Option<Status>,
-    pub(crate) tier: Option<String>,
-    /// Keep rows with this ranker affinity verdict (`perf` | `perf-adjacent` | `unrelated`).
-    pub(crate) affinity: Option<String>,
-    pub(crate) repo: Option<String>,
-    /// Keep rows carrying this label (exact label-name match against the stored label set).
-    pub(crate) label: Option<String>,
-    /// Keep rows of this input kind ([`IssueKind`]), matched against the stored `input_kind` tag.
-    pub(crate) kind: Option<IssueKind>,
-    /// Drop rows of this input kind. The issues board excludes `playbook` rows this way — a
-    /// launch lives on the runs rail, not the triage queue.
-    pub(crate) exclude_kind: Option<IssueKind>,
-    /// Keep rows whose upstream issue is still open / has been closed (see [`UpstreamState`]).
-    pub(crate) upstream: Option<UpstreamState>,
-    /// Keep rows with upstream activity at or after this RFC 3339 stamp; rows with no
-    /// `upstream_updated_at` (pre-backfill relics) are excluded when set.
-    pub(crate) upstream_since: Option<String>,
-    pub(crate) sort: SortKey,
-    pub(crate) dir: SortDir,
-}
-
 /// Per-repository health: issue counts by status + the poll watermark + the runtime watch state
 /// (Lane O3).
 #[derive(Debug, Clone, PartialEq)]
@@ -437,17 +375,6 @@ pub struct RepoHealth {
     /// `"env"` for the boot-time seed, else the admin login that added it via the API.
     pub(crate) added_by: Option<String>,
     /// RFC3339 UTC stamp of when the row was added/seeded.
-    pub(crate) added_at: Option<String>,
-}
-
-/// One `repos` row's watch state alone (no issue-count join) — what the pause/resume/unwatch API
-/// handlers need to decide a 404 vs the state transition.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RepoWatch {
-    pub(crate) repo: String,
-    pub(crate) watched: bool,
-    pub(crate) paused: bool,
-    pub(crate) added_by: Option<String>,
     pub(crate) added_at: Option<String>,
 }
 

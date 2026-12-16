@@ -426,18 +426,6 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
     let _telemetry = crucible_controller::telemetry::init(cfg.db_url());
     let _embedded = embedded_database(&mut cfg).await?;
 
-    // Fail loud at startup if the grounded executor is misconfigured (a missing profile/sandbox for
-    // `pod` mode), never silently per verdict — the exact failure the old env gate had.
-    cfg.validate_autoresearch()?;
-    cfg.validate_grounded()
-        .context("validating the grounded-rank executor configuration")?;
-    cfg.validate_scope()
-        .context("validating the scope executor configuration")?;
-    tracing::info!(
-        autoresearch = cfg.autoresearch_enabled(),
-        "autopilot: autoresearch lane"
-    );
-
     // One metrics registry for the process, attached to the ledger before it's cloned into the
     // reconcile wiring + the HTTP surface, so every choke point re-exports what it ingests and
     // `/metrics` renders it.

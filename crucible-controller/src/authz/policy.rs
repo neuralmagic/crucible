@@ -18,7 +18,7 @@ pub const DEFAULT_POLICY: &str = include_str!("default.cedar");
 
 /// The version of the rendered schema: bumped when the vocabulary or the entity shapes change so
 /// a stored set can be told apart from one written against an older schema.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// Why a policy set was refused (RFC-0003 C-POLICY: refused with the failing rule named).
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -566,7 +566,6 @@ mod tests {
         assert!(ids.contains(&"everyone-read-platform-providers".to_string()));
         assert!(ids.contains(&"playbook-publishers-publish".to_string()));
         assert!(ids.contains(&"everyone-launch-platform-playbooks".to_string()));
-        assert!(ids.contains(&"operators-access-autoresearch".to_string()));
         assert!(ids.contains(&"team-maintainer-approve-run".to_string()));
         assert!(ids.contains(&"runs-never-approve".to_string()));
         assert!(ids.contains(&"runs-never-attach".to_string()));
@@ -1325,9 +1324,9 @@ mod tests {
         ]
     }
 
-    /// Who the default policy set lets do what, one line per action. A platform, policy set, or
-    /// autoresearch resource is only ever owned by the platform administrators, so only the
-    /// platform cases are asked about it. An action no case reaches is listed as admin only,
+    /// Who the default policy set lets do what, one line per action. A platform or policy set
+    /// resource is only ever owned by the platform administrators, so only the platform cases are
+    /// asked about it. An action no case reaches is listed as admin only,
     /// marked unbound when no route decides it.
     fn access_matrix(engine: &Engine) -> String {
         let cases = cases();
@@ -1341,7 +1340,7 @@ mod tests {
         for action in Action::all() {
             let platform_only = matches!(
                 action.resource,
-                ResourceType::Platform | ResourceType::PolicySet | ResourceType::Autoresearch
+                ResourceType::Platform | ResourceType::PolicySet
             );
             let allowed = |case: &Case| {
                 let resource = (case.resource)(action.resource);

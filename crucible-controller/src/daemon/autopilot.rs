@@ -16,10 +16,6 @@ use anyhow::{Context, Result};
 /// Open the ledger from `cfg` and run one drain pass. The entry point `crucible-controller autopilot --once`
 /// calls (via a `block_on` in the binary).
 pub async fn run_once(cfg: &ControllerCfg) -> Result<()> {
-    cfg.validate_grounded()
-        .context("validating the grounded-rank executor configuration")?;
-    cfg.validate_scope()
-        .context("validating the scope executor configuration")?;
     let db = cfg.open_db().await.context("opening ledger")?;
     run_once_with(&db, cfg).await?;
     Ok(())

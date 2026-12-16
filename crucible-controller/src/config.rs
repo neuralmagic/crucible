@@ -31,36 +31,6 @@ pub enum GitlabToken {
     Bot,
 }
 
-/// How grounded ranking turns run. Replaces the old silent `CONTROLLER_SANDBOX_IMAGE`-presence gate
-/// (which failed closed in-cluster: env unset → `local` backend → no `claude` binary → every grounded
-/// escalation died to the text verdict). Now an explicit choice whose prerequisites are checked
-/// loudly at startup, never per-verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-#[clap(rename_all = "lowercase")]
-pub enum GroundedExecutor {
-    /// Dispatch a controller-owned WorkPod per turn (the in-cluster default; the pod carries the
-    /// podman stack + sandbox the agent turn needs).
-    Pod,
-    /// Run the turn in-process by shelling the `claude` CLI on this machine — a dev-machine mode
-    /// only (the loop/controller image has no `claude` binary).
-    Local,
-    /// Skip grounded ranking entirely; every verdict stays the cheap text-only tier.
-    Disabled,
-}
-
-/// How scope-propose turns run. Same shape as [`GroundedExecutor`]: `pod` dispatches a WorkPod,
-/// `local` shells `crucible scope` in-process, `disabled` skips the scope entirely (no autopilot
-/// scoping). `local` is the compatible default so nothing breaks for existing deployments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-#[clap(rename_all = "lowercase")]
-pub enum ScopeExecutor {
-    Pod,
-    Local,
-    Disabled,
-}
-
 /// How a playbook launch's engine runs. `pod` dispatches a controller-owned work pod, the only
 /// mode a cluster deployment has. `local` runs the engine as a supervised subprocess on the
 /// controller's own machine: a dev-machine mode, where the run spends real money through whatever
@@ -318,27 +288,6 @@ pub struct ControllerCfg {
         help = "`s3://bucket[/prefix]` for run evidence payloads (session logs, captured files, git memory, engine logs, scope packs). Unset keeps them in Postgres. Credentials, region and `AWS_ENDPOINT_URL` come from the standard AWS environment."
     )]
     pub evidence_bucket: Option<crate::runs::blob_store::objects::BucketUri>,
-    /// A repo (`owner/repo`) to watch at boot; repeatable, or comma-separated via the env var.
-    /// **Seed-only** (Lane O3): consulted exactly once, at startup, to idempotently seed a
-    /// watched row in the `repos` table (`crate::issues::repo_watch::seed_watched_repos`) — never overwriting a row an
-    /// admin already added or paused/unwatched. Discovery itself never reads this field again; it
-    /// iterates the DB's live watch-set (`Db::watched_repos`), so a repo added later via
-    /// `POST /api/repos`, or one removed from this list on a redeploy, is unaffected either way.
-    #[arg(long = "repo", env = "CONTROLLER_WATCHED_REPOS", value_delimiter = ',')]
-    pub repos: Vec<String>,
-    /// The deploy-pinned org whitelist for `POST /api/repos` (Lane O3): repeatable, or
-    /// comma-separated via the env var. Empty ⇒ locked closed — no new repo can be added via the
-    /// API regardless of caller (matching `Roles`' empty-list convention) — except a repo that was
-    /// itself env-seeded via `--repo`/`CONTROLLER_WATCHED_REPOS` above, which is exempt (it was
-    /// already operator-provisioned at deploy time). **Not** part of the Lane O2 runtime-override
-    /// set: it picks which orgs may ever have a repo admitted, the same restart-only-by-design
-    /// class as the admin list or the watched-repo seed, not a retunable cap.
-    #[arg(
-        long = "allowed-org",
-        env = "CONTROLLER_ALLOWED_ORGS",
-        value_delimiter = ','
-    )]
-    pub allowed_orgs: Vec<String>,
     /// The namespace the daemon's pod watch lists/watches — the loop namespace the launch
     /// path renders into (`deploy render --controller`'s Role grants get/list/watch there).
     #[arg(
@@ -449,33 +398,14 @@ pub struct ControllerCfg {
         default_value_t = 0
     )]
     pub rank_horizon_days: u32,
-    /// How grounded ranking turns run: `pod` (dispatch a WorkPod, the documented in-cluster
-    /// opt-in), `local` (shell `claude` in-process, dev-machine only), or `disabled` (skip
-    /// grounding — the default, so an env-less deploy boots instead of failing the startup
-    /// validation for a profile it never configured). Prerequisites for the chosen mode are
-    /// checked at startup ([`ControllerCfg::validate_grounded`]).
-    #[arg(
-        long = "grounded-executor",
-        env = "CONTROLLER_GROUNDED_EXECUTOR",
-        value_enum,
-        default_value_t = GroundedExecutor::Disabled
-    )]
-    pub grounded_executor: GroundedExecutor,
-    /// The deploy profile the WorkPod render reads (namespaces, secrets, images). Required when
-    /// `grounded_executor = pod`. Mirrors the loop launch path's `CONTROLLER_DEPLOY_PROFILE`.
+    /// The deploy profile the WorkPod render reads (namespaces, secrets, images). Mirrors the loop
+    /// launch path's `CONTROLLER_DEPLOY_PROFILE`.
     #[arg(long = "deploy-profile", env = "CONTROLLER_DEPLOY_PROFILE")]
     pub deploy_profile: Option<PathBuf>,
     /// Render pod image tags verbatim instead of resolving them to `@sha256:…` digests through the
     /// registry (an air-gapped cluster, or a test with no registry to reach).
     #[arg(long = "render-no-pin", env = "CONTROLLER_RENDER_NO_PIN")]
     pub render_no_pin: bool,
-    /// The agent sandbox image a grounded-rank WorkPod runs (carries the `claude` CLI). Required when
-    /// `grounded_executor = pod`.
-    #[arg(
-        long = "grounded-sandbox-image",
-        env = "CONTROLLER_GROUNDED_SANDBOX_IMAGE"
-    )]
-    pub grounded_sandbox_image: Option<String>,
     /// GitHub logins with admin privileges (repeatable, or comma-separated via the env var).
     /// Empty = no admins (admin endpoints 403 for everyone, locked-closed). Admins are implicitly
     /// operators too.
@@ -524,15 +454,6 @@ pub struct ControllerCfg {
     /// release namespace via the downward API.
     #[arg(long = "overrides-namespace", env = "CONTROLLER_OVERRIDES_NAMESPACE")]
     pub overrides_namespace: Option<String>,
-    /// Run the autoresearch lane: GitHub discovery, ranking, scoping, the approval gate, builds and
-    /// scored loop runs, with their routes. Off, the controller runs playbooks only. Needs a build
-    /// with the `autoresearch` feature.
-    #[arg(
-        long = "autoresearch",
-        env = "CONTROLLER_AUTORESEARCH",
-        default_value_t = false
-    )]
-    pub autoresearch: bool,
     /// The runtime override store (Lane O2), threaded in after parsing — the same `#[arg(skip)]`
     /// handle shape as `autopilot`. `None` in tests + `--once` (the effective config is then exactly
     /// the parsed defaults/env). Cloneable (an `Arc` inside), so every `cfg.clone()` shares the one
@@ -545,20 +466,6 @@ pub struct ControllerCfg {
     /// (an `Arc` inside), so every `cfg.clone()` shares the one token cache.
     #[arg(skip)]
     pub github_app: Option<crate::secrets::github_app::GithubAppTokenSource>,
-    /// How scope-propose turns run: `pod` (dispatch a WorkPod), `local` (shell `crucible scope`
-    /// in-process, the compatible default), or `disabled` (skip autopilot scoping). `local` is the
-    /// default so existing deploys keep working without config changes.
-    #[arg(
-        long = "scope-executor",
-        env = "CONTROLLER_SCOPE_EXECUTOR",
-        value_enum,
-        default_value_t = ScopeExecutor::Local
-    )]
-    pub scope_executor: ScopeExecutor,
-    /// The agent sandbox image a scope WorkPod runs. Falls back to `grounded_sandbox_image` when
-    /// unset (the same image typically carries both commands).
-    #[arg(long = "scope-sandbox-image", env = "CONTROLLER_SCOPE_SANDBOX_IMAGE")]
-    pub scope_sandbox_image: Option<String>,
     /// Publish-on-keep fork map: `owner/repo=fork_owner/fork_repo` entries, repeatable or
     /// comma-separated (e.g. `neuralmagic/relay-testbed=wren/relay-testbed`). When a dispatched
     /// loop run keeps a candidate, its kept commits open a DRAFT PR against the mapped FORK, never
@@ -571,18 +478,6 @@ pub struct ControllerCfg {
         value_delimiter = ','
     )]
     pub pr_repo_map: Vec<String>,
-    /// Install the real build backends (`forge::build::dispatch_cluster` /
-    /// `forge::github::dispatch_github`) at daemon assembly. Off by default: an env-less deploy
-    /// keeps the not-installed stub, so a pack that declares a `[build]` block parks with a clear
-    /// reason
-    /// rather than dispatching a build no one configured creds for. On requires the per-backend creds
-    /// below for the backends a pack actually uses.
-    #[arg(
-        long = "build-backends",
-        env = "CONTROLLER_BUILD_BACKENDS",
-        default_value_t = false
-    )]
-    pub build_backends: bool,
     /// Path to the registry authfile (a Docker `config.json`) the contract check reads dispatch
     /// image labels with. `image.pullSecrets` is the kubelet's, not this process's, so a private
     /// loop image needs the same credential mounted here or the label read 401s. Unset falls back
@@ -606,43 +501,6 @@ pub struct ControllerCfg {
         default_value_t = 600
     )]
     pub image_catalog_interval_secs: u64,
-    /// Path to the registry PUSH authfile (a Docker `config.json`) the cluster build backend seeds
-    /// its in-cluster push secret from, and the github backend resolves a private destination digest
-    /// with. Mounted from the deploy's `quay-authfile`-style secret. Required when a `cluster` build
-    /// dispatches; a `github-actions` build passes it to `pin_digest` only for a private dest.
-    #[arg(long = "build-push-authfile", env = "CONTROLLER_BUILD_PUSH_AUTHFILE")]
-    pub build_push_authfile: Option<PathBuf>,
-    /// The GitHub token the `github-actions` build backend dispatches + polls with
-    /// (`workflow_dispatch` needs `actions:write`). From the deploy secret env; required when a
-    /// `github-actions` build dispatches. Never read from the manifest — creds live controller-side.
-    #[arg(long = "build-github-token", env = "CONTROLLER_BUILD_GITHUB_TOKEN")]
-    pub build_github_token: Option<String>,
-    /// The git repo a `cluster` build clones its context from: forge clones `git_url@ref` and builds
-    /// the declared `containerfile` under `context`. The domain Containerfiles live in THIS repo (the
-    /// crucible repo hosting `domains/`), NOT the issue's upstream repo. Required when a `cluster`
-    /// build dispatches.
-    #[arg(
-        long = "build-context-git-url",
-        env = "CONTROLLER_BUILD_CONTEXT_GIT_URL"
-    )]
-    pub build_context_git_url: Option<String>,
-    /// The git ref a `cluster` build clones (default `main`).
-    #[arg(
-        long = "build-context-git-ref",
-        env = "CONTROLLER_BUILD_CONTEXT_GIT_REF",
-        default_value = "main"
-    )]
-    pub build_context_git_ref: String,
-    /// Path to a file holding a git token the `cluster` build's CLONE init container authenticates
-    /// with, so a PRIVATE context repo (e.g. `neuralmagic/crucible` for the self-host loop) clones.
-    /// Mounted from the deploy's git-token secret (like the push authfile); the token is read
-    /// controller-side and seeded into a per-Job secret — never the manifest, never argv. Absent ⇒
-    /// anonymous clone (public repos unchanged).
-    #[arg(
-        long = "build-context-git-token-file",
-        env = "CONTROLLER_BUILD_GIT_TOKEN_FILE"
-    )]
-    pub build_context_git_token_file: Option<PathBuf>,
     /// The Jira Cloud base URL the adopt-by-key path fetches issues from (e.g.
     /// `https://example.atlassian.net`). Controller-side only — the loop never touches Jira. All
     /// three `jira_*` fields must be set for `POST /api/jira` to work; any unset ⇒ adopt disabled.
@@ -1098,11 +956,6 @@ impl ControllerCfg {
         self.scratch_dir.as_deref().unwrap_or(&self.state_dir)
     }
 
-    /// Whether the autoresearch lane runs: built with the feature and switched on.
-    pub fn autoresearch_enabled(&self) -> bool {
-        false && self.autoresearch
-    }
-
     /// Whether `DATABASE_URL` asks the daemon to run its own Postgres.
     pub fn wants_embedded_db(&self) -> bool {
         self.db == EMBEDDED_DATABASE_URL
@@ -1114,45 +967,6 @@ impl ControllerCfg {
             bail!(
                 "DATABASE_URL=embedded, but this crucible-controller was built without the embedded-db feature"
             );
-        }
-        Ok(())
-    }
-
-    /// Refuse `CONTROLLER_AUTORESEARCH=true` on a build without the feature.
-    pub fn validate_autoresearch(&self) -> Result<()> {
-        if self.autoresearch && !false {
-            bail!(
-                "CONTROLLER_AUTORESEARCH is on, but this crucible-controller was built without the autoresearch feature"
-            );
-        }
-        Ok(())
-    }
-
-    /// Fail loudly at startup if the chosen [`GroundedExecutor`] is missing a prerequisite, so a
-    /// misconfiguration surfaces once at boot rather than silently every verdict (the exact failure
-    /// mode the old `CONTROLLER_SANDBOX_IMAGE` gate had). `pod` needs a deploy profile + a sandbox
-    /// image to render the turn pod; `local`/`disabled` need nothing.
-    pub fn validate_grounded(&self) -> Result<()> {
-        if self.grounded_executor == GroundedExecutor::Pod {
-            if self.deploy_profile.is_none() {
-                bail!(
-                    "grounded_executor = pod needs a deploy profile: set CONTROLLER_DEPLOY_PROFILE \
-                     (or --deploy-profile) to the profile the WorkPod render reads"
-                );
-            }
-            if self
-                .grounded_sandbox_image
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                bail!(
-                    "grounded_executor = pod needs a sandbox image: set \
-                     CONTROLLER_GROUNDED_SANDBOX_IMAGE (or --grounded-sandbox-image) to the agent \
-                     sandbox carrying the claude CLI"
-                );
-            }
         }
         Ok(())
     }
@@ -1300,39 +1114,6 @@ impl ControllerCfg {
                 ),
             },
         }
-    }
-
-    /// Validate the [`ScopeExecutor`] prerequisites at startup, mirroring [`validate_grounded`].
-    /// `pod` needs a deploy profile and at least one sandbox image (its own or the grounded fallback).
-    pub fn validate_scope(&self) -> Result<()> {
-        if self.scope_executor == ScopeExecutor::Pod {
-            if self.deploy_profile.is_none() {
-                bail!(
-                    "scope_executor = pod needs a deploy profile: set CONTROLLER_DEPLOY_PROFILE \
-                     (or --deploy-profile)"
-                );
-            }
-            let has_image = self
-                .scope_sandbox_image
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some()
-                || self
-                    .grounded_sandbox_image
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some();
-            if !has_image {
-                bail!(
-                    "scope_executor = pod needs a sandbox image: set \
-                     CONTROLLER_SCOPE_SANDBOX_IMAGE (or --scope-sandbox-image), or the grounded \
-                     sandbox image as a fallback"
-                );
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1539,15 +1320,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_with_defaults_and_env_style_repos() {
-        let h = crate::testing::cfg_from_args([
-            "ctl",
-            "--repo",
-            "a/b,c/d",
-            "--max-concurrent-pods",
-            "7",
-        ]);
-        assert_eq!(h.repos, vec!["a/b", "c/d"]);
+    fn cli_parses_with_defaults() {
+        let h = crate::testing::cfg_from_args(["ctl", "--max-concurrent-pods", "7"]);
         assert_eq!(h.profile.max_concurrent_pods, 7);
         // An explicit --db flag wins over the DATABASE_URL env / localhost default.
         let h2 = crate::testing::cfg_from_args(["ctl", "--db", "postgres://db.example/ledger"]);
@@ -1658,21 +1432,6 @@ mod tests {
         let c = crate::testing::cfg_from_args(["ctl", "--db", "embedded"]);
         assert!(c.wants_embedded_db());
         assert_eq!(c.validate_database().is_ok(), cfg!(feature = "embedded-db"));
-    }
-
-    #[test]
-    fn autoresearch_is_off_by_default_and_on_only_where_it_is_built() {
-        let c = crate::testing::cfg_from_args(["ctl"]);
-        assert!(!c.autoresearch_enabled());
-        c.validate_autoresearch()
-            .expect("off validates on every build");
-        let c = crate::testing::cfg_from_args(["ctl", "--autoresearch"]);
-        assert_eq!(c.autoresearch_enabled(), false);
-        assert_eq!(
-            c.validate_autoresearch().is_ok(),
-            false,
-            "switching the lane on needs a build that carries it"
-        );
     }
 
     #[test]
@@ -1793,89 +1552,6 @@ mod tests {
         crate::testing::cfg_from_args(["ctl"])
             .validate_calls_github(None)
             .expect("no token source dispatches nothing");
-    }
-
-    #[test]
-    fn grounded_executor_defaults_to_disabled_and_pod_validates_prereqs() {
-        // Default is `disabled` (an env-less deploy must boot); explicit `pod` without a
-        // profile/sandbox image fails loudly.
-        let c = crate::testing::cfg_from_args(["ctl"]);
-        assert_eq!(c.grounded_executor, GroundedExecutor::Disabled);
-        assert!(c.validate_grounded().is_ok(), "disabled needs no prereqs");
-        let c = crate::testing::cfg_from_args(["ctl", "--grounded-executor", "pod"]);
-        let err = c.validate_grounded().unwrap_err().to_string();
-        assert!(
-            err.contains("deploy profile"),
-            "names the missing prereq: {err}"
-        );
-
-        // `pod` with both prereqs validates.
-        let c = crate::testing::cfg_from_args([
-            "ctl",
-            "--deploy-profile",
-            "/etc/profile.toml",
-            "--grounded-sandbox-image",
-            "ghcr.io/example/sandbox:latest",
-        ]);
-        c.validate_grounded().expect("pod with prereqs validates");
-        assert_eq!(c.profile.grounded_rank_pod_cap, 4);
-        assert_eq!(c.profile.grounded_rank_daily_turns, 50);
-
-        // `local` and `disabled` need no prereqs.
-        for mode in ["local", "disabled"] {
-            let c = crate::testing::cfg_from_args(["ctl", "--grounded-executor", mode]);
-            c.validate_grounded()
-                .unwrap_or_else(|e| panic!("{mode} validates: {e}"));
-        }
-    }
-
-    #[test]
-    fn scope_executor_defaults_to_local_and_pod_validates_prereqs() {
-        // Default is `local` (the compatible mode, no prereqs); explicit `pod` without a
-        // profile/sandbox image fails loudly at startup, not at dispatch time.
-        let c = crate::testing::cfg_from_args(["ctl"]);
-        assert_eq!(c.scope_executor, ScopeExecutor::Local);
-        assert!(c.validate_scope().is_ok(), "local needs no prereqs");
-
-        let c = crate::testing::cfg_from_args(["ctl", "--scope-executor", "pod"]);
-        let err = c.validate_scope().unwrap_err().to_string();
-        assert!(
-            err.contains("deploy profile"),
-            "names the missing prereq: {err}"
-        );
-
-        // A profile but no image (own or grounded fallback) still fails.
-        let c = crate::testing::cfg_from_args([
-            "ctl",
-            "--scope-executor",
-            "pod",
-            "--deploy-profile",
-            "/etc/profile.toml",
-        ]);
-        let err = c.validate_scope().unwrap_err().to_string();
-        assert!(
-            err.contains("sandbox image"),
-            "names the missing image: {err}"
-        );
-
-        // `pod` validates with its own image, or with the grounded image as fallback.
-        for image_flag in ["--scope-sandbox-image", "--grounded-sandbox-image"] {
-            let c = crate::testing::cfg_from_args([
-                "ctl",
-                "--scope-executor",
-                "pod",
-                "--deploy-profile",
-                "/etc/profile.toml",
-                image_flag,
-                "ghcr.io/example/sandbox:latest",
-            ]);
-            c.validate_scope()
-                .unwrap_or_else(|e| panic!("pod with {image_flag} validates: {e}"));
-        }
-
-        // `disabled` needs no prereqs either.
-        let c = crate::testing::cfg_from_args(["ctl", "--scope-executor", "disabled"]);
-        c.validate_scope().expect("disabled validates");
     }
 
     #[test]

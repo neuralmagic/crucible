@@ -165,19 +165,13 @@ async fn seed(db: &Db) -> anyhow::Result<()> {
         Some("sha256:def456"),
     )).await?;
 
-    let scope = crucible_controller::issues::store::insert_scope(
+    crucible_controller::issues::store::insert_scope(
         db.pool(),
         &NewScope {
             issue: "llm-d/llm-d-router#102".to_string(),
             pack_digest: Some("sha256:demo".to_string()),
             check_outcome: None,
         },
-    )
-    .await?;
-    crucible_controller::issues::store::set_scope_approval_pr(
-        db.pool(),
-        scope,
-        "https://github.com/llm-d/llm-d-router/pull/900",
     )
     .await?;
 

@@ -125,18 +125,6 @@ pub(crate) async fn set_work_pod_state(
     Ok(())
 }
 
-/// A queued work pod considered for draining onto a freed slot: its reserved pod name, the issue to
-/// re-drive, and whether that issue has since PARKED (a `LEFT JOIN issues`). A parked candidate is
-/// future spend the park explicitly rejected — the drain purges it (row → `swept`) instead of
-/// re-driving. A candidate whose issue row is missing entirely reads `parked = false` (there's
-/// nothing to reject); the drain re-drives it and the reconcile pass no-ops if the key is untracked.
-#[derive(Debug, Clone, PartialEq)]
-pub struct QueuedCandidate {
-    pub(crate) pod_name: String,
-    pub(crate) issue_key: Option<String>,
-    pub(crate) parked: bool,
-}
-
 /// Delete every QUEUED work pod of an issue — the park purge. A park rejects the future spend those
 /// rows represent, so they must never later promote into a paid turn. A queued row never created a
 /// pod (only a spawn does), so there is nothing on the cluster to GC and no cost to unwind: the row

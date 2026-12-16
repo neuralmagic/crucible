@@ -253,20 +253,9 @@ fn cfg_with(state_dir: &Path, profile: Profile) -> ControllerCfg {
     ControllerCfg {
         // The build tests push to `ghcr.io/org/…`; allowlist that org so the build whitelist
         // admits them (its deny path is unit-tested in `build.rs`).
-        allowed_orgs: vec!["org".to_string()],
         profile,
         ..crate::testing::cfg_with(state_dir)
     }
-}
-
-/// Flip an already-upserted issue row's `input_kind` to `scenario` — `upsert_issue` has no
-/// `InputKind` param (Phase 1 keeps GitHub ingest untouched), so tests stamp it directly.
-async fn mark_scenario(pool: &sqlx::PgPool, key: &str) -> Result<()> {
-    sqlx::query("UPDATE issues SET input_kind = 'scenario' WHERE key = $1")
-        .bind(key)
-        .execute(pool)
-        .await?;
-    Ok(())
 }
 
 fn sample_issue(key: &str) -> NewIssue {
@@ -349,60 +338,6 @@ async fn mount_ranker_confirms(server: &wiremock::MockServer, tier: &str) {
         ),
     )
     .await;
-}
-
-/// The bypass is idempotent: a scenario re-driven mid-flight (a non-blocking pod dispatch that
-/// hasn't gone terminal yet) takes the same kind-keyed bypass again rather than falling through
-/// into the rank-horizon gate — because the branch keys on `kind.has_upstream()`, not on a
-/// one-shot stash flag that a first pass might have cleared.
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn scenario_bypass_is_idempotent_across_pod_redrives(pool: PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let (db, dir) = db_with(pool);
-    unsafe {
-        std::env::remove_var("CRUCIBLE_BIN");
-    }
-    let mut cfg = pod_scope_cfg(dir.path());
-    cfg.runtime.dispatcher = std::sync::Arc::new(StillRunningDispatcher);
-    cfg.rank_horizon_days = 7;
-
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("scenario:idem-1")).await?;
-    mark_scenario(db.pool(), "scenario:idem-1").await?;
-
-    // First drive: the bypass reaches dispatch_scope, which creates the turn pod and returns
-    // non-blocking (`Launched`) — the row stays `new`.
-    reconcile(&db, &cfg, "scenario:idem-1").await?;
-    let after_first = crate::issues::store::get_issue(db.pool(), "scenario:idem-1")
-        .await?
-        .expect("issue");
-    assert_eq!(
-        after_first.status,
-        Status::New,
-        "launched, not yet collected"
-    );
-    assert_eq!(
-        after_first.parked_by, None,
-        "not parked by the rank-horizon gate"
-    );
-
-    // Second drive: the pod is still running (never terminal), so the adopt-first pre-pass
-    // leaves it alone and reconcile_new runs again — the bypass must fire a second time, not
-    // fall through into the rank-horizon gate now that the row is being re-driven.
-    reconcile(&db, &cfg, "scenario:idem-1").await?;
-
-    let after_second = crate::issues::store::get_issue(db.pool(), "scenario:idem-1")
-        .await?
-        .expect("issue");
-    assert_eq!(
-        after_second.status,
-        Status::New,
-        "still new — the pod never went terminal"
-    );
-    assert_eq!(
-        after_second.parked_by, None,
-        "the re-drive took the bypass again, not the rank-horizon park"
-    );
-    Ok(())
 }
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
@@ -1550,112 +1485,7 @@ fn seed_checkout(state_dir: &Path, repo: &str) {
 
 // --- the pod executor arm (the WorkPod primitive driven through reconcile) ------------------
 
-fn pod_arm_cfg(state_dir: &Path) -> ControllerCfg {
-    let profile_path = crate::testing::fixtures::write_deploy_profile(state_dir);
-    let mut cfg = cfg_with(state_dir, Profile::default());
-    cfg.grounded_executor = crucible_controller::GroundedExecutor::Pod;
-    cfg.deploy_profile = Some(profile_path);
-    cfg.grounded_sandbox_image = Some("ghcr.io/example/sandbox:latest".to_string());
-    cfg
-}
-
-/// A pod-executor scope cfg: `scope_executor = pod` on top of the pod-arm profile plumbing.
-fn pod_scope_cfg(state_dir: &Path) -> ControllerCfg {
-    let mut cfg = pod_arm_cfg(state_dir);
-    cfg.scope_executor = crucible_controller::ScopeExecutor::Pod;
-    cfg
-}
-
 // --- adopt-first: orphaned turns are collected before any spend gate -------------------------
-
-/// Seed a `running` turn work-pod row — an orphan whose in-band collector died on a restart.
-async fn seed_running_turn_row(db: &Db, kind: &str, issue_key: &str, pod_name: &str) {
-    crate::runs::work_pods::insert_work_pod(
-        db.pool(),
-        &crate::runs::workpod::NewWorkPod {
-            pod_name: pod_name.to_string(),
-            kind: kind.to_string(),
-            issue_key: Some(issue_key.to_string()),
-            state: crate::runs::workpod::WorkPodState::Running,
-            cost_tag: kind.to_string(),
-            cluster: "hub".to_string(),
-        },
-    )
-    .await
-    .expect("seed running turn row");
-}
-
-/// A dispatcher whose pods are perpetually running — the peek must say "not adoptable".
-struct StillRunningDispatcher;
-
-#[async_trait::async_trait]
-impl crate::runs::workpod::PodDispatcher for StillRunningDispatcher {
-    async fn create(
-        &self,
-        _cluster: &str,
-        _ns: &str,
-        mut pod: k8s_openapi::api::core::v1::Pod,
-    ) -> Result<k8s_openapi::api::core::v1::Pod> {
-        pod.metadata.uid = Some("still-running-uid".to_string());
-        Ok(pod)
-    }
-    async fn await_terminal(
-        &self,
-        _cluster: &str,
-        _ns: &str,
-        _name: &str,
-        _timeout: std::time::Duration,
-    ) -> Result<crate::runs::workpod::TerminalState> {
-        Ok(crate::runs::workpod::TerminalState {
-            phase: crate::runs::workpod::TurnPhase::TimedOut,
-            message: None,
-        })
-    }
-    async fn logs(&self, _cluster: &str, _ns: &str, _name: &str) -> Result<String> {
-        anyhow::bail!("a still-running pod's logs must never be collected by the pre-pass")
-    }
-    async fn delete(&self, _cluster: &str, _ns: &str, _name: &str) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// The non-blocking guarantee: a STILL-RUNNING orphan is peeked and left alone — the pre-pass
-/// neither blocks the reconcile pass on it nor touches its row (the completion watch re-drives
-/// on the terminal edge).
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_first_leaves_a_still_running_turn_alone(pool: PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let (db, dir) = db_with(pool);
-    unsafe {
-        std::env::remove_var("CRUCIBLE_BIN");
-    }
-    db.ledger_append(None, "run", 200.0).await?; // gates decline, so nothing else runs either
-    let mut cfg = pod_scope_cfg(dir.path());
-    cfg.runtime.dispatcher = std::sync::Arc::new(StillRunningDispatcher);
-
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#303")).await?;
-    seed_running_turn_row(&db, "scope", "owner/repo#303", "crucible-scope-live-303").await;
-
-    let outcome = reconcile(&db, &cfg, "owner/repo#303").await;
-    outcome?;
-
-    assert_eq!(
-        crate::runs::work_pods::get_work_pod(db.pool(), "crucible-scope-live-303")
-            .await?
-            .expect("row")
-            .state,
-        crate::runs::workpod::WorkPodState::Running,
-        "a live turn is left for its terminal edge, never collected early"
-    );
-    assert_eq!(
-        crate::issues::store::get_issue(db.pool(), "owner/repo#303")
-            .await?
-            .expect("issue")
-            .status,
-        Status::New
-    );
-    Ok(())
-}
 
 // --- stale disposition + the pre-scope grounded confirmation gate ---------------------------
 
@@ -1688,9 +1518,7 @@ async fn prescope_gate_failure_defers_the_scope_turn(pool: PgPool) -> Result<()>
     let cfg = ControllerCfg {
         prescope_grounded: true,
         rank_horizon_days: 0,
-        grounded_executor: crucible_controller::GroundedExecutor::Local,
         deploy_profile: None,
-        grounded_sandbox_image: None,
         ..cfg_with(dir.path(), Profile::default())
     };
 

@@ -23,7 +23,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p crucible --bin crucible --features crucible/autoresearch \
+    cargo build --release --locked -p crucible --bin crucible \
     && cp target/release/crucible /crucible
 
 FROM ${BASE}

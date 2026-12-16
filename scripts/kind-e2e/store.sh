@@ -602,54 +602,8 @@ expect_bg X gone 404 'was deregistered while the save was being authorized'
     fail "[X] the refused schedule was stored"
 pass "[X] a schedule authorized before its playbook was deleted is refused with 404"
 
-# ---- scenario Q ----------------------------------------------------------------------------
-stop_controller
-CONTROLLER_ENV=(CONTROLLER_AUTORESEARCH=true CONTROLLER_DAILY_COST_CEILING_USD=0)
-start_controller
-log "[Q] launching a direct autoresearch pack while a zero daily ceiling holds its run"
-QREPO="$WORK/qrepo"
-mkdir -p "$QREPO"
-cp -R "$FIX/packs/scope" "$QREPO/pack"
-git -C "$QREPO" init -q
-git_commit "$QREPO" scope
-api POST /api/packs/launch "{\"repo\":\"file://$QREPO\",\"path\":\"pack\",\"justification\":\"kind e2e\"}"
-expect_http Q 201 '"status":"awaiting-approval"'
-SCOPE_KEY=$(jq -r .key "$WORK/api.json")
-SCOPE_TREE=$(sql -c "SELECT tree_digest FROM scopes WHERE issue = '$SCOPE_KEY'")
-is_tree "$SCOPE_TREE" && [ "$SCOPE_TREE" = "$(launch_tree "$SCOPE_KEY")" ] ||
-    fail "[Q] the scope froze '$SCOPE_TREE'; its pack row holds '$(launch_tree "$SCOPE_KEY")'"
-pass "[Q] the approved scope froze the tree its launch stored"
-api GET "/api/approvals/$(sql -c "SELECT id FROM scopes WHERE issue = '$SCOPE_KEY'")/evidence"
-[ "$HTTP" = 200 ] && [ "$(jq -c '[.rounds[] | [.round, .kind, .outcome.result]]' "$WORK/api.json")" = '[[1,"propose","passed"]]' ] ||
-    fail "[Q] the approval evidence: $HTTP $(cat "$WORK/api.json")"
-pass "[Q] the approval evidence reads SCOPE.md from the stored tree"
-
-log "[Q] writing a tree that declares a build to the scope's pack row"
-cp -R "$FIX/packs/scope" "$WORK/scopedecoy"
-printf '\n[build.sandbox]\nbackend = "cluster"\nimage = "ghcr.io/org/sandbox"\ntimeout = "30m"\n[build.sandbox.cluster]\ncontainerfile = "Containerfile"\n' >>"$WORK/scopedecoy/crucible.toml"
-echo 'FROM scratch' >"$WORK/scopedecoy/Containerfile"
-new_draft "$DRAFT-scopedecoy" "$WORK/scopedecoy"
-SCOPE_DECOY=$(draft_tree "$DRAFT-scopedecoy" 2)
-is_tree "$SCOPE_DECOY" && [ "$SCOPE_DECOY" != "$SCOPE_TREE" ] || fail "[Q] the decoy saved as tree '$SCOPE_DECOY'"
-sql -c "UPDATE pack_tarballs SET tree_digest = '$SCOPE_DECOY' WHERE issue_slug = '$(slug "$SCOPE_KEY")'"
-[ "$(sql -c "SELECT status FROM issues WHERE key = '$SCOPE_KEY'")" = awaiting-approval ] ||
-    fail "[Q] the scope moved while the ceiling held it: $(sql -c "SELECT status FROM issues WHERE key = '$SCOPE_KEY'")"
-watch_start Q
-api PUT /api/config/overrides '{"daily_cost_ceiling":100,"justification":"kind e2e"}'
-[ "$HTTP" = 200 ] || fail "[Q] raising the daily ceiling: $HTTP $(cat "$WORK/api.json")"
-crux reconcile >/dev/null
-wait_for 120 "the scope's run pod to stage its pack" staged Q "$SCOPE_KEY"
-watch_stop
-delivered Q "$SCOPE_KEY" none Q "$SCOPE_TREE"
-[ "$(sql -c "SELECT count(*) FROM events WHERE key = '$SCOPE_KEY' AND to_status = 'building'")" = 0 ] ||
-    fail "[Q] the scope planned the decoy's build"
-[ "$(sql -c "SELECT count(*) FROM events WHERE key = '$SCOPE_KEY' AND from_status = 'awaiting-approval' AND to_status = 'running'")" = 1 ] ||
-    fail "[Q] the scope did not launch its run: $(sql -c "SELECT from_status, to_status, reason FROM events WHERE key = '$SCOPE_KEY'")"
-pass "[Q] the scope planned and delivered its frozen tree, not the tree written to its pack row"
-
 # ---- scenario V ----------------------------------------------------------------------------
 stop_controller
-CONTROLLER_BIN="$BIN/crucible-controller"
 CONTROLLER_ENV=(CONTROLLER_PLAYBOOK_EXECUTOR=local CONTROLLER_MAX_CONCURRENT_PODS=1)
 start_controller
 log "[V] pinning a binding and a fork to a draft-sourced playbook, and readying unconvertible rows"
@@ -726,72 +680,6 @@ expect_http V 201 '"id":"e2e-vwatch"'
 small_pack "$WORK/vdisp" "$OK_JSON"
 new_draft "$DRAFT-vdisp" "$WORK/vdisp"
 
-log "[V] encoding scope packs with the engine"
-VCODE="$WORK/vcode"
-mkdir -p "$VCODE"
-echo code >"$VCODE/README"
-git -C "$VCODE" init -q
-git_commit "$VCODE" code
-
-# scope_pack <dir>: an autoresearch pack the engine's scope pipeline freezes with no agent turn.
-scope_pack() {
-    mkdir -p "$1"
-    cp "$FIX/packs/scope/workflow.star" "$1/"
-    cat >"$1/crucible.toml" <<TOML
-[repo]
-path = "$VCODE"
-
-[workspace]
-inject = ["measure.sh"]
-
-[agent]
-backend = "openshell"
-goal = "Freeze the pack."
-sandbox_image = "ghcr.io/org/sandbox:latest"
-
-[judge]
-measure_cmd = "./measure.sh"
-direction = "higher"
-objective = "score"
-
-[workflow]
-type = "autoresearch"
-file = "workflow.star"
-TOML
-    printf '#!/bin/sh\necho %s\n' "'{\"valid\": true, \"score\": 1, \"pass\": true}'" >"$1/measure.sh"
-    chmod +x "$1/measure.sh"
-}
-
-# scope_marker <dir>: the pack marker payload a surviving scope of the dir emits.
-scope_marker() {
-    "$BIN/crucible" scope --pack "$1" --json --marker >"$1.out" 2>"$1.err" ||
-        fail "[V] the scope of $1 did not survive: $(grep CRUCIBLE_SCOPE_REPORT "$1.out")"
-    sed -n 's/^CRUCIBLE_SCOPE_PACK: //p' "$1.out"
-}
-
-scope_pack "$WORK/vscope"
-mkdir -p "$WORK/vscope/state" "$WORK/vscope/workspace" "$WORK/vscope/.git" "$WORK/vscope/sub/state"
-for f in state/cursor workspace/main.go .git/HEAD sub/state/x; do echo junk >"$WORK/vscope/$f"; done
-ln -s /etc/passwd "$WORK/vscope/state/link"
-echo kept >"$WORK/vscope/sub/kept.txt"
-scope_marker "$WORK/vscope" | base64 -d >"$WORK/vscope.tar.gz"
-V_SCOPE_FILES="SCOPE.md WORKFLOW.png crucible.toml measure.sh sub/kept.txt workflow.star "
-[ "$(tar -tzf "$WORK/vscope.tar.gz" | tr '\n' ' ')" = "$V_SCOPE_FILES" ] ||
-    fail "[V] the engine's scope pack lists $(tar -tzf "$WORK/vscope.tar.gz" | tr '\n' ' ')"
-pass "[V] the engine's scope pack skips state/, workspace/ and .git at any depth and lists its entries in order"
-scope_pack "$WORK/vscopelink"
-ln -s crucible.toml "$WORK/vscopelink/link"
-scope_marker "$WORK/vscopelink" >"$WORK/vscopelink.marker"
-jq -r .error "$WORK/vscopelink.marker" | grep -q 'link is a symbolic link' ||
-    fail "[V] a scope pack holding a symlink emitted: $(cut -c1-300 "$WORK/vscopelink.marker")"
-scope_pack "$WORK/vscopebig"
-head -c 70000000 /dev/zero >"$WORK/vscopebig/zeros"
-scope_marker "$WORK/vscopebig" >"$WORK/vscopebig.marker"
-rm "$WORK/vscopebig/zeros"
-jq -r .error "$WORK/vscopebig.marker" | grep -Eq "pack tar is [0-9]+ bytes, over the controller's 67108864-byte expanded cap" ||
-    fail "[V] an oversize scope pack emitted: $(cut -c1-300 "$WORK/vscopebig.marker")"
-pass "[V] the engine refuses a scope pack holding a symlink, or past the controller's expanded cap, naming why"
-
 stop_controller
 log "[V] rewriting e2e-vpub, its binding, and its fork as a controller from before trees left them"
 host_tarball "$WORK/vpin" "$WORK/vpin.tar.gz"
@@ -814,7 +702,6 @@ seed_pack_row kind_e2e_vsym "$WORK/vsym.tar.gz"
 echo "collected $ID" >"$WORK/vgc/crucible.toml"
 host_tarball "$WORK/vgc" "$WORK/vgc.tar.gz"
 seed_pack_row kind_e2e_vgc "$WORK/vgc.tar.gz"
-seed_pack_row kind_e2e_vscope "$WORK/vscope.tar.gz"
 
 CONTROLLER_ENV=(CONTROLLER_PLAYBOOK_EXECUTOR=local CONTROLLER_MAX_CONCURRENT_PODS=1 CONTROLLER_SCHEDULE_AUTO_DISABLE_FAILURES=1
     JIRA_BASE_URL=http://127.0.0.1:9 JIRA_EMAIL=e2e@example.com JIRA_API_TOKEN=e2e)
@@ -832,13 +719,6 @@ api GET /api/playbook-drafts/e2e-vfork
     fail "[V] the fork's origin reads $(jq -c .origin "$WORK/api.json")"
 pass "[V] the fork whose rev names the old bytes has not moved: its origin digest is the current tree"
 expect_released V-pin e2e-vpub
-
-V_SCOPE_TREE=$(launch_tree kind_e2e_vscope)
-is_tree "$V_SCOPE_TREE" && [ "$(tree_tarball "$V_SCOPE_TREE")" = "sha256:$(sha256 "$WORK/vscope.tar.gz")" ] ||
-    fail "[V] the engine's scope pack converted to '$V_SCOPE_TREE', whose tarball is $(tree_tarball "$V_SCOPE_TREE"), not the engine's bytes"
-[ "$(tree_paths "$V_SCOPE_TREE" | tr '\n' ' ')" = "$V_SCOPE_FILES" ] ||
-    fail "[V] the engine's scope pack stored $(tree_paths "$V_SCOPE_TREE" | tr '\n' ' ')"
-pass "[V] the controller reads the engine's scope pack back as a tree whose canonical tarball is the engine's bytes"
 
 log "[V] supplying the pre-tree digest as a template pin and as a binding's revision"
 V_UNKNOWN="sha256:$(printf '0%.0s' $(seq 1 64))"

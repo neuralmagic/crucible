@@ -127,4 +127,3 @@ team:delete: team-owner group-member user-owner
 team:transfer: team-owner group-member user-owner
 team:share: team-owner group-member user-owner
 team:manage-members: team-owner group-member user-owner
-autoresearch:access: platform-operator

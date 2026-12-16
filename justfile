@@ -1,4 +1,4 @@
-# crucible, goal-directed autoresearch loops over real systems. The engine is domain-neutral;
+# crucible, a workflow engine over real systems. The engine is domain-neutral;
 # domain packs live in their own (private or public) repos and are mounted at runtime.
 # See README.md and docs/ (the mdbook) for the architecture.
 
@@ -55,10 +55,10 @@ clean:
     cargo clean --manifest-path examples/report/ui/report/Cargo.toml
     cargo clean --manifest-path examples/stack/ui/stack/Cargo.toml
 
-# Build the whole Rust workspace, the scored loop included.
+# Build the whole Rust workspace.
 build-loop:
     cd crucible-controller/ui && bun install --frozen-lockfile && bun run build
-    cargo build --release --features crucible/autoresearch
+    cargo build --release
 
 # Score the agent-stream decoder (examples/selfhost's gate): ns/line over the synthetic corpus.
 bench-stream:
@@ -97,12 +97,10 @@ modgraph *ARGS:
 # the checked-in `.sqlx/` cache rather than whatever the dev database was last migrated to.
 build-controller:
     SQLX_OFFLINE=true cargo build -p crucible-controller
-    SQLX_OFFLINE=true cargo build -p crucible-controller --features autoresearch
 
 test-controller:
     SQLX_OFFLINE=true cargo test -p crucible-controller
-    SQLX_OFFLINE=true cargo test -p crucible-controller --features autoresearch
-    SQLX_OFFLINE=true cargo test -p crucible-controller --features autoresearch --lib -- --ignored an_idle_tick_creates_no_span_but_an_ingest_still_traces
+    SQLX_OFFLINE=true cargo test -p crucible-controller --lib -- --ignored an_idle_tick_creates_no_span_but_an_ingest_still_traces
 
 lint-controller:
     cargo fmt --check && SQLX_OFFLINE=true cargo clippy -p crucible-controller -p crux --all-targets --all-features -- -D warnings

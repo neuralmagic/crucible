@@ -130,15 +130,6 @@ pub struct SteeringEntry {
     pub created_at: String,
 }
 
-/// The `autopilot` singleton row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutopilotRow {
-    pub enabled: bool,
-    pub changed_by: Option<String>,
-    pub reason: Option<String>,
-    pub updated_at: String,
-}
-
 /// Why [`put_artifact`] refused or failed, split so the ingest approval can map cap violations to 413
 /// and stream errors to 400 without string-matching.
 #[derive(Debug, thiserror::Error)]
@@ -710,50 +701,6 @@ pub async fn list_steering(pool: &PgPool, issue_slug: &str) -> Result<Vec<Steeri
             created_at: r.get("created_at"),
         })
         .collect())
-}
-
-/// The autopilot flag row, or `None` if it was never set.
-pub async fn get_autopilot(pool: &PgPool) -> Result<Option<AutopilotRow>> {
-    let row = sqlx::query("SELECT enabled, changed_by, reason, updated_at FROM autopilot")
-        .fetch_optional(pool)
-        .await
-        .context("reading autopilot flag")?;
-    Ok(row.map(|r| AutopilotRow {
-        enabled: r.get("enabled"),
-        changed_by: r.get("changed_by"),
-        reason: r.get("reason"),
-        updated_at: r.get("updated_at"),
-    }))
-}
-
-/// Set the autopilot flag (upserting the singleton row). Returns the row as written.
-pub async fn set_autopilot(
-    pool: &PgPool,
-    enabled: bool,
-    changed_by: Option<&str>,
-    reason: Option<&str>,
-) -> Result<AutopilotRow> {
-    let updated_at = crate::clock::now_rfc3339();
-    sqlx::query(
-        r#"INSERT INTO autopilot (singleton, enabled, changed_by, reason, updated_at)
-           VALUES (TRUE, $1, $2, $3, $4)
-           ON CONFLICT (singleton) DO UPDATE SET
-               enabled = excluded.enabled, changed_by = excluded.changed_by,
-               reason = excluded.reason, updated_at = excluded.updated_at"#,
-    )
-    .bind(enabled)
-    .bind(changed_by)
-    .bind(reason)
-    .bind(&updated_at)
-    .execute(pool)
-    .await
-    .context("setting autopilot flag")?;
-    Ok(AutopilotRow {
-        enabled,
-        changed_by: changed_by.map(str::to_string),
-        reason: reason.map(str::to_string),
-        updated_at,
-    })
 }
 
 #[cfg(test)]
@@ -1588,28 +1535,5 @@ mod tests {
         assert_eq!(entries[0].author.as_deref(), Some("wren"));
         assert_eq!(entries[1].seq, 2);
         assert!(entries[1].author.is_none());
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn autopilot_is_a_single_upserted_row(pool: sqlx::PgPool) {
-        assert!(get_autopilot(&pool).await.expect("get").is_none());
-        let set = set_autopilot(&pool, false, Some("wren"), Some("cost runaway"))
-            .await
-            .expect("set");
-        assert!(!set.enabled);
-
-        let read = get_autopilot(&pool).await.expect("get").expect("row");
-        assert_eq!(read, set);
-
-        set_autopilot(&pool, true, None, None).await.expect("flip");
-        let read = get_autopilot(&pool).await.expect("get").expect("row");
-        assert!(read.enabled);
-        assert!(read.changed_by.is_none());
-
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM autopilot")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-        assert_eq!(count, 1);
     }
 }
