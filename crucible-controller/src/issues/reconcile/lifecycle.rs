@@ -146,12 +146,22 @@ async fn launch_approved_run(
             .into_iter()
             .filter_map(|b| b.digest_ref.map(|d| (b.image, d)))
             .collect();
-    let dispatch = crate::playbooks::providers::resolve_for_issue(
+    let mut dispatch = crate::playbooks::providers::resolve_for_issue(
         db.pool(),
         issue,
         crate::playbooks::providers::WorkloadClass::Autoresearch,
     )
     .await?;
+    let pack_model = crate::playbooks::dispatch::pack_agent(pack.path(), None)
+        .ok()
+        .and_then(|a| a.model);
+    if let Some(resolved) = dispatch.as_mut() {
+        let launch_pinned = issue
+            .agent_model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
+        resolved.prefer_pack_model(launch_pinned, pack_model.as_deref());
+    }
     let claim = crate::runs::claim::RunClaim {
         key: &issue.key,
         from,

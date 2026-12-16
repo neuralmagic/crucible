@@ -23,6 +23,9 @@ pub struct PackAgent {
     pub sandbox_image: Option<String>,
     /// The `[agent]` harness as written (`claude`, `codex`, `opencode`, `pi`), when the manifest names one.
     pub harness: Option<String>,
+    /// The `[agent].model` as written, when the manifest names one. Absent leaves the provider's
+    /// default (or a launch pin) to decide.
+    pub model: Option<String>,
     /// `[agent.requires]`: predicate -> version range the sandbox image must satisfy.
     pub requires: BTreeMap<String, String>,
     /// `[agent.prefers]`: predicate -> version range that ranks compatible images.
@@ -43,6 +46,8 @@ pub struct PackAgent {
 pub struct AgentRequirements {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub requires: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -78,6 +83,7 @@ impl PackAgent {
             backend,
             sandbox_image,
             harness: r.harness,
+            model: r.model,
             requires: r.requires,
             prefers: r.prefers,
             allow_unverified_image: r.allow_unverified_image,
@@ -91,6 +97,7 @@ impl PackAgent {
     fn requirements(&self) -> AgentRequirements {
         AgentRequirements {
             harness: self.harness.clone(),
+            model: self.model.clone(),
             requires: self.requires.clone(),
             prefers: self.prefers.clone(),
             allow_unverified_image: self.allow_unverified_image,
@@ -151,6 +158,7 @@ struct AgentTable {
     backend: Option<String>,
     sandbox_image: Option<String>,
     harness: Option<String>,
+    model: Option<String>,
     #[serde(default)]
     requires: BTreeMap<String, String>,
     #[serde(default)]
@@ -192,6 +200,10 @@ pub fn pack_agent(
             .harness
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty()),
+        model: agent
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty()),
         requires: agent.requires,
         prefers: agent.prefers,
         allow_unverified_image: agent.allow_unverified_image,
@@ -578,7 +590,8 @@ mod tests {
         std::fs::write(
             dir.path().join("crucible.toml"),
             concat!(
-                "[agent]\nbackend = \"openshell\"\nharness = \"codex\"\n",
+                "[agent]\nbackend = \"openshell\"\nharness = \"opencode\"\n",
+                "model = \"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017\"\n",
                 "sandbox_image = \"quay.io/x/y:tag\"\nallow_unverified_image = true\n\n",
                 "[agent.requires]\n\"toolchain.go\" = \">=1.25\"\n\n",
                 "[agent.prefers]\n\"toolchain.go\" = \">=1.26\"\n",
@@ -586,7 +599,11 @@ mod tests {
         )
         .expect("manifest");
         let agent = pack_agent(dir.path(), None).expect("parses");
-        assert_eq!(agent.harness.as_deref(), Some("codex"));
+        assert_eq!(agent.harness.as_deref(), Some("opencode"));
+        assert_eq!(
+            agent.model.as_deref(),
+            Some("rits/deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        );
         assert_eq!(agent.requires["toolchain.go"], ">=1.25");
         assert_eq!(agent.prefers["toolchain.go"], ">=1.26");
         assert!(agent.allow_unverified_image);
