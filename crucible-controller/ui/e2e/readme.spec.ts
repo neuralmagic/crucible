@@ -63,7 +63,7 @@ async function open(page: Page, path: string, theme: 'dark' | 'light'): Promise<
     localStorage.setItem('theme', t);
   }, theme);
   await stubApi(page);
-  await page.route('**/api/runs/RUN-0412/graph', (route) =>
+  await page.route(/\/api\/runs\/RUN-0412\/graph(?:\?.*)?$/, (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(RUN_GRAPH) }),
   );
   const preview = ROUTES['/api/playbook-drafts/studio/preview'];
