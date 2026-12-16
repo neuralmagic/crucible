@@ -295,6 +295,25 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Writes `key` only if no object holds it yet (`If-None-Match: *`). Answers whether it was
+    /// written: false means another writer got there first, and its object is left alone.
+    pub async fn put_if_absent(&self, key: &str, data: Vec<u8>) -> Result<bool> {
+        let sent = self
+            .client
+            .put_object()
+            .bucket(&self.location.bucket)
+            .key(key)
+            .if_none_match("*")
+            .body(ByteStream::from(data))
+            .send()
+            .await;
+        match sent {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 412) => Ok(false),
+            Err(e) => Err(op_err("PutObject", key, e)),
+        }
+    }
+
     pub async fn upload<S, B, E>(
         &self,
         key: &str,

@@ -179,7 +179,7 @@ async fn serve_environment() -> Served {
         url: format!("http://{address}").parse().unwrap(),
         ca: None,
         upload_seconds: 60,
-        store: Store::local(store.path()),
+        store: Store::for_tests(store.path()).await.unwrap(),
     };
     let host_url = collector.upload_url();
     let audience = environment_url(&host_url, NAMESPACE, &environment_object());

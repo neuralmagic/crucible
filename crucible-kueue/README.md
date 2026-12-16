@@ -130,7 +130,10 @@ the sidecar, which then uploads the directory in parts:
    `x-crucible-sha256`. The server keeps a part only when the digest matches, so a part that
    fails or breaks off is sent again alone.
 3. `POST <location>` with the part count and the whole archive's SHA-256 completes the multipart
-   upload in the bucket and records the outcome. `DELETE <location>` aborts an upload.
+   upload in the bucket, reads the archive back to check it against the manifest (every file, in
+   order, at its size, no path leaving the directory, nothing after the gzip trailer) and the
+   digest, and only then records it collected. A damaged archive is deleted and recorded as
+   failed. `DELETE <location>` aborts an upload.
 
 The sidecar retries transport errors, 5xx (507 included), 408 and 429 with backoff within
 `--results-upload-seconds` (default 600), and opens a new upload if the server lost its one.
@@ -148,15 +151,21 @@ The server opens an upload only for the pod its token was issued to: a TokenRevi
 server's audience names the pod, which must be live, carry the collector and belong to a Job
 planned with results in a served namespace. Parts and the finishing call need the same token, or
 one the same pod was issued since. The server refuses files totalling more than
-`--results-max-bytes` (default 8 GiB) with HTTP 413, and stores the archive in an S3-compatible
-bucket (`--results-bucket s3://bucket[/prefix]`, or `--results-store <dir>` for local dev) under
-namespace, Job, Job uid and
-pod. Once a pod's files are collected nothing replaces them: opening another upload answers the
-receipt, and a later failure is not recorded over them. A file the sidecar's user cannot read,
-or a directory nested more than 64 deep, is listed in `unread` with the reason. The store keeps a
-Job's files until the Job is deleted, by `workload_delete` or its `ttlSecondsAfterFinished`; a
-sweep every five minutes removes those of Jobs that are gone or were recreated, and uploads
-opened longer ago than the upload window and its margin.
+`--results-max-bytes` (default 8 GiB) with HTTP 413. It stores the archive in an
+S3-compatible bucket (`--results-bucket s3://bucket[/prefix]`, or `--results-store <dir>` for
+local dev) under namespace, Job, Job uid and pod. Once a pod's files are collected nothing
+replaces them: the record naming them is written only if absent (`If-None-Match: *`), opening
+another upload answers its receipt, and a later failure is not recorded over them. A file the
+sidecar's user cannot read, or a directory nested more than 64 deep, is listed in `unread` with
+the reason. The store keeps a Job's files until the Job is deleted, by `workload_delete` or its
+`ttlSecondsAfterFinished`; a sweep every five minutes removes those of Jobs that are gone or
+were recreated, and aborts uploads opened longer ago than the upload window and its margin.
+
+The server needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` and
+`s3:ListBucket` on the bucket, with credentials from the standard AWS chain (`AWS_ENDPOINT_URL`
+for Ceph RGW, SeaweedFS, MinIO and other S3-compatible servers). The bucket must honor
+`If-None-Match` on PUT (AWS S3, MinIO, SeaweedFS and recent Ceph RGW do). Add a lifecycle rule
+that aborts incomplete multipart uploads after a day, for uploads whose record the server lost.
 
 A Job in an environment collects the same way. Its sidecar uploads to
 `<--results-url>/results/upload/<namespace>/<environment>`, with a token the guest's API server
@@ -355,7 +364,8 @@ crucible-kueue \
 | `--storage-class` (`STORAGE_CLASSES`) | none | StorageClasses a volume claim template may name (repeat for more). With none, `storageClassName` is refused and every claim takes the cluster's default class |
 | `--cluster-domain` (`CLUSTER_DOMAIN`) | `cluster.local` | The cluster's DNS domain, for the host of an exposed workload's Service |
 | `--results-image` (`RESULTS_IMAGE`) | unset | An image holding this binary, run as the collector beside a Job planned with `results`. Workload namespaces must be able to pull it; name its pull secret with `--pull-secret name=registry`. Unset, or on a cluster older than Kubernetes 1.29, `results` is refused |
-| `--results-max-bytes` (`RESULTS_MAX_BYTES`) | `16777216` | The most bytes of files collected from one pod. Past it they are listed and not collected |
+| `--results-max-bytes` (`RESULTS_MAX_BYTES`) | `8589934592` | The most bytes of files collected from one pod. Past it they are listed and not collected |
+| `--results-bucket` (`RESULTS_BUCKET`) | unset | `s3://bucket[/prefix]` uploaded results are kept in; credentials and `AWS_ENDPOINT_URL` come from the standard AWS chain |
 | `--accelerator-resource` (`ACCELERATOR_RESOURCES`) | `nvidia.com/gpu`, `nvidia.com/mig-*`, `amd.com/gpu`, `habana.ai/gaudi`, `google.com/tpu` | Resources `hardware_describe` counts; `*` matches a prefix |
 | `--accelerator-product-label` (`ACCELERATOR_PRODUCT_LABELS`) | `nvidia.com/gpu.product`, `amd.com/gpu.product-name`, `habana.ai/gaudi.product`, `cloud.google.com/gke-tpu-accelerator` | Node labels naming the product |
 | `--accelerator-driver-label` (`ACCELERATOR_DRIVER_LABELS`) | `nvidia.com/cuda.driver-version.full` | Node labels naming the driver version; `hardware_describe` reports each product's `driver_versions` |
@@ -414,8 +424,11 @@ events (discovery of the kinds needs no grant); cluster-wide it may also create 
 list `groups.user.openshift.io`. The server trusts runs' tokens from `--issuer` (the controller's
 `CONTROLLER_AGENT_ISSUER`) with keys from `run_jwks_uri` (default the issuer's
 `/.well-known/jwks.json`; a plain-http URI adds `--insecure-jwks-http`), and its `--resource` is
-its Service URL. `--allowed-host` is set to the Service DNS name. The image is `docker/Containerfile.kueue`,
-and the render names it as `--results-image` too.
+its Service URL. `--allowed-host` is set to the Service DNS name. The image is `docker/Containerfile.kueue`.
+With `results_bucket = "s3://bucket[/prefix]"` under `[kueue]` the render also names it as
+`--results-image` and passes `--results-bucket`; `results_bucket_secret` names a Secret in the
+server's namespace whose keys (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`,
+`AWS_ENDPOINT_URL`) become the server's environment. Without a bucket, `results` is refused.
 
 Setting `tls = true` under `[kueue]` switches the Service URL to `https://` and requires
 `cert-manager` (`cert-manager.io/v1` CRDs) in the target cluster. The render emits a self-signed
@@ -430,6 +443,10 @@ serving certificate and send bearer tokens over TLS.
 ```bash
 cargo test -p crucible-kueue --lib
 ```
+
+With `CRUCIBLE_TEST_S3_ENDPOINT` set (`just dev-s3` starts one), the results store tests, here
+and in `crucible-kueue-client`, keep their files in a bucket on that S3 server instead of a
+directory.
 
 Cluster e2e of the server alone (creates and deletes real Jobs; apply
 `e2e/kueue/namespace.yaml` first). `CRUCIBLE_KUEUE_E2E_MODE=tenant` runs it as the generic setup

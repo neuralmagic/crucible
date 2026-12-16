@@ -2050,9 +2050,11 @@ async fn serve_collecting(env: &Env, max_bytes: u64) -> String {
         url,
         ca: None,
         upload_seconds: crucible_kueue::collector::DEFAULT_UPLOAD_SECONDS,
-        store: crucible_kueue::results::store::Store::local(
-            std::env::temp_dir().join(unique("e2e-results-store")),
-        ),
+        store: crucible_kueue::results::store::Store::for_tests(
+            &std::env::temp_dir().join(unique("e2e-results-store")),
+        )
+        .await
+        .unwrap(),
     });
     let callers = match env.mode {
         Mode::Crucible => crucible_mcp_auth::principal::Callers::Runs,

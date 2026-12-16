@@ -1,20 +1,24 @@
 //! Where uploaded results live: an S3-compatible bucket via [`crucible_objects::ObjectStore`], or
 //! a local directory for tests and development.
 //!
-//! Each Job's files sit under `namespaces/<ns>/<job>/<uid>/` (or
-//! `environments/<home>/<env>/<env-uid>/<ns>/<job>/<uid>/`), holding each pod's `<pod>.tar.gz`
-//! and `<pod>.json` outcome record. Once a pod's files are collected, nothing replaces them.
+//! Each Job's files sit under `namespaces/<ns>/<job>/<uid>/<pod>/` (or
+//! `environments/<home>/<env>/<env-uid>/<ns>/<job>/<uid>/<pod>/`): each upload's
+//! `<upload>.tar.gz`, `collected.json` naming the one archive that was collected, and
+//! `outcome.json` for a refusal or failure. `collected.json` is written only when absent and read
+//! before `outcome.json`, so once a pod's files are collected nothing replaces them. Open uploads
+//! sit under `uploads/<upload>/`.
 
 use crate::config::GuestApi;
-use crate::results::{Manifest, Receipt};
+use crate::results::{Damaged, Manifest, Receipt};
 use bytes::Bytes;
 use crucible_objects::{ObjectError, ObjectStore, Part};
 use futures_util::{Stream, StreamExt};
 use k8s_openapi::api::batch::v1::Job;
 use kube::Api;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
@@ -22,12 +26,15 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
 const ARCHIVE: &str = ".tar.gz";
-const RECORD: &str = ".json";
+const JSON: &str = ".json";
+const COLLECTED: &str = "collected.json";
+const OUTCOME: &str = "outcome.json";
 const NAMESPACES: &str = "namespaces";
 const ENVIRONMENTS: &str = "environments";
 const UPLOADS: &str = "uploads";
 const OPEN: &str = "open.json";
 const PART_PREFIX: &str = "part-";
+const COMPLETED: &str = "completed.json";
 
 pub const MAX_PARTS: u64 = 10_000;
 
@@ -222,14 +229,33 @@ impl PodName {
 }
 
 /// An upload's id: 128 random bits in hex.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct UploadId(String);
+
+impl TryFrom<String> for UploadId {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        Self::parse(&raw).ok_or_else(|| format!("{raw:?} is not an upload id"))
+    }
+}
+
+impl From<UploadId> for String {
+    fn from(id: UploadId) -> Self {
+        id.0
+    }
+}
+
+fn random_hex() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    crucible_crypto::fill_random(&mut bytes).map_err(io::Error::other)?;
+    Ok(hex::encode(bytes))
+}
 
 impl UploadId {
     fn new() -> io::Result<Self> {
-        let mut bytes = [0u8; 16];
-        crucible_crypto::fill_random(&mut bytes).map_err(io::Error::other)?;
-        Ok(Self(hex::encode(bytes)))
+        Ok(Self(random_hex()?))
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -249,9 +275,18 @@ impl UploadId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Outcome {
-    Collected { sha256: String, archive_bytes: u64 },
-    Refused { reason: String },
-    Failed { error: String },
+    /// `upload` names the upload whose archive was collected.
+    Collected {
+        sha256: String,
+        archive_bytes: u64,
+        upload: UploadId,
+    },
+    Refused {
+        reason: String,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 /// The record stored next to a pod's archive.
@@ -277,6 +312,7 @@ impl Stored {
             Outcome::Collected {
                 sha256,
                 archive_bytes,
+                ..
             } => Some(Receipt {
                 files: self.manifest.files.len(),
                 bytes: self.manifest.bytes(),
@@ -325,6 +361,21 @@ pub struct StoredPart {
 pub enum Begin {
     Opened(UploadId),
     Collected(Stored),
+}
+
+/// What [`Store::publish`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Published {
+    /// The record in force: this upload's, or one collected before it.
+    Stored(Stored),
+    /// The archive did not match its manifest or digest; nothing was collected.
+    Damaged(String),
+}
+
+/// What reading an archive back found.
+struct Readback {
+    sha256: String,
+    bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +472,40 @@ impl Backend {
         }
     }
 
+    async fn put_if_absent(&self, key: &str, data: Vec<u8>) -> io::Result<bool> {
+        match self {
+            Self::S3(s) => s
+                .put_if_absent(&s.key(key), data)
+                .await
+                .map_err(io::Error::other),
+            Self::Local(root) => {
+                let path = root.join(key);
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let temp = path.with_extension(format!("{}.part", nanos()));
+                tokio::fs::write(&temp, &data).await?;
+                let linked = tokio::fs::hard_link(&temp, &path).await;
+                tokio::fs::remove_file(&temp).await?;
+                match linked {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    async fn delete(&self, key: &str) -> io::Result<()> {
+        match self {
+            Self::S3(s) => s.delete(&s.key(key)).await.map_err(io::Error::other),
+            Self::Local(root) => match tokio::fs::remove_file(root.join(key)).await {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
     async fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
         match self {
             Self::S3(s) => {
@@ -468,7 +553,7 @@ impl Backend {
                 .await
                 .map_err(io::Error::other),
             Self::Local(root) => {
-                let id = UploadId::new()?.0;
+                let id = random_hex()?;
                 tokio::fs::create_dir_all(root.join(".multipart").join(&id)).await?;
                 Ok(id)
             }
@@ -564,6 +649,67 @@ pub struct Store {
     backend: Backend,
 }
 
+/// Where each record lives in the store; the layout is described at the top of this module.
+impl JobKey {
+    fn prefix(&self) -> String {
+        match &self.environment {
+            None => format!("{NAMESPACES}/{}/{}/{}/", self.namespace, self.job, self.uid),
+            Some(env) => format!(
+                "{}{}/{}/{}/",
+                env.prefix(),
+                self.namespace,
+                self.job,
+                self.uid
+            ),
+        }
+    }
+}
+
+impl EnvironmentKey {
+    fn prefix(&self) -> String {
+        format!("{ENVIRONMENTS}/{}/{}/{}/", self.home, self.name, self.uid)
+    }
+}
+
+/// The records of one pod's files.
+struct PodRecords(String);
+
+impl PodRecords {
+    fn of(key: &JobKey, pod: &PodName) -> Self {
+        Self(format!("{}{}/", key.prefix(), pod.0))
+    }
+
+    fn archive(&self, upload: &UploadId) -> String {
+        format!("{}{}{ARCHIVE}", self.0, upload.0)
+    }
+
+    fn collected(&self) -> String {
+        format!("{}{COLLECTED}", self.0)
+    }
+
+    fn outcome(&self) -> String {
+        format!("{}{OUTCOME}", self.0)
+    }
+}
+
+impl UploadId {
+    fn prefix(&self) -> String {
+        format!("{UPLOADS}/{}/", self.0)
+    }
+
+    fn open_record(&self) -> String {
+        format!("{}{OPEN}", self.prefix())
+    }
+
+    fn completed_record(&self) -> String {
+        format!("{}{COMPLETED}", self.prefix())
+    }
+
+    fn part_record(&self, part: u32) -> String {
+        format!("{}{PART_PREFIX}{part:05}{JSON}", self.prefix())
+    }
+}
+
 impl Store {
     pub fn s3(objects: ObjectStore) -> Self {
         Self {
@@ -577,6 +723,31 @@ impl Store {
         }
     }
 
+    /// A fresh prefix of a bucket on the S3-compatible server at `CRUCIBLE_TEST_S3_ENDPOINT`
+    /// when it is set, else directory `root`.
+    #[doc(hidden)]
+    pub async fn for_tests(root: &Path) -> io::Result<Self> {
+        let Some(endpoint) = std::env::var("CRUCIBLE_TEST_S3_ENDPOINT")
+            .ok()
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(Self::local(root));
+        };
+        let key = |var: &str| std::env::var(var).unwrap_or_else(|_| "crucible-test".to_string());
+        let conf = crucible_crypto::aws::static_config(
+            endpoint,
+            "us-east-1",
+            key("CRUCIBLE_TEST_S3_ACCESS_KEY"),
+            key("CRUCIBLE_TEST_S3_SECRET_KEY"),
+        );
+        let location = format!("s3://crucible-test-results/t-{}/", random_hex()?)
+            .parse()
+            .map_err(io::Error::other)?;
+        let objects = ObjectStore::from_sdk_config(&conf, location);
+        objects.ensure_bucket().await.map_err(io::Error::other)?;
+        Ok(Self::s3(objects))
+    }
+
     pub fn label(&self) -> String {
         self.backend.label()
     }
@@ -585,50 +756,8 @@ impl Store {
         self.backend.check().await
     }
 
-    fn job_prefix(key: &JobKey) -> String {
-        match &key.environment {
-            None => format!("{NAMESPACES}/{}/{}/{}/", key.namespace, key.job, key.uid),
-            Some(env) => format!(
-                "{ENVIRONMENTS}/{}/{}/{}/{}/{}/{}/",
-                env.home, env.name, env.uid, key.namespace, key.job, key.uid
-            ),
-        }
-    }
-
-    #[cfg(feature = "environments")]
-    fn env_prefix(env: &EnvironmentKey) -> String {
-        format!("{ENVIRONMENTS}/{}/{}/{}/", env.home, env.name, env.uid)
-    }
-
-    fn archive_key(key: &JobKey, pod: &PodName) -> String {
-        format!("{}{}{ARCHIVE}", Self::job_prefix(key), pod.0)
-    }
-
-    fn record_key(key: &JobKey, pod: &PodName) -> String {
-        format!("{}{}{RECORD}", Self::job_prefix(key), pod.0)
-    }
-
-    fn upload_prefix(id: &UploadId) -> String {
-        format!("{UPLOADS}/{}/", id.0)
-    }
-
-    fn upload_open_key(id: &UploadId) -> String {
-        format!("{}{OPEN}", Self::upload_prefix(id))
-    }
-
-    fn upload_part_key(id: &UploadId, part: u32) -> String {
-        format!("{}{PART_PREFIX}{part:05}{RECORD}", Self::upload_prefix(id))
-    }
-
-    async fn collected(&self, key: &JobKey, pod: &PodName) -> io::Result<Option<Stored>> {
-        Ok(self
-            .read(key, pod)
-            .await?
-            .filter(|s| matches!(s.outcome, Outcome::Collected { .. })))
-    }
-
-    pub async fn read(&self, key: &JobKey, pod: &PodName) -> io::Result<Option<Stored>> {
-        match self.backend.get(&Self::record_key(key, pod)).await? {
+    async fn get_record(&self, key: &str) -> io::Result<Option<Stored>> {
+        match self.backend.get(key).await? {
             Some(raw) => serde_json::from_slice(&raw)
                 .map(Some)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -636,44 +765,81 @@ impl Store {
         }
     }
 
-    pub async fn open_archive(&self, key: &JobKey, pod: &PodName) -> io::Result<ArchiveStream> {
-        self.backend.get_stream(&Self::archive_key(key, pod)).await
+    async fn collected(&self, key: &JobKey, pod: &PodName) -> io::Result<Option<Stored>> {
+        self.get_record(&PodRecords::of(key, pod).collected()).await
     }
 
-    pub async fn record(&self, key: &JobKey, pod: &PodName, stored: &Stored) -> io::Result<Stored> {
-        if let Some(collected) = self.collected(key, pod).await? {
-            return Ok(collected);
+    /// The pod's record in force: what was collected, else its last refusal or failure.
+    pub async fn read(&self, key: &JobKey, pod: &PodName) -> io::Result<Option<Stored>> {
+        match self.collected(key, pod).await? {
+            Some(collected) => Ok(Some(collected)),
+            None => self.get_record(&PodRecords::of(key, pod).outcome()).await,
         }
+    }
+
+    /// Streams the archive `stored` names; it must be the pod's collected record.
+    pub async fn open_archive(
+        &self,
+        key: &JobKey,
+        pod: &PodName,
+        stored: &Stored,
+    ) -> io::Result<ArchiveStream> {
+        let Outcome::Collected { upload, .. } = &stored.outcome else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("pod {} has no collected archive", pod.0),
+            ));
+        };
+        self.backend
+            .get_stream(&PodRecords::of(key, pod).archive(upload))
+            .await
+    }
+
+    /// Records `stored` for the pod unless its files are already collected, and answers the
+    /// record in force.
+    pub async fn record(&self, key: &JobKey, pod: &PodName, stored: &Stored) -> io::Result<Stored> {
         let raw = serde_json::to_vec(stored).map_err(io::Error::other)?;
-        self.backend.put(&Self::record_key(key, pod), raw).await?;
-        Ok(stored.clone())
+        if matches!(stored.outcome, Outcome::Collected { .. }) {
+            if self
+                .backend
+                .put_if_absent(&PodRecords::of(key, pod).collected(), raw)
+                .await?
+            {
+                return Ok(stored.clone());
+            }
+        } else if self.collected(key, pod).await?.is_none() {
+            self.backend
+                .put(&PodRecords::of(key, pod).outcome(), raw)
+                .await?;
+        }
+        Ok(self.read(key, pod).await?.unwrap_or_else(|| stored.clone()))
     }
 
     pub async fn pods(&self, key: &JobKey) -> io::Result<Vec<PodName>> {
-        let prefix = Self::job_prefix(key);
-        let mut pods = Vec::new();
-        for object_key in self.backend.list(&prefix).await? {
-            if let Some(rest) = object_key.strip_prefix(&prefix)
-                && let Some(stem) = rest.strip_suffix(RECORD)
-                && !stem.contains('/')
-                && let Ok(pod) = PodName::parse(stem)
+        let prefix = key.prefix();
+        let mut pods = BTreeSet::new();
+        for key in self.backend.list(&prefix).await? {
+            if let Some(rest) = key.strip_prefix(&prefix)
+                && let Some((pod, record)) = rest.split_once('/')
+                && (record == COLLECTED || record == OUTCOME)
+                && let Ok(pod) = PodName::parse(pod)
             {
-                pods.push(pod);
+                pods.insert(pod);
             }
         }
-        pods.sort();
-        Ok(pods)
+        Ok(pods.into_iter().collect())
     }
 
+    /// Opens an upload when the pod's files are not collected.
     pub async fn begin(&self, mut open: Open) -> io::Result<Begin> {
         if let Some(collected) = self.collected(&open.key, &open.pod).await? {
             return Ok(Begin::Collected(collected));
         }
-        let archive_key = Self::archive_key(&open.key, &open.pod);
-        open.backend_upload_id = self.backend.create_multipart(&archive_key).await?;
         let id = UploadId::new()?;
+        let archive_key = PodRecords::of(&open.key, &open.pod).archive(&id);
+        open.backend_upload_id = self.backend.create_multipart(&archive_key).await?;
         let raw = serde_json::to_vec(&open).map_err(io::Error::other)?;
-        if let Err(e) = self.backend.put(&Self::upload_open_key(&id), raw).await {
+        if let Err(e) = self.backend.put(&id.open_record(), raw).await {
             let _ = self
                 .backend
                 .abort_multipart(&archive_key, &open.backend_upload_id)
@@ -684,7 +850,7 @@ impl Store {
     }
 
     pub async fn upload(&self, id: &UploadId) -> io::Result<Option<Open>> {
-        match self.backend.get(&Self::upload_open_key(id)).await? {
+        match self.backend.get(&id.open_record()).await? {
             Some(raw) => serde_json::from_slice(&raw)
                 .map(Some)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -701,7 +867,7 @@ impl Store {
     ) -> io::Result<()> {
         let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
         let part_number = i32::try_from(part).map_err(io::Error::other)?;
-        let archive_key = Self::archive_key(&open.key, &open.pod);
+        let archive_key = PodRecords::of(&open.key, &open.pod).archive(id);
         let uploaded = self
             .backend
             .upload_part(&archive_key, &open.backend_upload_id, part_number, data)
@@ -712,19 +878,17 @@ impl Store {
             etag: uploaded.etag,
         };
         let raw = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        self.backend
-            .put(&Self::upload_part_key(id, part), raw)
-            .await
+        self.backend.put(&id.part_record(part), raw).await
     }
 
     pub async fn parts(&self, id: &UploadId) -> io::Result<Vec<StoredPart>> {
-        let prefix = Self::upload_prefix(id);
+        let prefix = id.prefix();
         let mut parts = Vec::new();
-        for object_key in self.backend.list(&prefix).await? {
-            if let Some(name) = object_key.strip_prefix(&prefix)
+        for key in self.backend.list(&prefix).await? {
+            if let Some(name) = key.strip_prefix(&prefix)
                 && name.starts_with(PART_PREFIX)
-                && name.ends_with(RECORD)
-                && let Some(raw) = self.backend.get(&object_key).await?
+                && name.ends_with(JSON)
+                && let Some(raw) = self.backend.get(&key).await?
                 && let Ok(part) = serde_json::from_slice::<StoredPart>(&raw)
             {
                 parts.push(part);
@@ -734,21 +898,47 @@ impl Store {
         Ok(parts)
     }
 
-    pub async fn complete(
+    /// Reads the archive at `archive_key` back, checking it against `manifest`.
+    async fn read_back(
+        &self,
+        archive_key: &str,
+        manifest: &Manifest,
+    ) -> io::Result<Result<Readback, Damaged>> {
+        let stream = self.backend.get_stream(archive_key).await?;
+        let manifest = manifest.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut reader = Hashing {
+                inner: tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(stream)),
+                hasher: Sha256::new(),
+                bytes: 0,
+                failed: None,
+            };
+            let verified = crate::results::verify(&mut reader, &manifest);
+            if let Some(e) = reader.failed {
+                return Err(e);
+            }
+            Ok(verified.map(|()| Readback {
+                sha256: hex::encode(reader.hasher.finalize()),
+                bytes: reader.bytes,
+            }))
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?
+    }
+
+    /// Joins the upload's `parts` into its archive, checks it against the manifest and `sha256`,
+    /// and collects it unless the pod's files were collected first.
+    pub async fn publish(
         &self,
         id: &UploadId,
         open: &Open,
         parts: &[StoredPart],
-        stored: &Stored,
-    ) -> io::Result<Stored> {
-        let archive_key = Self::archive_key(&open.key, &open.pod);
+        sha256: &str,
+    ) -> io::Result<Published> {
+        let archive_key = PodRecords::of(&open.key, &open.pod).archive(id);
         if let Some(collected) = self.collected(&open.key, &open.pod).await? {
-            let _ = self
-                .backend
-                .abort_multipart(&archive_key, &open.backend_upload_id)
-                .await;
-            let _ = self.backend.delete_prefix(&Self::upload_prefix(id)).await;
-            return Ok(collected);
+            self.abort(id).await?;
+            return Ok(Published::Stored(collected));
         }
         let s3_parts: Vec<Part> = parts
             .iter()
@@ -759,23 +949,68 @@ impl Store {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
-        self.backend
-            .complete_multipart(&archive_key, &open.backend_upload_id, &s3_parts)
-            .await?;
-        let raw = serde_json::to_vec(stored).map_err(io::Error::other)?;
-        self.backend
-            .put(&Self::record_key(&open.key, &open.pod), raw)
-            .await?;
-        if let Err(e) = self.backend.delete_prefix(&Self::upload_prefix(id)).await {
+        let completed_key = id.completed_record();
+        if self.backend.get(&completed_key).await?.is_none() {
+            self.backend
+                .complete_multipart(&archive_key, &open.backend_upload_id, &s3_parts)
+                .await?;
+            self.backend.put(&completed_key, b"{}".to_vec()).await?;
+        }
+        let reason = match self.read_back(&archive_key, &open.manifest).await? {
+            Err(damaged) => damaged.to_string(),
+            Ok(read) if read.sha256 != sha256 => format!(
+                "the parts join into an archive with digest {}, not the {sha256} the collector sent",
+                read.sha256
+            ),
+            Ok(read) => {
+                let stored = Stored::new(
+                    Outcome::Collected {
+                        sha256: read.sha256,
+                        archive_bytes: read.bytes,
+                        upload: id.clone(),
+                    },
+                    open.manifest.clone(),
+                );
+                let in_force = self.record(&open.key, &open.pod, &stored).await?;
+                if in_force != stored {
+                    self.backend.delete(&archive_key).await?;
+                }
+                self.forget_upload(id).await;
+                return Ok(Published::Stored(in_force));
+            }
+        };
+        self.backend.delete(&archive_key).await?;
+        self.forget_upload(id).await;
+        let failed = Stored::new(
+            Outcome::Failed {
+                error: reason.clone(),
+            },
+            open.manifest.clone(),
+        );
+        let in_force = self.record(&open.key, &open.pod, &failed).await?;
+        Ok(match in_force.outcome {
+            Outcome::Collected { .. } => Published::Stored(in_force),
+            _ => Published::Damaged(reason),
+        })
+    }
+
+    async fn forget_upload(&self, id: &UploadId) {
+        if let Err(e) = self.backend.delete_prefix(&id.prefix()).await {
             tracing::warn!(upload = id.as_str(), error = %e, "could not remove a finished upload's metadata");
         }
-        Ok(stored.clone())
     }
 
     pub async fn abort(&self, id: &UploadId) -> io::Result<()> {
         if let Some(open) = self.upload(id).await? {
-            let archive_key = Self::archive_key(&open.key, &open.pod);
-            if let Err(e) = self
+            let archive_key = PodRecords::of(&open.key, &open.pod).archive(id);
+            if self.backend.get(&id.completed_record()).await?.is_some() {
+                let kept = self.collected(&open.key, &open.pod).await?.is_some_and(
+                    |c| matches!(&c.outcome, Outcome::Collected { upload, .. } if upload == id),
+                );
+                if !kept {
+                    self.backend.delete(&archive_key).await?;
+                }
+            } else if let Err(e) = self
                 .backend
                 .abort_multipart(&archive_key, &open.backend_upload_id)
                 .await
@@ -783,11 +1018,11 @@ impl Store {
                 tracing::warn!(upload = id.as_str(), error = %e, "could not abort multipart upload");
             }
         }
-        self.backend.delete_prefix(&Self::upload_prefix(id)).await
+        self.backend.delete_prefix(&id.prefix()).await
     }
 
     pub async fn forget(&self, key: &JobKey) -> io::Result<()> {
-        self.backend.delete_prefix(&Self::job_prefix(key)).await
+        self.backend.delete_prefix(&key.prefix()).await
     }
 
     pub async fn forget_environment(&self, home: &str, name_: &str) -> io::Result<()> {
@@ -800,7 +1035,7 @@ impl Store {
 
     #[cfg(feature = "environments")]
     async fn forget_environment_uid(&self, env: &EnvironmentKey) -> io::Result<()> {
-        self.backend.delete_prefix(&Self::env_prefix(env)).await
+        self.backend.delete_prefix(&env.prefix()).await
     }
 
     async fn sweep_uploads(&self, abandon: Duration) -> io::Result<()> {
@@ -811,13 +1046,10 @@ impl Store {
                 && let Some((id_str, _)) = rest.split_once('/')
                 && let Some(id) = UploadId::parse(id_str)
             {
-                ids.insert(id.0);
+                ids.insert(id);
             }
         }
-        for raw in ids {
-            let Some(id) = UploadId::parse(&raw) else {
-                continue;
-            };
+        for id in ids {
             let Ok(Some(open)) = self.upload(&id).await else {
                 continue;
             };
@@ -953,6 +1185,34 @@ impl Store {
     }
 }
 
+/// Hashes and counts what it reads, keeping a failure of the reader beneath it apart from damage
+/// in the bytes.
+struct Hashing<R> {
+    inner: R,
+    hasher: Sha256,
+    bytes: u64,
+    failed: Option<io::Error>,
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.hasher.update(buf.get(..n).unwrap_or_default());
+                self.bytes = self
+                    .bytes
+                    .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                Ok(n)
+            }
+            Err(e) => {
+                let echo = io::Error::new(e.kind(), e.to_string());
+                self.failed = Some(e);
+                Err(echo)
+            }
+        }
+    }
+}
+
 fn nanos() -> u128 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -988,7 +1248,7 @@ fn walk_local(root: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use crate::results::Entry;
+    use crate::results::Directory;
     use crate::results::store::*;
     use serde_json::{Value, json};
     #[cfg(feature = "environments")]
@@ -1002,14 +1262,23 @@ mod tests {
         PodName::parse(name).unwrap()
     }
 
-    fn manifest() -> Manifest {
-        Manifest {
-            files: vec![Entry {
-                path: "a".into(),
-                bytes: 1,
-            }],
-            unread: Vec::new(),
-        }
+    async fn store() -> (Store, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        (Store::for_tests(root.path()).await.unwrap(), root)
+    }
+
+    /// A results directory of `bytes` bytes in one file: its manifest and archive.
+    fn archived(bytes: usize) -> (Manifest, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("result.bin"), vec![7; bytes]).unwrap();
+        let walked = Directory::walk(dir.path());
+        let mut out = Vec::new();
+        walked.archive(&mut out).unwrap();
+        (walked.manifest, out)
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
     }
 
     fn collected() -> Stored {
@@ -1017,20 +1286,21 @@ mod tests {
             Outcome::Collected {
                 sha256: "ab".into(),
                 archive_bytes: 3,
+                upload: UploadId::parse(&"0".repeat(32)).unwrap(),
             },
-            manifest(),
+            Manifest::default(),
         )
     }
 
-    fn open(key: JobKey, pod: &str) -> Open {
-        let (part_bytes, max_parts) = Open::parts_of(&manifest());
+    fn open(key: JobKey, pod: &str, manifest: Manifest) -> Open {
+        let (part_bytes, max_parts) = Open::parts_of(&manifest);
         Open {
             key,
             pod: PodName::parse(pod).unwrap(),
             pod_uid: "pod-uid".into(),
             audience: "https://k/results/upload".into(),
             token_sha256: "00".into(),
-            manifest: manifest(),
+            manifest,
             part_bytes,
             max_parts,
             opened: SystemTime::now()
@@ -1041,20 +1311,62 @@ mod tests {
         }
     }
 
-    async fn publish(store: &Store, job: &JobKey, pod_name: &str, bytes: &[u8]) -> Stored {
-        let Begin::Opened(id) = store.begin(open(job.clone(), pod_name)).await.unwrap() else {
+    async fn sent(
+        store: &Store,
+        job: &JobKey,
+        pod_name: &str,
+        bytes: usize,
+    ) -> (UploadId, Open, Vec<u8>) {
+        let (manifest, archive) = archived(bytes);
+        let Begin::Opened(id) = store
+            .begin(open(job.clone(), pod_name, manifest))
+            .await
+            .unwrap()
+        else {
             panic!("opened");
         };
         let opened = store.upload(&id).await.unwrap().unwrap();
         store
-            .put_part(&id, &opened, 1, bytes.to_vec())
+            .put_part(&id, &opened, 1, archive.clone())
             .await
             .unwrap();
+        (id, opened, archive)
+    }
+
+    async fn published(store: &Store, job: &JobKey, pod_name: &str, bytes: usize) -> Stored {
+        let (id, opened, archive) = sent(store, job, pod_name, bytes).await;
         let parts = store.parts(&id).await.unwrap();
-        store
-            .complete(&id, &opened, &parts, &collected())
+        match store
+            .publish(&id, &opened, &parts, &sha256(&archive))
             .await
             .unwrap()
+        {
+            Published::Stored(stored) => stored,
+            Published::Damaged(reason) => panic!("{reason}"),
+        }
+    }
+
+    async fn archive_of(store: &Store, job: &JobKey, pod_name: &str, stored: &Stored) -> Vec<u8> {
+        let mut stream = store
+            .open_archive(job, &pod(pod_name), stored)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        got
+    }
+
+    async fn archives(store: &Store, job: &JobKey) -> usize {
+        store
+            .backend
+            .list(&job.prefix())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|k| k.ends_with(ARCHIVE))
+            .count()
     }
 
     #[test]
@@ -1075,9 +1387,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_later_failure_never_replaces_collected_files() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::local(root.path());
-        let record = publish(&store, &key("u1"), "p", b"tgz").await;
+        let (store, _root) = store().await;
+        let record = published(&store, &key("u1"), "p", 3).await;
+        let (archive_bytes, files) = match &record.outcome {
+            Outcome::Collected { archive_bytes, .. } => {
+                (*archive_bytes, record.manifest.files.len())
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(files, 1);
         assert_eq!(
             store.read(&key("u1"), &pod("p")).await.unwrap(),
             Some(record.clone())
@@ -1094,16 +1412,13 @@ mod tests {
             store.record(&key("u1"), &pod("p"), &failed).await.unwrap(),
             record
         );
+        let (manifest, _) = archived(3);
         assert_eq!(
-            store.begin(open(key("u1"), "p")).await.unwrap(),
+            store.begin(open(key("u1"), "p", manifest)).await.unwrap(),
             Begin::Collected(record.clone())
         );
-        let mut stream = store.open_archive(&key("u1"), &pod("p")).await.unwrap();
-        let mut got = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            got.extend_from_slice(&chunk.unwrap());
-        }
-        assert_eq!(got, b"tgz");
+        let got = archive_of(&store, &key("u1"), "p", &record).await;
+        assert_eq!(u64::try_from(got.len()).unwrap(), archive_bytes);
 
         let other = store.record(&key("u2"), &pod("p"), &failed).await.unwrap();
         assert_eq!(other, failed);
@@ -1112,21 +1427,159 @@ mod tests {
         assert!(store.pods(&key("u1")).await.unwrap().is_empty());
     }
 
+    /// A finish that died after its parts were joined, before the archive was read back.
+    async fn joined(store: &Store, id: &UploadId, opened: &Open) {
+        let parts: Vec<Part> = store
+            .parts(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| Part {
+                number: i32::try_from(p.number).unwrap(),
+                etag: p.etag,
+            })
+            .collect();
+        let archive_key = PodRecords::of(&opened.key, &opened.pod).archive(id);
+        store
+            .backend
+            .complete_multipart(&archive_key, &opened.backend_upload_id, &parts)
+            .await
+            .unwrap();
+        store
+            .backend
+            .put(&id.completed_record(), b"{}".to_vec())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_finish_retried_after_its_parts_were_joined_publishes_them() {
+        let (store, _root) = store().await;
+        let (id, opened, archive) = sent(&store, &key("u1"), "p", 3).await;
+        joined(&store, &id, &opened).await;
+        let parts = store.parts(&id).await.unwrap();
+        let Published::Stored(stored) = store
+            .publish(&id, &opened, &parts, &sha256(&archive))
+            .await
+            .unwrap()
+        else {
+            panic!("a retried finish publishes");
+        };
+        assert_eq!(archive_of(&store, &key("u1"), "p", &stored).await, archive);
+    }
+
+    #[tokio::test]
+    async fn aborting_a_joined_upload_removes_its_archive() {
+        let (store, _root) = store().await;
+        let (id, opened, _) = sent(&store, &key("u1"), "p", 3).await;
+        joined(&store, &id, &opened).await;
+        assert_eq!(archives(&store, &key("u1")).await, 1);
+        store.abort(&id).await.unwrap();
+        assert_eq!(archives(&store, &key("u1")).await, 0);
+        assert_eq!(store.upload(&id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_upload_finished_after_another_collected_the_pod_leaves_the_first_in_force() {
+        let (store, _root) = store().await;
+        let (late, late_open, _) = sent(&store, &key("u1"), "p", 5).await;
+        let first = store
+            .record(
+                &key("u1"),
+                &pod("p"),
+                &Stored {
+                    outcome: Outcome::Collected {
+                        sha256: "first".into(),
+                        archive_bytes: 1,
+                        upload: UploadId::parse(&"1".repeat(32)).unwrap(),
+                    },
+                    ..collected()
+                },
+            )
+            .await
+            .unwrap();
+        let parts = store.parts(&late).await.unwrap();
+        assert_eq!(
+            store
+                .publish(&late, &late_open, &parts, "ignored")
+                .await
+                .unwrap(),
+            Published::Stored(first.clone())
+        );
+        assert_eq!(
+            store.read(&key("u1"), &pod("p")).await.unwrap(),
+            Some(first)
+        );
+        assert_eq!(archives(&store, &key("u1")).await, 0);
+        assert_eq!(store.upload(&late).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_does_not_match_its_manifest_or_digest_is_failed_and_removed() {
+        let (store, _root) = store().await;
+        let (id, opened, _) = sent(&store, &key("u1"), "p", 5).await;
+        let parts = store.parts(&id).await.unwrap();
+        let Published::Damaged(reason) = store
+            .publish(&id, &opened, &parts, &"0".repeat(64))
+            .await
+            .unwrap()
+        else {
+            panic!("a wrong digest is refused");
+        };
+        assert!(reason.contains("not the 0000"), "{reason}");
+        assert!(matches!(
+            store
+                .read(&key("u1"), &pod("p"))
+                .await
+                .unwrap()
+                .unwrap()
+                .outcome,
+            Outcome::Failed { .. }
+        ));
+        assert_eq!(archives(&store, &key("u1")).await, 0);
+
+        let (_, other) = archived(6);
+        let (manifest, _) = archived(5);
+        let Begin::Opened(id) = store.begin(open(key("u1"), "p", manifest)).await.unwrap() else {
+            panic!("opened");
+        };
+        let opened = store.upload(&id).await.unwrap().unwrap();
+        store
+            .put_part(&id, &opened, 1, other.clone())
+            .await
+            .unwrap();
+        let parts = store.parts(&id).await.unwrap();
+        let Published::Damaged(reason) = store
+            .publish(&id, &opened, &parts, &sha256(&other))
+            .await
+            .unwrap()
+        else {
+            panic!("an archive of other files is refused");
+        };
+        assert!(reason.contains("result.bin"), "{reason}");
+        assert_eq!(archives(&store, &key("u1")).await, 0);
+
+        let record = published(&store, &key("u1"), "p", 5).await;
+        assert!(record.receipt().is_some());
+        assert_eq!(archives(&store, &key("u1")).await, 1);
+    }
+
     #[tokio::test]
     async fn an_abandoned_upload_is_swept() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::local(root.path());
-        let mut stale = open(key("live"), "p");
+        let (store, _root) = store().await;
+        let (manifest, archive) = archived(3);
+        let mut stale = open(key("live"), "p", manifest.clone());
         stale.opened -= 3600;
         let Begin::Opened(stale_id) = store.begin(stale).await.unwrap() else {
             panic!("opened");
         };
         let stale_open = store.upload(&stale_id).await.unwrap().unwrap();
         store
-            .put_part(&stale_id, &stale_open, 1, b"part".to_vec())
+            .put_part(&stale_id, &stale_open, 1, archive)
             .await
             .unwrap();
-        let Begin::Opened(fresh) = store.begin(open(key("live"), "q")).await.unwrap() else {
+        let Begin::Opened(fresh) = store.begin(open(key("live"), "q", manifest)).await.unwrap()
+        else {
             panic!("opened");
         };
 
@@ -1139,6 +1592,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.upload(&stale_id).await.unwrap(), None);
+        assert!(store.parts(&stale_id).await.unwrap().is_empty());
         assert!(store.upload(&fresh).await.unwrap().is_some());
     }
 
@@ -1179,7 +1633,7 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_removes_the_files_of_a_deleted_or_recreated_job_only() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::local(root.path());
+        let store = Store::for_tests(root.path()).await.unwrap();
         store
             .record(&key("old"), &pod("p"), &collected())
             .await
@@ -1211,7 +1665,7 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_removes_an_environments_files_when_the_environment_is_gone_or_recreated() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::local(root.path());
+        let store = Store::for_tests(root.path()).await.unwrap();
         let env_old = EnvironmentKey::new("team-a", "dev", "old").unwrap();
         let env_live = EnvironmentKey::new("team-a", "dev", "live").unwrap();
         let old_job = JobKey::in_environment(env_old, "default", "bench", "u").unwrap();

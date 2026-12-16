@@ -17,8 +17,8 @@ use crate::collector;
 use crate::config::GuestApi;
 use crate::namespaces::Namespaces;
 use crate::results::store::{
-    BadName, Begin, EnvironmentKey, JobKey, Open, Outcome, PodName, Store, Stored, StoredPart,
-    UploadId,
+    BadName, Begin, EnvironmentKey, JobKey, Open, Outcome, PodName, Published, Store, Stored,
+    StoredPart, UploadId,
 };
 use crate::results::{Begun, Finish, MAX_MANIFEST_BYTES, Manifest, SHA256_HEADER};
 use axum::Router;
@@ -655,22 +655,22 @@ async fn finish(
     if let Err(missing) = complete(&held, finish.parts, open.part_bytes) {
         return error(StatusCode::CONFLICT, missing);
     }
-    let archive_bytes = held.iter().map(|p| p.bytes).fold(0u64, u64::saturating_add);
-    let stored = Stored::new(
-        Outcome::Collected {
-            sha256: finish.sha256.to_ascii_lowercase(),
-            archive_bytes,
-        },
-        open.manifest.clone(),
-    );
-    let in_force = match uploads.store.complete(&id, &open, &held, &stored).await {
-        Ok(in_force) => in_force,
+    let published = uploads
+        .store
+        .publish(&id, &open, &held, &finish.sha256.to_ascii_lowercase())
+        .await;
+    let key = &open.key;
+    let in_force = match published {
+        Ok(Published::Stored(in_force)) => in_force,
+        Ok(Published::Damaged(reason)) => {
+            tracing::warn!(namespace = key.namespace(), job = key.job(), pod = open.pod.as_str(), error = %reason, "results upload not stored");
+            return error(StatusCode::UNPROCESSABLE_ENTITY, reason);
+        }
         Err(e) => return storage(e),
     };
     let Some(receipt) = in_force.receipt() else {
         return storage(std::io::Error::other("a published record holds no receipt"));
     };
-    let key = &open.key;
     tracing::info!(
         environment = key.environment().map_or("", |e| e.name()),
         namespace = key.namespace(),
