@@ -91,12 +91,19 @@ struct Served {
 }
 
 async fn serve_collecting(max_bytes: u64) -> Served {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base: reqwest::Url = format!("http://{}", listener.local_addr().unwrap())
-        .parse()
-        .unwrap();
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::for_tests(root.path()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let base: reqwest::Url = format!(
+        "http://{}",
+        listener.local_addr().expect("listener has an address")
+    )
+    .parse()
+    .expect("loopback URL parses");
+    let root = tempfile::tempdir().expect("create the store directory");
+    let store = Store::for_tests(root.path())
+        .await
+        .expect("open the test results store");
     let collector = Collector {
         image: "kueue".into(),
         max_bytes,
@@ -109,10 +116,11 @@ async fn serve_collecting(max_bytes: u64) -> Served {
     let mut config = config();
     config.results = Some(collector);
     let url = serve_on(listener, cluster(audience.clone()), config).await;
-    let token = tempfile::tempdir().unwrap();
-    std::fs::write(token.path().join("token"), format!("{POD_TOKEN}\n")).unwrap();
+    let token = tempfile::tempdir().expect("create the token directory");
+    std::fs::write(token.path().join("token"), format!("{POD_TOKEN}\n"))
+        .expect("write the pod token");
     Served {
-        client: Client::new(&url, Token::Static(task_token())).unwrap(),
+        client: Client::new(&url, Token::Static(task_token())).expect("client for the server"),
         upload: Upload {
             url: audience,
             address: None,
