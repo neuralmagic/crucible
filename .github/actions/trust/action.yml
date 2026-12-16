@@ -1,0 +1,26 @@
+name: Trust
+description: Whether the run may use the org's self-hosted runners.
+outputs:
+  trusted:
+    description: "`true` for same-repo refs and for fork PRs whose author can push to this repository."
+    value: ${{ steps.trust.outputs.trusted }}
+runs:
+  using: composite
+  steps:
+    # Self-hosted instances carry an IAM role and this is a public repo, so other fork PRs MUST
+    # stay on hosted runners.
+    - id: trust
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FORK: ${{ github.event.pull_request.head.repo.fork }}
+        AUTHOR: ${{ github.event.pull_request.user.login }}
+      run: |
+        trusted=false
+        if [ "$GITHUB_EVENT_NAME" != pull_request ] || [ "$FORK" = false ]; then
+          trusted=true
+        else
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$AUTHOR/permission" --jq .permission || true)
+          case "$permission" in admin | write) trusted=true ;; esac
+        fi
+        echo "trusted=$trusted" | tee -a "$GITHUB_OUTPUT"

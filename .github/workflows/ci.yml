@@ -49,10 +49,13 @@ jobs:
       ui: ${{ steps.pick.outputs.ui }}
       kueue_python: ${{ steps.pick.outputs.kueue_python }}
       audit: ${{ steps.pick.outputs.audit }}
+      trusted: ${{ steps.trust.outputs.trusted }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - id: trust
+        uses: ./.github/actions/trust
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
         with:
           cache: true
@@ -90,9 +93,6 @@ jobs:
           fi
           tee -a "$GITHUB_OUTPUT" <"$RUNNER_TEMP/plan"
 
-  # Same-repo refs and fork PRs from org members get the org's beefy self-hosted runners (32-core,
-  # sccache in S3, baked toolchain); other fork PRs MUST stay on hosted runners — self-hosted
-  # instances carry an IAM role, and this is a public repo.
   test-all-features:
     needs: changes
     if: needs.changes.outputs.packages != ''
@@ -100,7 +100,7 @@ jobs:
     env:
       PACKAGES: ${{ needs.changes.outputs.packages }}
       DOC_PACKAGES: ${{ needs.changes.outputs.doc_packages }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false || contains(fromJSON('["MEMBER", "OWNER"]'), github.event.pull_request.author_association)) && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -223,6 +223,10 @@ jobs:
       - name: Build tests
         run: cargo nextest run $PACKAGES --all-features --locked --no-run
 
+      - name: Build model tests
+        if: needs.changes.outputs.plan_model_tests == 'true'
+        run: cargo nextest run -p crucible --lib --all-features --locked --cargo-profile model --no-run
+
       - name: Wait for Keycloak
         if: needs.changes.outputs.keycloak == 'true'
         run: |
@@ -246,14 +250,17 @@ jobs:
       # which nextest does not execute.
       - name: Test
         env:
-          PLAN_MODEL_TESTS: ${{ needs.changes.outputs.plan_model_tests }}
+          KEYCLOAK: ${{ needs.changes.outputs.keycloak }}
         run: |
-          if [ "$PLAN_MODEL_TESTS" = "true" ]; then
-            cargo nextest run $PACKAGES --all-features --locked --no-tests=pass
-          else
-            cargo nextest run $PACKAGES --all-features --locked --no-tests=pass \
-              -E 'not test(every_three_task_graph_keeps_the_model_invariants)'
-          fi
+          filter='all() - test(every_three_task_graph_keeps_the_model_invariants)'
+          [ "$KEYCLOAK" = true ] || filter="$filter - test(keycloak_e2e::)"
+          cargo nextest run $PACKAGES --all-features --locked --no-tests=pass -E "$filter"
+
+      - name: Model tests
+        if: needs.changes.outputs.plan_model_tests == 'true'
+        run: |
+          cargo nextest run -p crucible --lib --all-features --locked --cargo-profile model \
+            -E 'test(every_three_task_graph_keeps_the_model_invariants)'
 
       - name: Stop Keycloak
         if: always() && env.KEYCLOAK_CONTAINER != ''
@@ -283,7 +290,7 @@ jobs:
     env:
       PACKAGES: ${{ needs.changes.outputs.packages }}
       DEFAULT_PACKAGES: ${{ needs.changes.outputs.default_packages }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false || contains(fromJSON('["MEMBER", "OWNER"]'), github.event.pull_request.author_association)) && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -441,15 +448,15 @@ jobs:
             grep -qF "(./${f#docs/})" docs/SUMMARY.md || { echo "$f is not listed in docs/SUMMARY.md"; exit 1; }
           done
 
-  # The default-feature build's tests. Vault and Keycloak suites skip here;
-  # test-all-features runs them.
+  # The default-feature build's tests. The Vault suite skips and the Keycloak suite is filtered
+  # out here; test-all-features runs them.
   test-default-features:
     needs: changes
     if: needs.changes.outputs.default_packages != ''
     timeout-minutes: 60
     env:
       DEFAULT_PACKAGES: ${{ needs.changes.outputs.default_packages }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false || contains(fromJSON('["MEMBER", "OWNER"]'), github.event.pull_request.author_association)) && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -489,7 +496,7 @@ jobs:
       - name: Test (default features)
         run: |
           cargo nextest run $DEFAULT_PACKAGES --locked \
-            -E 'not test(every_three_task_graph_keeps_the_model_invariants)'
+            -E 'not (test(every_three_task_graph_keeps_the_model_invariants) | test(keycloak_e2e::))'
 
       - name: Stop Postgres
         if: always() && env.PG_CONTAINER != ''
@@ -501,7 +508,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.kind_e2e == 'true' && github.event_name != 'merge_group'
     timeout-minutes: 45
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false || contains(fromJSON('["MEMBER", "OWNER"]'), github.event.pull_request.author_association)) && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -611,7 +618,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     timeout-minutes: 15
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false || contains(fromJSON('["MEMBER", "OWNER"]'), github.event.pull_request.author_association)) && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
