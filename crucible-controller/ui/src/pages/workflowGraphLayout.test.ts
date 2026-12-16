@@ -10,6 +10,7 @@ import {
   INSTANCE_INDENT,
   isPill,
   LAYER_GAP,
+  LOOP_PAD,
   layoutWorkflow,
   mappedFrom,
   NODE_H,
@@ -996,4 +997,62 @@ describe('plumbing labels', () => {
 it('labels a compound dependency with its full operation', () => {
   const condition = 'any(checks.ready, review.approved)';
   expect(edgeWhen({ from: 'checks', to: 'ship', join: 'all', required: true, when: null, condition, aligned: false, keyed: [] })).toBe(condition);
+});
+
+/// root feeds two drafts and a side task in one layer, and judge reads all three but sends back
+/// only the drafts. Ordered on their own, side falls between the drafts, inside any box drawn
+/// round them.
+describe('revise loops', () => {
+  const doc: WorkflowGraphDoc = {
+    workflow_type: 'playbook',
+    result: null,
+    nodes: [
+      task('root'),
+      task('draft-a'),
+      task('side'),
+      task('draft-b'),
+      task('judge', { revise: { tasks: ['draft-a', 'draft-b'], max_rounds: 3 } }),
+      task('sink'),
+    ],
+    edges: [
+      edge('root', 'draft-a'),
+      edge('root', 'side'),
+      edge('root', 'draft-b'),
+      edge('draft-a', 'judge'),
+      edge('side', 'judge'),
+      edge('draft-b', 'judge'),
+      edge('judge', 'sink'),
+    ],
+  };
+  const corners = (path: string) => [...path.matchAll(/(-?[\d.]+) (-?[\d.]+)/g)].map((m) => [Number(m[1]), Number(m[2])]);
+
+  for (const direction of ['LR', 'TD'] as const) {
+    it(`outlines the loop and nothing else (${direction})`, () => {
+      const layout = layoutWorkflow(doc, direction);
+      expect(layout.loops).toHaveLength(1);
+      const [loop] = layout.loops;
+      if (loop === undefined) throw new Error('loop missing');
+      expect(loop.members).toEqual(['draft-a', 'draft-b', 'judge']);
+      expect(loop.maxRounds).toBe(3);
+      const points = corners(loop.path);
+      const xs = points.map(([x]) => x ?? 0);
+      const ys = points.map(([, y]) => y ?? 0);
+      const box = { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
+      for (const node of layout.nodes) {
+        const within =
+          node.x >= box.left && node.x + node.width <= box.right && node.y >= box.top && node.y + node.height <= box.bottom;
+        const clear =
+          node.x + node.width + LOOP_PAD <= box.left ||
+          node.x >= box.right + LOOP_PAD ||
+          node.y + node.height + LOOP_PAD <= box.top ||
+          node.y >= box.bottom + LOOP_PAD;
+        if (loop.members.includes(node.node.name)) expect(within, node.node.name).toBe(true);
+        else expect(clear, node.node.name).toBe(true);
+      }
+    });
+  }
+
+  it('draws no loop for a graph without reviewers', () => {
+    expect(layoutWorkflow({ ...doc, nodes: doc.nodes.map((n) => ({ ...n, revise: null })) }).loops).toEqual([]);
+  });
 });

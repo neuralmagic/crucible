@@ -20,6 +20,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  ViewportPortal,
   type Edge,
   type EdgeProps,
   type EdgeTypes,
@@ -40,6 +41,7 @@ import {
   LINK_STRIP,
   PILL_NOTE_CHAR,
   type LaidOutEdge,
+  type LaidOutLoop,
   type LaidOutNode,
   type LayoutDirection,
   type PillOptions,
@@ -686,6 +688,48 @@ function PlanEdge({ id }: EdgeProps) {
   );
 }
 
+/// Each revise loop outlined round its cards, labelled with its bound, so the loop reads as one
+/// unit. Drawn over the canvas, so it is an outline only and never takes the pointer.
+function ReviseLoops({ loops, width, height }: { loops: LaidOutLoop[]; width: number; height: number }) {
+  const view = useGraphView();
+  if (loops.length === 0) return null;
+  return (
+    <ViewportPortal>
+      <svg
+        className="pointer-events-none absolute left-0 top-0 overflow-visible"
+        width={width}
+        height={height}
+        aria-hidden
+      >
+        {loops.map((loop) => (
+          <path
+            key={loop.reviewer}
+            data-revise-loop={loop.reviewer}
+            d={loop.path}
+            fill="none"
+            style={{
+              stroke: 'var(--ink-3)',
+              strokeWidth: 1,
+              strokeDasharray: '4 3',
+              opacity: view.lit !== null && !loop.members.some((m) => view.lit?.has(m)) ? 0.15 : 1,
+            }}
+          />
+        ))}
+      </svg>
+      {loops.map((loop) => (
+        <span
+          key={loop.reviewer}
+          data-revise-label={loop.reviewer}
+          className="pointer-events-none absolute bg-paper px-1 font-mono text-label tracking-label text-ink-2 uppercase"
+          style={{ transform: `translate(0, -50%) translate(${loop.labelX}px, ${loop.labelY}px)` }}
+        >
+          revise ≤{loop.maxRounds}
+        </span>
+      ))}
+    </ViewportPortal>
+  );
+}
+
 const NODE_TYPES: NodeTypes = { task: TaskCard };
 const PRO_OPTIONS = { hideAttribution: true };
 const EDGE_TYPES: EdgeTypes = { plan: PlanEdge };
@@ -1074,6 +1118,7 @@ function GraphCanvas({
                         </svg>
                       </ControlButton>
                     </Controls>
+                    <ReviseLoops loops={layout.loops} width={layout.width} height={layout.height} />
                     {full && layout.nodes.length >= MINIMAP_FROM && <MiniMap pannable zoomable />}
                   </ReactFlow>
                 </GraphViewContext.Provider>

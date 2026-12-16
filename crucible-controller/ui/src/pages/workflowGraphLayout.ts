@@ -54,9 +54,24 @@ export interface LaidOutEdge {
   spine: boolean;
 }
 
+/// A reviewer's revise loop: the tasks a failing verdict runs again and the reviewer, outlined as
+/// one region so the loop reads as a unit rather than as a back-edge.
+export interface LaidOutLoop {
+  reviewer: string;
+  maxRounds: number;
+  /// Reviewer last; the body in the order the reviewer names it.
+  members: string[];
+  /// The outline: one band per layer the loop spans, stepping in the gutters between them.
+  path: string;
+  /// Where the label sits, on the outline at the start of its first band.
+  labelX: number;
+  labelY: number;
+}
+
 export interface WorkflowLayout {
   nodes: LaidOutNode[];
   edges: LaidOutEdge[];
+  loops: LaidOutLoop[];
   width: number;
   height: number;
   /// Every task each task transitively depends on, including itself.
@@ -89,6 +104,11 @@ const ROW_GAP = 12;
 const PAD = 10;
 const BEND_GUTTER = 14;
 const BEND_GAP = 12;
+/// How far a loop's outline stands off its cards; a card outside the loop keeps a row gap past it.
+export const LOOP_PAD = 10;
+/// Room above a loop's first card for the label that straddles its outline.
+const LOOP_LABEL = 6;
+const LOOP_GAP = ROW_GAP + 2 * LOOP_PAD;
 /// An instance row: its height, its width top down, how far it is indented under its deck left to
 /// right, and the gap between rows.
 export const INSTANCE_H = 24;
@@ -509,7 +529,25 @@ export function layoutWorkflow(
     while (grouped.length <= layer) grouped.push([]);
     grouped[layer]?.push(cell);
   }
-  const { layers, crossings } = orderLayers(grouped, cellParents, cellChildren, segments);
+  const loopOf = new Map<string, string>();
+  const revisers = graph.nodes.filter((n) => n.revise != null && known.has(n.name));
+  for (const reviewer of revisers) {
+    for (const name of [...(reviewer.revise?.tasks ?? []), reviewer.name]) {
+      if (known.has(name) && !loopOf.has(headOf(name))) loopOf.set(headOf(name), reviewer.name);
+    }
+  }
+  const ordered = orderLayers(grouped, cellParents, cellChildren, segments);
+  // A loop's cards sit together in each layer, where its first card fell, so its outline holds
+  // nothing else.
+  const layers = ordered.layers.map((layer) =>
+    layer.flatMap((cell, index) => {
+      const loop = loopOf.get(cell);
+      if (loop === undefined) return [cell];
+      const first = layer.findIndex((other) => loopOf.get(other) === loop);
+      return first === index ? layer.filter((other) => loopOf.get(other) === loop) : [];
+    })
+  );
+  const crossings = countCrossings(layers, segments);
 
   const alongSize = direction === 'LR' ? NODE_W : NODE_H;
   const acrossSize = direction === 'LR' ? NODE_H : NODE_W;
@@ -553,18 +591,20 @@ export function layoutWorkflow(
           .map((e) => (topOf.get(headOf(e.from)) ?? 0) + middleOffset(e.from) - middleOffset(e.to))
       )
     );
+    const gapAfter = (i: number): number =>
+      loopOf.get(cards[i] ?? '') === loopOf.get(cards[i + 1] ?? '') ? ROW_GAP : LOOP_GAP;
     let cursor: number | null = null;
     const tops = cards.map((card, i) => {
       const want = wanted[i] ?? null;
       const top: number = cursor === null ? (want ?? 0) : Math.max(want ?? cursor, cursor);
-      cursor = top + extentOf(card) + ROW_GAP;
+      cursor = top + extentOf(card) + gapAfter(i);
       return top;
     });
     const pulled = tops.flatMap((top, i) => {
       const want = wanted[i] ?? null;
       return want === null ? [] : [top - want];
     });
-    const span = cards.reduce((total, c) => total + extentOf(c), 0) + ROW_GAP * (cards.length - 1);
+    const span = cards.reduce((total, c, i) => total + extentOf(c) + (i > 0 ? gapAfter(i - 1) : 0), 0);
     const shift =
       pulled.length > 0
         ? pulled.reduce((a, b) => a + b, 0) / pulled.length
@@ -578,12 +618,15 @@ export function layoutWorkflow(
       bottom: Math.max(...cards.map((card) => (topOf.get(card) ?? 0) + extentOf(card))),
     };
   });
-  const lowest = Math.min(0, ...topOf.values());
+  const margin = (card: string): number => (loopOf.has(card) ? LOOP_PAD + LOOP_LABEL : 0);
+  const lowest = Math.min(0, ...[...topOf].map(([card, top]) => top - margin(card)));
   for (const [card, top] of topOf) topOf.set(card, top - lowest + PAD);
   const bottomOf = (layer: string[]): number =>
     Math.max(
       PAD,
-      ...layer.filter((c) => byName.has(c)).map((c) => (topOf.get(c) ?? PAD) + extentOf(c))
+      ...layer
+        .filter((c) => byName.has(c))
+        .map((c) => (topOf.get(c) ?? PAD) + extentOf(c) + (loopOf.has(c) ? LOOP_PAD : 0))
     );
 
   // Bends live in a lane past the cards of their own layer, so a layer-skipping edge routes
@@ -757,6 +800,65 @@ export function layoutWorkflow(
     });
   });
 
+  const loops: LaidOutLoop[] = revisers.flatMap((reviewer) => {
+    const cards = [...loopOf].filter(([, loop]) => loop === reviewer.name).map(([card]) => card);
+    const spans = new Map<number, [number, number]>();
+    for (const card of cards) {
+      const layer = layerIndex.get(card) ?? 0;
+      const top = topOf.get(card) ?? PAD;
+      const [lo, hi] = spans.get(layer) ?? [Infinity, -Infinity];
+      spans.set(layer, [Math.min(lo, top - LOOP_PAD), Math.max(hi, top + extentOf(card) + LOOP_PAD)]);
+    }
+    const held = [...spans.keys()].sort((a, b) => a - b);
+    const first = held[0];
+    const last = held[held.length - 1];
+    if (first === undefined || last === undefined) return [];
+    // A layer the loop skips takes the band its neighbours share.
+    const bands: { from: number; to: number; lo: number; hi: number }[] = [];
+    for (let layer = first; layer <= last; layer += 1) {
+      const before = bands[bands.length - 1];
+      let span = spans.get(layer);
+      if (span === undefined) {
+        const next = held.find((l) => l > layer);
+        const after = next === undefined ? undefined : spans.get(next);
+        const lo = Math.max(before?.lo ?? -Infinity, after?.[0] ?? -Infinity);
+        const hi = Math.min(before?.hi ?? Infinity, after?.[1] ?? Infinity);
+        span = lo < hi ? [lo, hi] : [before?.lo ?? 0, before?.hi ?? 0];
+      }
+      const start = alongAt[layer] ?? PAD;
+      const end = start + (depths[layer] ?? alongSize);
+      bands.push({
+        from: layer === first ? start - LOOP_PAD : start - (gaps[layer - 1] ?? LAYER_GAP) / 2,
+        to: layer === last ? end + LOOP_PAD : end + (gaps[layer] ?? LAYER_GAP) / 2,
+        lo: span[0],
+        hi: span[1],
+      });
+    }
+    const outline: Along[] = [
+      ...bands.flatMap((b): Along[] => [[b.from, b.lo], [b.to, b.lo]]),
+      ...[...bands].reverse().flatMap((b): Along[] => [[b.to, b.hi], [b.from, b.hi]]),
+    ];
+    const path =
+      outline
+        .map((point, i) => {
+          const [x, y] = toXY(direction, point);
+          return `${i === 0 ? 'M' : 'L'} ${x} ${y}`;
+        })
+        .join(' ') + ' Z';
+    const head = bands[0];
+    const [labelX, labelY] = toXY(direction, [(head?.from ?? 0) + LOOP_PAD, head?.lo ?? 0]);
+    return [
+      {
+        reviewer: reviewer.name,
+        maxRounds: reviewer.revise?.max_rounds ?? 0,
+        members: [...(reviewer.revise?.tasks ?? []), reviewer.name].filter((n) => known.has(n)),
+        path,
+        labelX,
+        labelY,
+      },
+    ];
+  });
+
   // Tracing an instance lights its deck: the row is the deck dealt out.
   const lineage = new Map<string, string[]>();
   for (const edge of edges) lineage.set(edge.to, [...(lineage.get(edge.to) ?? []), edge.from]);
@@ -768,6 +870,7 @@ export function layoutWorkflow(
   return {
     nodes,
     edges: laidEdges,
+    loops,
     width,
     height,
     ancestry: ancestryOf(graph.nodes, lineage),

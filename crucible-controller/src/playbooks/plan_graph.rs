@@ -102,6 +102,13 @@ pub struct BlockDto {
     pub duration: Option<String>,
 }
 
+/// A reviewer's send-back: the tasks a failing verdict runs again, by path, and the most rounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReviseDto {
+    pub tasks: Vec<String>,
+    pub max_rounds: u32,
+}
+
 /// A node of the graph: a root task by name, a task inside a block by template path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GraphNodeDto {
@@ -139,6 +146,9 @@ pub struct GraphNodeDto {
     pub keyed: Vec<String>,
     /// Set when the task runs only on some answers of a route.
     pub when: Option<WhenDto>,
+    /// Set on a reviewer.
+    #[serde(default)]
+    pub revise: Option<ReviseDto>,
     /// A route's question ids; empty for any other task.
     #[serde(default)]
     #[schema(required = true)]
@@ -278,6 +288,8 @@ struct CompiledTask {
     keyed: Vec<CompiledRef>,
     #[serde(default)]
     when: Option<CompiledWhen>,
+    #[serde(default)]
+    revise: Option<crucible::plan::ir::Revise>,
     #[serde(default)]
     questions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
     #[serde(default)]
@@ -549,6 +561,10 @@ fn reduce(
                 .map(|keyed| format!("{}.{}", path(&keyed.task), keyed.field))
                 .collect(),
             when: task.when.as_ref().and_then(|when| route_dto(when, &path)),
+            revise: task.revise.map(|revise| ReviseDto {
+                tasks: revise.tasks.iter().map(|t| path(t.as_str())).collect(),
+                max_rounds: revise.max_rounds,
+            }),
             questions: task.questions.into_keys().collect(),
             session: task.session,
             harness: task.harness,
@@ -670,6 +686,40 @@ mod tests {
             })
         );
         assert_eq!(node(&graph, "seed").call, None);
+    }
+
+    /// Inside a block a reviewer names what it sends back by path, as every other reference is.
+    #[test]
+    fn a_reviewer_carries_what_it_sends_back_by_path() {
+        let graph = graph_from_compiled(
+            br#"{"type":"playbook","task":[
+              {"name":"trial","kind":"block","depends_on":[],"task":[
+                {"name":"draft","kind":"command","command":"true","depends_on":[]},
+                {"name":"test","kind":"command","command":"true","depends_on":["draft"]},
+                {"name":"judge","kind":"agent","prompt":"judge","depends_on":["test"],
+                 "revise":{"tasks":["draft","test"],"max_rounds":3}}
+              ]},
+              {"name":"lone","kind":"command","command":"true","depends_on":[]},
+              {"name":"check","kind":"agent","prompt":"check","depends_on":["lone"],
+               "revise":{"task":"lone","max_rounds":2}}
+            ]}"#,
+        )
+        .expect("reduces");
+        assert_eq!(
+            node(&graph, "trial/judge").revise,
+            Some(ReviseDto {
+                tasks: vec!["trial/draft".into(), "trial/test".into()],
+                max_rounds: 3,
+            })
+        );
+        assert_eq!(
+            node(&graph, "check").revise,
+            Some(ReviseDto {
+                tasks: vec!["lone".into()],
+                max_rounds: 2
+            })
+        );
+        assert_eq!(node(&graph, "trial/test").revise, None);
     }
 
     #[test]
