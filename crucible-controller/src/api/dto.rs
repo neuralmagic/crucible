@@ -1,9 +1,9 @@
 use crate::api::state::*;
 use crate::client::Db;
 use crate::dto::dto;
-use crate::issues::model::{InputKind, Issue, Scope};
+use crate::issues::model::Issue;
 use crate::model::LedgerDay;
-use crate::runs::model::{Candidate, Run, TaskName};
+use crate::runs::model::{Run, TaskName};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -53,120 +53,6 @@ impl LongText {
     }
 }
 
-/// The source an issue came from, tagged for the SPA to `switch` on. Mirrors [`crate::issues::model::InputKind`].
-#[derive(Debug, Serialize, ToSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum InputKindDto {
-    #[serde(rename = "github")]
-    GitHub {
-        owner: String,
-        repo: String,
-        number: u64,
-    },
-    Scenario {
-        id: String,
-    },
-    Jira {
-        site: String,
-        project: String,
-        number: u64,
-    },
-    /// One launch of a registered playbook pack: `playbook` is the registry id, `launch` the
-    /// per-launch uuid.
-    Playbook {
-        playbook: String,
-        launch: String,
-    },
-    /// An unrecognized or unparseable kind: inert, rendered with no kind-specific affordances.
-    Unknown {
-        tag: String,
-    },
-}
-
-impl From<InputKind> for InputKindDto {
-    fn from(k: InputKind) -> Self {
-        match k {
-            InputKind::GitHub {
-                owner,
-                repo,
-                number,
-            } => InputKindDto::GitHub {
-                owner,
-                repo,
-                number,
-            },
-            InputKind::Scenario { id } => InputKindDto::Scenario { id },
-            InputKind::Jira {
-                site,
-                project,
-                number,
-            } => InputKindDto::Jira {
-                site,
-                project,
-                number,
-            },
-            InputKind::Playbook { playbook, launch } => InputKindDto::Playbook { playbook, launch },
-            InputKind::Unknown { tag } => InputKindDto::Unknown { tag },
-        }
-    }
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct IssueDto {
-    pub key: String,
-    pub repo: String,
-    pub kind: InputKindDto,
-    pub tier: Option<String>,
-    /// The ranker's affinity verdict (`perf` | `perf-adjacent` | `unrelated`); null when ranked
-    /// before affinity existed (or never ranked).
-    pub affinity: Option<String>,
-    pub status: String,
-    pub priority: i64,
-    pub evidence_url: Option<String>,
-    /// Truncated by `GET /api/issues`, whole on `GET /api/issues/{key}`.
-    pub parked_reason: Option<LongText>,
-    pub parked_by: Option<String>,
-    pub updated_at: String,
-    /// GitHub's last-activity stamp for the upstream issue (RFC 3339); null for pre-backfill relics.
-    pub upstream_updated_at: Option<String>,
-    pub title: Option<String>,
-    pub author: Option<String>,
-    pub labels: Vec<String>,
-    /// The latest kept-candidate draft PR this issue's runs opened (via
-    /// `candidates.pr_url` → runs → scopes), or null when no PR has been kept. Distinct from a
-    /// scope's `approval_pr`, which is the human-approval PR.
-    pub pr_url: Option<String>,
-    /// Whether `parked_reason` is [`ParkReason::StaleAlreadyImplemented`] — the grounded ranker
-    /// found the ask already implemented, so a human should go close it upstream. Computed
-    /// server-side so the SPA never needs to know the reason's wording.
-    pub stale_closable: bool,
-    /// The branch/tag a turn clones for this issue, or null for the repo's default. Accepted at
-    /// adopt time and echoed on that ack, but the ack is the only place it was ever readable —
-    /// which left no way to check what an adopted issue is actually pointed at.
-    pub git_ref: Option<String>,
-    /// The broker contract codegen runs under, or null for local measure. Same story as `git_ref`.
-    pub codegen_contract: Option<String>,
-    /// The inference provider this issue's launch pinned, or null to resolve through the configured
-    /// defaults at each dispatch.
-    pub agent_provider: Option<String>,
-    /// The model pinned alongside it; null takes the resolved provider's default.
-    pub agent_model: Option<String>,
-}
-
-impl IssueDto {}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ScopeDto {
-    pub id: i64,
-    pub pack_digest: Option<String>,
-    pub check_outcome: Option<String>,
-    pub stale: bool,
-    pub approval_pr: Option<String>,
-    pub approved_by: Option<String>,
-    pub approved_at: Option<String>,
-    pub exposure: ExposureDto,
-}
-
 /// What a run of one pack revision may write and reach, plus the presentation block every surface
 /// renders from it. `document` and `digest` are null for a row that stored no document, for which
 /// `lines` carries the undeclared marker.
@@ -207,23 +93,6 @@ impl TryFrom<&crate::playbooks::exposure::Extraction> for ExposureDto {
     }
 }
 
-impl From<Scope> for ScopeDto {
-    fn from(s: Scope) -> Self {
-        let mut exposure = ExposureDto::new(s.exposure, s.exposure_digest);
-        exposure.approved_digest = s.approved_exposure_digest;
-        ScopeDto {
-            id: s.id,
-            pack_digest: s.pack_digest,
-            check_outcome: s.check_outcome,
-            stale: s.stale,
-            approval_pr: s.approval_pr,
-            approved_by: s.approved_by,
-            approved_at: s.approved_at,
-            exposure,
-        }
-    }
-}
-
 /// The run and call task that dispatched a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct RunParentDto {
@@ -251,17 +120,12 @@ pub struct RunDto {
     /// The name people read the run by (`benevolent-monkey`); null for a run from before names.
     #[schema(value_type = Option<String>)]
     pub name: Option<crate::runs::names::RunName>,
-    pub scope: Option<i64>,
-    /// The issue key + repo this run belongs to (via `runs.scope → scopes.issue → issues.repo`,
-    /// the same join the leaderboard uses). Both `None` when the run has no scope; carried on the
-    /// DTO so the run-detail header renders its issue backlink + repo without a leaderboard lookup.
     pub issue_key: Option<String>,
     pub repo: Option<String>,
     pub identity_digest: Option<String>,
     pub status: String,
     pub pod: Option<String>,
     pub session_uri: Option<String>,
-    pub best_score: Option<f64>,
     pub cost_usd: Option<f64>,
     /// Where the engine ran: `pod` (a controller-owned work pod) or `local` (a supervised
     /// subprocess on the controller's own machine).
@@ -316,14 +180,12 @@ impl RunDto {
             image_override: r.image.overridden,
             run_id: r.run_id,
             name: r.name,
-            scope: r.scope,
             issue_key,
             repo,
             identity_digest: r.identity_digest,
             status: r.status,
             pod: r.pod,
             session_uri: r.session_uri,
-            best_score: r.best_score,
             cost_usd: r.cost_usd,
             dispatch: r.dispatch.as_str().to_string(),
             cluster: r.location.cluster,
@@ -353,27 +215,10 @@ impl AgentPinDto {
     }
 }
 
-dto! {
-    pub struct CandidateDto: From<c: Candidate> {
-        pub run_id: String,
-        pub kind: Option<String>,
-        pub lane: Option<i64>,
-        pub iter: Option<i64>,
-        pub score: Option<f64>,
-        pub decision: Option<String>,
-        pub worktree: Option<String>,
-        pub sandbox: Option<String>,
-        pub pr_url: Option<String>,
-        pub branch: Option<String>,
-    }
-}
-
-/// A run plus its per-candidate rows — the shape `GET /api/runs/:run_id` returns and the
-/// issue-detail provenance nests.
+/// A run and the tools its agent was granted — the shape `GET /api/runs/:run_id` returns.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RunDetail {
     pub run: RunDto,
-    pub candidates: Vec<CandidateDto>,
     /// The MCP servers the run's agent was granted at dispatch; absent when it was granted none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_tools: Vec<crate::runs::agent_tools::AgentTool>,
@@ -762,13 +607,6 @@ impl From<(&crate::playbooks::exposure::ExposureOutput, &[TaskName])> for GraphO
             source: OutputSourceDto::parse(output.source.as_deref()),
         }
     }
-}
-
-/// A scope plus every run it launched, each with its candidates.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ScopeDetail {
-    pub scope: ScopeDto,
-    pub runs: Vec<RunDetail>,
 }
 
 dto! {
@@ -1307,54 +1145,6 @@ mod tests {
                 .unwrap_or_default()
                 .contains("does not match")
         );
-    }
-
-    /// The wire discriminant must match `InputKind::tag()`, the DB/metrics label.
-    #[test]
-    fn input_kind_dto_discriminant_matches_tag() {
-        let github = InputKindDto::from(InputKind::GitHub {
-            owner: "neuralmagic".to_string(),
-            repo: "crucible".to_string(),
-            number: 1,
-        });
-        let value = serde_json::to_value(&github).expect("serialize");
-        assert_eq!(value["type"], "github");
-        assert_eq!(
-            value["type"],
-            InputKind::GitHub {
-                owner: "neuralmagic".to_string(),
-                repo: "crucible".to_string(),
-                number: 1,
-            }
-            .tag()
-        );
-
-        let scenario = InputKindDto::from(InputKind::Scenario {
-            id: "s1".to_string(),
-        });
-        let value = serde_json::to_value(&scenario).expect("serialize");
-        assert_eq!(value["type"], "scenario");
-
-        let jira = InputKindDto::from(InputKind::Jira {
-            site: "example".to_string(),
-            project: "ACME".to_string(),
-            number: 1234,
-        });
-        let value = serde_json::to_value(&jira).expect("serialize");
-        assert_eq!(value["type"], "jira");
-        assert_eq!(value["site"], "example");
-        assert_eq!(value["project"], "ACME");
-        assert_eq!(value["number"], 1234);
-
-        let launch = InputKind::Playbook {
-            playbook: "survey".to_string(),
-            launch: "0199c0de-7c2c-71a5-8000-000000000001".to_string(),
-        };
-        let value = serde_json::to_value(InputKindDto::from(launch.clone())).expect("serialize");
-        assert_eq!(value["type"], "playbook");
-        assert_eq!(value["type"], launch.tag());
-        assert_eq!(value["playbook"], "survey");
-        assert_eq!(value["launch"], "0199c0de-7c2c-71a5-8000-000000000001");
     }
 
     #[test]

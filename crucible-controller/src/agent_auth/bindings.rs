@@ -648,13 +648,11 @@ mod tests {
             &pool,
             &crate::NewRun {
                 run_id: "run-c".into(),
-                scope: None,
                 issue: None,
                 identity_digest: None,
                 status: "running".into(),
                 pod: Some("crucible-run-c".into()),
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )
@@ -710,13 +708,11 @@ mod tests {
                 &pool,
                 &crate::NewRun {
                     run_id: run_id.into(),
-                    scope: None,
                     issue: None,
                     identity_digest: None,
                     status: "running".into(),
                     pod: pod.map(str::to_string),
                     session_uri: None,
-                    best_score: None,
                     cost_usd: None,
                 },
             )

@@ -25,7 +25,7 @@ fn db_with_metrics(pool: PgPool) -> (Db, crate::metrics::Metrics, tempfile::Temp
 }
 
 /// Completing a run moves `crucible_runs_total{outcome,repo}` and observes the run's parsed
-/// duration/iterations — the ingest choke point in `complete_run`.
+/// duration — the ingest choke point in `complete_run`.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn complete_run_moves_the_run_counter(pool: PgPool) -> Result<()> {
     let (db, metrics, _dir) = db_with_metrics(pool);
@@ -47,36 +47,15 @@ async fn complete_run_moves_the_run_counter(pool: PgPool) -> Result<()> {
     assert!(
         crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::New, Status::Scoped).await?
     );
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "o/r#7".into(),
-            pack_digest: Some("v1:beef".into()),
-            check_outcome: Some("PASS".into()),
-        },
-    )
-    .await?;
     crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::Scoped, Status::Running).await?;
 
     let log = [
-        r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":200.0}}"#,
-        r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","score":180.0}}"#,
         r#"{"v":1,"kind":"budget","spent":1.25,"elapsed_secs":640}"#,
-        r#"{"v":1,"kind":"summary","best_score":180.0}"#,
         r#"{"v":1,"kind":"shutdown","outcome":"finished"}"#,
     ]
     .join("\n");
 
-    complete_run(
-        &db,
-        "o/r#7",
-        Some(scope_id),
-        "run-7",
-        Some("pod-7"),
-        &log,
-        None,
-    )
-    .await?;
+    complete_run(&db, "o/r#7", "run-7", Some("pod-7"), &log).await?;
 
     let text = metrics.gather(crate::api::metrics::gauge_state(&db, Some(50.0)).await?)?;
     assert!(
@@ -200,37 +179,15 @@ async fn an_idle_tick_creates_no_span_but_an_ingest_still_traces(pool: PgPool) -
     assert!(
         crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::New, Status::Scoped).await?
     );
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &NewScope {
-            issue: "o/r#7".into(),
-            pack_digest: Some("v1:beef".into()),
-            check_outcome: Some("PASS".into()),
-        },
-    )
-    .await?;
     assert!(
         crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::Scoped, Status::Running)
             .await?
     );
-    let log = [
-        r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":200.0}}"#,
-        r#"{"v":1,"kind":"summary","best_score":180.0}"#,
-        r#"{"v":1,"kind":"shutdown","outcome":"finished"}"#,
-    ]
-    .join("\n");
+    let log = [r#"{"v":1,"kind":"shutdown","outcome":"finished"}"#].join("\n");
 
-    complete_run(
-        &db,
-        "o/r#7",
-        Some(scope_id),
-        "run-7",
-        Some("pod-7"),
-        &log,
-        None,
-    )
-    .with_subscriber(dispatch.clone())
-    .await?;
+    complete_run(&db, "o/r#7", "run-7", Some("pod-7"), &log)
+        .with_subscriber(dispatch.clone())
+        .await?;
 
     let out = spans();
     assert!(
@@ -321,31 +278,13 @@ async fn complete_run_parks_an_errored_outcome(pool: PgPool) -> Result<()> {
         crate::issues::store::claim_issue(db.pool(), "owner/repo#8", Status::New, Status::Running)
             .await?
     );
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &NewScope {
-            issue: "owner/repo#8".into(),
-            pack_digest: Some("v1:abc".into()),
-            check_outcome: Some("PASS".into()),
-        },
-    )
-    .await?;
     let log = [
         r#"{"v":1,"kind":"phase","phase":"baseline","iter":0}"#,
         r#"{"v":1,"kind":"shutdown","outcome":"error","reason":"baseline measurement invalid: measure produced no JSON line"}"#,
     ]
     .join("\n");
 
-    complete_run(
-        &db,
-        "owner/repo#8",
-        Some(scope_id),
-        "run-8",
-        Some("loop-8"),
-        &log,
-        None,
-    )
-    .await?;
+    complete_run(&db, "owner/repo#8", "run-8", Some("loop-8"), &log).await?;
 
     let iss = crate::issues::store::get_issue(db.pool(), "owner/repo#8")
         .await?
@@ -380,7 +319,7 @@ async fn complete_run_parks_a_playbook_run_that_reached_its_wall_clock_ceiling(
     ]
     .join("\n");
 
-    let disposition = complete_run(&db, key, None, "run-ceiling", None, &log, None).await?;
+    let disposition = complete_run(&db, key, "run-ceiling", None, &log).await?;
 
     assert_eq!(disposition, crate::runs::workpod::RunDisposition::Errored);
     let iss = crate::issues::store::get_issue(db.pool(), key)
@@ -420,7 +359,7 @@ async fn an_errored_park_carries_the_failing_tasks_cause(pool: PgPool) -> Result
     ]
     .join("\n");
 
-    let disposition = complete_run(&db, "owner/repo#12", None, "run-12", None, &log, None).await?;
+    let disposition = complete_run(&db, "owner/repo#12", "run-12", None, &log).await?;
 
     assert_eq!(disposition, crate::runs::workpod::RunDisposition::Errored);
     let reason = crate::issues::store::get_issue(db.pool(), "owner/repo#12")
@@ -463,16 +402,7 @@ async fn complete_run_names_the_transport_losses_a_finished_run_carried(
         r#"{"v":1,"kind":"shutdown","outcome":"finished","reason":"completed"}"#,
     ]
     .join("\n");
-    complete_run(
-        &db,
-        "owner/repo#71",
-        None,
-        "run-71",
-        Some("loop-71"),
-        &log,
-        None,
-    )
-    .await?;
+    complete_run(&db, "owner/repo#71", "run-71", Some("loop-71"), &log).await?;
     assert_eq!(
         crate::issues::store::get_issue(db.pool(), "owner/repo#71")
             .await?
@@ -503,35 +433,14 @@ async fn complete_run_ingests_and_advances_running_to_done(pool: PgPool) -> Resu
         crate::issues::store::claim_issue(db.pool(), "owner/repo#7", Status::New, Status::Running)
             .await?
     );
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &NewScope {
-            issue: "owner/repo#7".into(),
-            pack_digest: Some("v1:abc".into()),
-            check_outcome: Some("PASS".into()),
-        },
-    )
-    .await?;
 
     let log = [
-        r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":200.0}}"#,
-        r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","score":230.0}}"#,
         r#"{"v":1,"kind":"budget","spent":1.1,"elapsed_secs":120}"#,
-        r#"{"v":1,"kind":"summary","rows":[],"gate":"bench","best_score":230.0}"#,
         r#"{"v":1,"kind":"shutdown","outcome":"finished","reason":"done"}"#,
     ]
     .join("\n");
 
-    complete_run(
-        &db,
-        "owner/repo#7",
-        Some(scope_id),
-        "run-7",
-        Some("loop-7"),
-        &log,
-        None,
-    )
-    .await?;
+    complete_run(&db, "owner/repo#7", "run-7", Some("loop-7"), &log).await?;
 
     assert_eq!(
         crate::issues::store::get_issue(db.pool(), "owner/repo#7")
@@ -540,16 +449,11 @@ async fn complete_run_ingests_and_advances_running_to_done(pool: PgPool) -> Resu
             .status,
         Status::Done
     );
-    let run = sqlx::query!(r#"SELECT best_score, cost_usd, status FROM runs WHERE run_id='run-7'"#)
+    let run = sqlx::query!(r#"SELECT cost_usd, status FROM runs WHERE run_id='run-7'"#)
         .fetch_one(db.pool())
         .await?;
-    assert_eq!(run.best_score, Some(230.0));
     assert_eq!(run.status, "finished");
-    let cands =
-        sqlx::query!(r#"SELECT COUNT(*) AS "n!: i64" FROM candidates WHERE run_id='run-7'"#)
-            .fetch_one(db.pool())
-            .await?;
-    assert_eq!(cands.n, 2);
+    assert_eq!(run.cost_usd, Some(1.1));
     Ok(())
 }
 
@@ -674,36 +578,25 @@ impl crate::runs::workpod::PodDispatcher for GoneRunPodDispatcher {
     }
 }
 
-/// Seed an issue at `running` with a scope and a live run row carrying a pod name — the state
+/// Seed an issue at `running` with a live run row carrying a pod name — the state
 /// `ingest_completion` reads on the pod watch's completion edge.
-async fn seed_running_pod_run(db: &Db, key: &str, run_id: &str, pod: &str) -> Result<i64> {
+async fn seed_running_pod_run(db: &Db, key: &str, run_id: &str, pod: &str) -> Result<()> {
     crate::issues::store::upsert_issue(db.pool(), &sample_issue(key)).await?;
     assert!(crate::issues::store::claim_issue(db.pool(), key, Status::New, Status::Running).await?);
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &NewScope {
-            issue: key.into(),
-            pack_digest: Some("v1:abc".into()),
-            check_outcome: Some("PASS".into()),
-        },
-    )
-    .await?;
     crate::runs::store::insert_run(
         db.pool(),
         &NewRun {
             run_id: run_id.into(),
-            scope: Some(scope_id),
-            issue: None,
+            issue: Some(key.into()),
             identity_digest: None,
             status: "running".into(),
             pod: Some(pod.into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
     .await?;
-    Ok(scope_id)
+    Ok(())
 }
 
 /// The stranded-session blocker, fixed end to end: nothing stored yet, the pod terminal with the
@@ -721,12 +614,9 @@ async fn ingest_completion_scrapes_the_session_from_the_finished_pods_logs(
     let logs = [
         "podman login noise",
         "Trying to pull ghcr.io/x/sandbox:latest...",
-        r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":200.0}}"#, // the live tee leg
+        r#"{"v":1,"kind":"budget","spent":0.4,"elapsed_secs":30}"#, // the live tee leg
         "=================== SESSION (rc=0) ===================",
-        r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":200.0}}"#,
-        r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","score":230.0}}"#,
         r#"{"v":1,"kind":"budget","spent":1.1,"elapsed_secs":120}"#,
-        r#"{"v":1,"kind":"summary","rows":[],"gate":"bench","best_score":230.0}"#,
         r#"{"v":1,"kind":"shutdown","outcome":"finished","reason":"done"}"#,
     ]
     .join("\n");
@@ -744,7 +634,7 @@ async fn ingest_completion_scrapes_the_session_from_the_finished_pods_logs(
             .as_deref(),
         Some(
             "podman login noise\nTrying to pull ghcr.io/x/sandbox:latest...\n\
-             {\"v\":1,\"kind\":\"row\",\"row\":{\"iter\":0,\"decision\":\"baseline\",\"score\":200.0}}\n"
+             {\"v\":1,\"kind\":\"budget\",\"spent\":0.4,\"elapsed_secs\":30}\n"
         ),
         "the pod's own output before the delimiter outlives the pod"
     );
@@ -752,7 +642,7 @@ async fn ingest_completion_scrapes_the_session_from_the_finished_pods_logs(
         .await?
         .expect("the scraped session log was stored");
     assert!(
-        written.starts_with(r#"{"v":1,"kind":"row""#),
+        written.starts_with(r#"{"v":1,"kind":"budget","spent":1.1"#),
         "only the post-delimiter dump landed: {written}"
     );
     assert_eq!(
@@ -762,11 +652,10 @@ async fn ingest_completion_scrapes_the_session_from_the_finished_pods_logs(
             .status,
         Status::Done
     );
-    let run = sqlx::query!(r#"SELECT status, best_score FROM runs WHERE run_id='run-40'"#)
+    let run = sqlx::query!(r#"SELECT status FROM runs WHERE run_id='run-40'"#)
         .fetch_one(db.pool())
         .await?;
     assert_eq!(run.status, "finished");
-    assert_eq!(run.best_score, Some(230.0));
     Ok(())
 }
 
@@ -787,10 +676,7 @@ async fn seed_uploaded_run_session(pool: &sqlx::PgPool, run_id: &str, ndjson: &s
 
 fn finished_loop_session() -> String {
     [
-        r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":200.0}}"#,
-        r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","score":245.0}}"#,
         r#"{"v":1,"kind":"budget","spent":1.4,"elapsed_secs":90}"#,
-        r#"{"v":1,"kind":"summary","rows":[],"gate":"bench","best_score":245.0}"#,
         r#"{"v":1,"kind":"shutdown","outcome":"finished","reason":"done"}"#,
     ]
     .join("\n")
@@ -841,11 +727,10 @@ async fn ingest_completion_takes_the_uploaded_run_session(pool: PgPool) -> Resul
             .status,
         Status::Done,
     );
-    let run = sqlx::query!(r#"SELECT status, best_score FROM runs WHERE run_id='run-43'"#)
+    let run = sqlx::query!(r#"SELECT status FROM runs WHERE run_id='run-43'"#)
         .fetch_one(db.pool())
         .await?;
     assert_eq!(run.status, "finished");
-    assert_eq!(run.best_score, Some(245.0));
     assert!(
         matches!(
             crate::runs::pod_token::verify(db.pool(), &token).await,
@@ -929,13 +814,11 @@ async fn a_playbook_issue_with_a_live_pod_run_completes_instead_of_self_healing(
         db.pool(),
         &NewRun {
             run_id: run_id.clone(),
-            scope: None,
             issue: Some(key.into()),
             identity_digest: None,
             status: "running".into(),
             pod: Some("crucible-run-playbook-survey".into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -1288,9 +1171,8 @@ async fn ingest_completion_parks_a_truncated_session_without_shutdown(pool: PgPo
     // No delimiter (rotation ate the tail dump) — the live-streamed tee lines, last one torn.
     let logs = [
         "Trying to pull ghcr.io/x/sandbox:latest...",
-        r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":200.0}}"#,
-        r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","score":230.0}}"#,
-        r#"{"v":1,"kind":"row","row":{"iter":2,"deci"#,
+        r#"{"v":1,"kind":"budget","spent":0.4,"elapsed_secs":30}"#,
+        r#"{"v":1,"kind":"budget","spe"#,
     ]
     .join("\n");
     cfg.runtime.dispatcher = std::sync::Arc::new(RunPodDispatcher {
@@ -1301,11 +1183,10 @@ async fn ingest_completion_parks_a_truncated_session_without_shutdown(pool: PgPo
     let outcome = ingest_completion(&db, &cfg, "owner/repo#43").await;
 
     assert!(!outcome?, "a session without shutdown is not complete");
-    let run = sqlx::query!(r#"SELECT status, best_score FROM runs WHERE run_id='run-43'"#)
+    let run = sqlx::query!(r#"SELECT status FROM runs WHERE run_id='run-43'"#)
         .fetch_one(db.pool())
         .await?;
     assert_eq!(run.status, "infrastructure-error");
-    assert_eq!(run.best_score, None, "uncommitted rows are not finalized");
     let issue = crate::issues::store::get_issue(db.pool(), "owner/repo#43")
         .await?
         .expect("issue");
@@ -1533,16 +1414,7 @@ async fn a_finished_playbook_run_stores_the_cursor_value(pool: PgPool) -> Result
     seed_registered_playbook(&db, "survey").await;
     let scheduled = scheduled_launch_with_cursor(&db, key).await;
 
-    complete_run(
-        &db,
-        key,
-        None,
-        "run-cursor",
-        None,
-        &playbook_log("finished"),
-        None,
-    )
-    .await?;
+    complete_run(&db, key, "run-cursor", None, &playbook_log("finished")).await?;
 
     assert_eq!(
         crate::issues::store::get_issue(db.pool(), key)
@@ -1569,16 +1441,7 @@ async fn an_errored_playbook_run_leaves_the_cursor_alone(pool: PgPool) -> Result
     seed_registered_playbook(&db, "survey").await;
     let scheduled = scheduled_launch_with_cursor(&db, key).await;
 
-    complete_run(
-        &db,
-        key,
-        None,
-        "run-cursor",
-        None,
-        &playbook_log("error"),
-        None,
-    )
-    .await?;
+    complete_run(&db, key, "run-cursor", None, &playbook_log("error")).await?;
 
     assert_eq!(
         crate::issues::store::get_issue(db.pool(), key)
@@ -1605,16 +1468,7 @@ async fn a_stopped_run_leaves_the_cursor_alone(pool: PgPool) -> Result<()> {
     seed_registered_playbook(&db, "survey").await;
     let scheduled = scheduled_launch_with_cursor(&db, key).await;
 
-    complete_run(
-        &db,
-        key,
-        None,
-        "run-cursor",
-        None,
-        &playbook_log("stopped"),
-        None,
-    )
-    .await?;
+    complete_run(&db, key, "run-cursor", None, &playbook_log("stopped")).await?;
 
     assert_eq!(
         crate::issues::store::get_issue(db.pool(), key)
@@ -2434,13 +2288,11 @@ async fn a_restart_adopts_the_local_runs_it_orphaned(pool: PgPool) -> Result<()>
             db.pool(),
             &crucible_controller::NewRun {
                 run_id: run_id.clone(),
-                scope: None,
                 issue: Some(key.to_string()),
                 identity_digest: None,
                 status: "running".to_string(),
                 pod: None,
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )
@@ -2818,14 +2670,13 @@ async fn seed_playbook_pod_run(
     seed_registered_playbook(db, "survey").await;
     adopt_launch(db, key, 3.5).await;
     assert!(crate::issues::store::claim_issue(db.pool(), key, Status::New, Status::Running).await?);
-    insert_running_run_pod(db, key, run_id, None, pod, cluster, age).await
+    insert_running_run_pod(db, key, run_id, pod, cluster, age).await
 }
 
 async fn insert_running_run_pod(
     db: &Db,
     key: &str,
     run_id: &str,
-    scope: Option<i64>,
     pod: &str,
     cluster: &str,
     age: std::time::Duration,
@@ -2834,13 +2685,11 @@ async fn insert_running_run_pod(
         db.pool(),
         &NewRun {
             run_id: run_id.into(),
-            scope,
             issue: Some(key.into()),
             identity_digest: None,
             status: "running".into(),
             pod: Some(pod.into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -3112,7 +2961,7 @@ async fn a_deleted_pod_of_a_human_parked_run_is_recorded_lost_by_the_resync(
     let cfg = cfg_with(dir.path(), Profile::default());
     let key = "owner/repo#120";
     let pod = "crucible-run-scenario-120";
-    let scope = seed_running_pod_run(&db, key, "run-120", pod).await?;
+    seed_running_pod_run(&db, key, "run-120", pod).await?;
     sqlx::query("DELETE FROM runs WHERE run_id = 'run-120'")
         .execute(db.pool())
         .await?;
@@ -3120,7 +2969,6 @@ async fn a_deleted_pod_of_a_human_parked_run_is_recorded_lost_by_the_resync(
         &db,
         key,
         "run-120",
-        Some(scope),
         pod,
         "waldorf",
         std::time::Duration::from_secs(60 * 60),
@@ -3393,7 +3241,7 @@ async fn a_loop_pod_is_bounded_by_the_loop_run_max_age(pool: PgPool) -> Result<(
     };
     let key = "owner/repo#121";
     let pod = "crucible-run-121";
-    let scope = seed_running_pod_run(&db, key, "run-121", pod).await?;
+    seed_running_pod_run(&db, key, "run-121", pod).await?;
     sqlx::query("DELETE FROM runs WHERE run_id = 'run-121'")
         .execute(db.pool())
         .await?;
@@ -3401,7 +3249,6 @@ async fn a_loop_pod_is_bounded_by_the_loop_run_max_age(pool: PgPool) -> Result<(
         &db,
         key,
         "run-121",
-        Some(scope),
         pod,
         "hub",
         std::time::Duration::from_secs(119 * 60),
@@ -3577,7 +3424,6 @@ async fn a_failed_run_that_is_not_the_live_run_does_not_park_the_issue(pool: PgP
         &db,
         key,
         "run-new",
-        None,
         "crucible-run-new",
         "hub",
         std::time::Duration::from_secs(30),

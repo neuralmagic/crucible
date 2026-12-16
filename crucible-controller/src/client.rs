@@ -215,7 +215,7 @@ mod tests {
     use crate::client::*;
     use crate::issues::model::NewIssue;
     use crate::model::{ParkedBy, Status};
-    use crate::runs::model::{NewCandidate, NewRun};
+    use crate::runs::model::NewRun;
 
     /// Shipped migrations are immutable: sqlx checksums their bytes, so editing one — even a
     /// comment — makes every existing database fail to open ("migration N was previously
@@ -878,57 +878,28 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn record_run_and_candidate_round_trip(pool: PgPool) -> Result<()> {
+    async fn record_run_round_trip(pool: PgPool) -> Result<()> {
         let db = Db::new(pool);
         crate::runs::store::insert_run(
             db.pool(),
             &NewRun {
                 run_id: "run-1".to_string(),
-                scope: None,
                 issue: None,
                 identity_digest: Some("deadbeef".to_string()),
                 status: "running".to_string(),
                 pod: Some("loop-abc".to_string()),
                 session_uri: Some("s3://run/1/session.jsonl".to_string()),
-                best_score: Some(234.0),
                 cost_usd: Some(1.25),
             },
         )
         .await?;
-        crate::runs::store::insert_candidate(
-            db.pool(),
-            &NewCandidate {
-                run_id: "run-1".to_string(),
-                kind: Some("wide".to_string()),
-                lane: Some(0),
-                iter: Some(1),
-                score: Some(240.0),
-                decision: Some("keep".to_string()),
-                worktree: Some("/w/lane-0".to_string()),
-                sandbox: Some("sbx-0".to_string()),
-                pr_url: Some("https://github.com/owner/repo/pull/9".to_string()),
-                branch: Some("autoresearch/run-1/0".to_string()),
-            },
-        )
-        .await?;
 
-        // Read back through raw queries (no read verb for these tables).
-        let run = sqlx::query!("SELECT status, best_score, pod FROM runs WHERE run_id = 'run-1'")
+        let run = sqlx::query!("SELECT status, cost_usd, pod FROM runs WHERE run_id = 'run-1'")
             .fetch_one(db.pool())
             .await?;
         assert_eq!(run.status, "running");
-        assert_eq!(run.best_score, Some(234.0));
+        assert_eq!(run.cost_usd, Some(1.25));
         assert_eq!(run.pod.as_deref(), Some("loop-abc"));
-
-        let cand = sqlx::query!(
-            "SELECT kind, decision, score, branch FROM candidates WHERE run_id = 'run-1'"
-        )
-        .fetch_one(db.pool())
-        .await?;
-        assert_eq!(cand.kind.as_deref(), Some("wide"));
-        assert_eq!(cand.decision.as_deref(), Some("keep"));
-        assert_eq!(cand.score, Some(240.0));
-        assert_eq!(cand.branch.as_deref(), Some("autoresearch/run-1/0"));
         Ok(())
     }
 

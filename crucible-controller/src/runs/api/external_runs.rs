@@ -2,13 +2,12 @@
 //! one the controller did NOT dispatch (a harness-launched loop pod). The pod's own token
 //! can't serve these — the controller never minted one, and the pod is gone by the time a human
 //! decides the run is worth keeping — so this is the operator approval: admin-gated, ledgered, and a re-upload
-//! REPLACES the run in place (same patch-not-skip contract as `POST /api/emissions/run`).
+//! REPLACES the run in place.
 //!
 //! The body is the raw session NDJSON (the wrapper's SESSION dump / `state/session.jsonl`).
 //! It lands in the artifact store as the run's session ([`crate::runs::blob_store::put_run_session`])
 //! and folds through the same [`crate::runs::ingest::ingest_session`] the completion edge uses, so the
-//! run appears in the SPA (`/runs/{run_id}`) exactly like a dispatched one — minus a scope, which
-//! it never had.
+//! run appears in the SPA (`/runs/{run_id}`) exactly like a dispatched one.
 
 use crate::api::dto::{bad_gateway, conflict, require_non_empty, unprocessable};
 use crate::api::state::ErrorBody;
@@ -31,8 +30,6 @@ pub(crate) struct ExternalRunAck {
     replaced: bool,
     /// Folded outcome facts, straight from the parsed session.
     status: String,
-    best_score: Option<f64>,
-    pr_links: usize,
 }
 
 /// Body cap: matches the wrapper's own session-dump ceiling; a bigger body is a 413 upstream
@@ -70,12 +67,12 @@ pub(crate) async fn put_external_run_session(
     }
 
     // A dispatched run is the pod-watch's to own; replacing it from the outside would fork
-    // authority over the same row. Only scope-less (external) rows are replaceable.
+    // authority over the same row. Only pod-less (external) rows are replaceable.
     let replaced = match crate::runs::store::get_run(state.db.pool(), &run_id).await {
-        Ok(Some(run)) => match run.scope {
-            Some(scope) => {
+        Ok(Some(run)) => match run.pod {
+            Some(pod) => {
                 return conflict(format!(
-                    "run {run_id} is controller-dispatched (scope {scope}); external replace refused"
+                    "run {run_id} is controller-dispatched (pod {pod}); external replace refused"
                 ));
             }
             None => {
@@ -103,7 +100,6 @@ pub(crate) async fn put_external_run_session(
         &state.db,
         &crate::runs::ingest::IngestTarget {
             run_id: &run_id,
-            scope_id: None,
             issue: None,
             pod: None,
             session_uri: &session_uri,
@@ -140,8 +136,6 @@ pub(crate) async fn put_external_run_session(
         Json(ExternalRunAck {
             replaced,
             status: parsed.outcome.unwrap_or_else(|| "incomplete".to_string()),
-            best_score: parsed.best_score,
-            pr_links: parsed.pr_links.len(),
         }),
     )
         .into_response()

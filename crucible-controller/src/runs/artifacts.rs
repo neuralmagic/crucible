@@ -185,16 +185,15 @@ const DERIVED_NAMES: [&str; 5] = [
 
 /// Build a run's artifact manifest. A local prefix is walked (so future artifacts like
 /// `codegen-out/…` show up as the engine publishes them); an `s3://` prefix gets only the derived
-/// list — the standard names plus `diffs/iter-<N>.patch` for each deep iteration the run recorded;
-/// a `db://run-session/…` prefix holds exactly the session log.
-pub(crate) async fn build_manifest(prefix: &str, diff_iters: &[i64]) -> ArtifactManifest {
+/// list of standard names; a `db://run-session/…` prefix holds exactly the session log.
+pub(crate) async fn build_manifest(prefix: &str) -> ArtifactManifest {
     let mut entries = if prefix.starts_with(crate::runs::blob_store::DB_SESSION_URI_PREFIX) {
         vec![ArtifactEntry {
             path: "session.jsonl".to_string(),
             size_bytes: None,
         }]
     } else if prefix.starts_with("s3://") {
-        derived_entries(diff_iters)
+        derived_entries()
     } else {
         walk_local(std::path::Path::new(prefix)).await
     };
@@ -203,11 +202,10 @@ pub(crate) async fn build_manifest(prefix: &str, diff_iters: &[i64]) -> Artifact
     ArtifactManifest { entries }
 }
 
-fn derived_entries(diff_iters: &[i64]) -> Vec<ArtifactEntry> {
+fn derived_entries() -> Vec<ArtifactEntry> {
     DERIVED_NAMES
         .iter()
         .map(|n| n.to_string())
-        .chain(diff_iters.iter().map(|i| format!("diffs/iter-{i}.patch")))
         .map(|path| ArtifactEntry {
             path,
             size_bytes: None,
@@ -886,14 +884,12 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_for_s3_prefix_is_the_derived_list_with_null_sizes() {
-        let m = build_manifest("s3://bucket/runs/goal/rid/", &[1, 3]).await;
+        let m = build_manifest("s3://bucket/runs/goal/rid/").await;
         let paths: Vec<&str> = m.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(
             paths,
             [
                 "RESULTS.md",
-                "diffs/iter-1.patch",
-                "diffs/iter-3.patch",
                 "flow.html",
                 "flow.json",
                 "session.jsonl",
@@ -932,7 +928,7 @@ mod tests {
         std::fs::write(dir.path().join(".git").join("config"), "x").expect("w");
 
         let prefix = format!("{}/", dir.path().to_string_lossy());
-        let m = build_manifest(&prefix, &[1]).await;
+        let m = build_manifest(&prefix).await;
         let paths: Vec<&str> = m.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(
             paths,
@@ -1018,14 +1014,14 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // The manifest for a db:// prefix lists exactly the session.
-        let m = build_manifest(&crate::runs::blob_store::run_session_uri("run-db"), &[1]).await;
+        let m = build_manifest(&crate::runs::blob_store::run_session_uri("run-db")).await;
         let paths: Vec<&str> = m.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["session.jsonl"]);
     }
 
     #[tokio::test]
     async fn manifest_for_missing_local_dir_is_empty() {
-        let m = build_manifest("/nonexistent/run/prefix/", &[1]).await;
+        let m = build_manifest("/nonexistent/run/prefix/").await;
         assert!(m.entries.is_empty());
     }
 

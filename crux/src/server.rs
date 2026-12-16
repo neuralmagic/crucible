@@ -332,7 +332,7 @@ impl CrucibleMcp {
         self.run(&a).await
     }
 
-    #[tool(description = "One run with its candidates, as JSON.")]
+    #[tool(description = "One run, as JSON.")]
     async fn crucible_run(&self, Parameters(a): Parameters<Run>) -> String {
         self.run(&a).await
     }

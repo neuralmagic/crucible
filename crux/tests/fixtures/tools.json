@@ -806,7 +806,7 @@
     "name": "crucible_reconcile"
   },
   {
-    "description": "One run with its candidates, as JSON.",
+    "description": "One run, as JSON.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

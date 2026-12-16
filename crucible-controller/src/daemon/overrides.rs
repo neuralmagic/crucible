@@ -519,13 +519,11 @@ mod tests {
             db.pool(),
             &crate::NewRun {
                 run_id: run_id.into(),
-                scope: None,
                 issue: Some(key.into()),
                 identity_digest: None,
                 status: "running".into(),
                 pod: None,
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )

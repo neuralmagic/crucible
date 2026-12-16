@@ -299,21 +299,6 @@ fn decode_scope(r: &sqlx::postgres::PgRow) -> Result<Scope> {
     })
 }
 
-/// One `scopes` row by id, or `None` if unknown — the approval evidence endpoint's lookup
-/// (`GET /api/approvals/{scope_id}/evidence`) needs the owning issue key to reconstruct the pack path.
-#[tracing::instrument(name = "db.get_scope_by_id", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", id = id), err)]
-pub(crate) async fn get_scope_by_id(ex: impl PgExecutor<'_>, id: i64) -> Result<Option<Scope>> {
-    let sql = const_format::formatcp!("SELECT {SCOPE_COLS} FROM scopes WHERE id = $1");
-    sqlx::query(sql)
-        .bind(id)
-        .fetch_optional(ex)
-        .await
-        .context("get_scope_by_id")?
-        .as_ref()
-        .map(decode_scope)
-        .transpose()
-}
-
 /// Every non-terminal issue key (`status <> 'done'`), for the daemon's startup re-enqueue.
 #[tracing::instrument(name = "db.non_terminal_keys", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
 pub async fn non_terminal_keys(ex: impl PgExecutor<'_>) -> Result<Vec<String>> {

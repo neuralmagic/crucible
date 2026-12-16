@@ -94,9 +94,6 @@ pub struct ApiState {
     /// The Jira Cloud creds the `POST /api/jira` adopt path fetches with (controller-side only).
     /// `None` when unconfigured — the endpoint then answers a clear 503 instead of a broken fetch.
     pub(crate) jira: Option<crate::launches::jira::JiraConfig>,
-    /// The experiment-emission context (`ControllerCfg::emission_ctx`) behind
-    /// `POST /api/emissions/run`. `None` ⇒ the endpoint answers 503.
-    pub(crate) emission: Option<crate::launches::emission::EmissionCtx>,
     /// The deploy's named broker codegen contracts (`ControllerCfg::broker_contracts`): the set
     /// `GET /api/config/broker-contracts` lists and `POST /api/scenarios` validates a named
     /// `codegen_contract` against. Deploy-pinned like `repo_whitelist`, never a Lane O2 override.
@@ -248,7 +245,6 @@ impl ApiState {
             scratch_dir: cfg.scratch_root().to_path_buf(),
             reconcile_now,
             jira: cfg.jira_config(),
-            emission: crate::launches::emission::EmissionCtx::from_cfg(cfg),
             broker_contracts: cfg.broker_contracts.clone(),
             playbook_caps: crate::config::PlaybookCaps {
                 max_cost: cfg.playbook_max_cost_cap,
@@ -399,7 +395,6 @@ impl ApiState {
             scratch_dir: std::path::PathBuf::new(),
             reconcile_now: Arc::new(tokio::sync::Notify::new()),
             jira: None,
-            emission: None,
             broker_contracts: Default::default(),
             playbook_caps: Default::default(),
             dispatch: crate::playbooks::dispatch::DispatchCapability::new(

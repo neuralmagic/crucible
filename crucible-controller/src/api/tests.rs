@@ -2,7 +2,7 @@ use crate::api::*;
 use crate::client::Db;
 use crate::daemon::overrides::{OverrideStore, QueueOverrideSink};
 use crate::daemon::queue::WorkQueue;
-use crate::runs::model::{NewCandidate, NewRun};
+use crate::runs::model::NewRun;
 use anyhow::Result;
 use axum::Router;
 use axum::body::Body;
@@ -166,84 +166,17 @@ async fn healthz_reports_ok(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn list_runs_carries_the_score_series_in_iteration_order(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    for (run_id, best) in [("run-a", 234.0), ("run-empty", 0.0)] {
-        crate::runs::store::insert_run(
-            db.pool(),
-            &NewRun {
-                run_id: run_id.to_string(),
-                scope: None,
-                issue: None,
-                identity_digest: None,
-                status: "done".to_string(),
-                pod: None,
-                session_uri: None,
-                best_score: Some(best),
-                cost_usd: Some(1.0),
-            },
-        )
-        .await?;
-    }
-    // Inserted out of order, and one candidate never measured, so the endpoint has to sort by
-    // iteration and drop the null rather than echo insertion order.
-    for (iter, score) in [
-        (2, Some(295.0)),
-        (0, Some(358.0)),
-        (3, None),
-        (1, Some(340.0)),
-    ] {
-        crate::runs::store::insert_candidate(
-            db.pool(),
-            &NewCandidate {
-                run_id: "run-a".to_string(),
-                kind: Some("deep".to_string()),
-                lane: Some(0),
-                iter: Some(iter),
-                score,
-                decision: Some("keep".to_string()),
-                worktree: None,
-                sandbox: None,
-                pr_url: None,
-                branch: None,
-            },
-        )
-        .await?;
-    }
-
-    let app = app(db);
-    let (st, v) = get_json(&app, "/api/runs").await;
-    assert_eq!(st, StatusCode::OK);
-
-    let by_id = |id: &str| {
-        v.iter()
-            .find(|r| r["run_id"] == id)
-            .expect("run present")
-            .clone()
-    };
-
-    assert_eq!(
-        by_id("run-a")["score_series"],
-        serde_json::json!([358.0, 340.0, 295.0])
-    );
-    assert_eq!(by_id("run-empty")["score_series"], serde_json::json!([]));
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn list_runs_returns_most_recent_with_default_and_explicit_limit(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
     crate::runs::store::insert_run(
         db.pool(),
         &NewRun {
             run_id: "run-1".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-1".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -252,13 +185,11 @@ async fn list_runs_returns_most_recent_with_default_and_explicit_limit(pool: PgP
         db.pool(),
         &NewRun {
             run_id: "run-2".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-2".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -345,55 +276,6 @@ async fn rebuild_build_404_on_unknown_id(pool: PgPool) -> Result<()> {
         )
         .await?;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn run_iterations_ordered_by_iter_or_404(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: "run-1".to_string(),
-            scope: None,
-            issue: None,
-            identity_digest: None,
-            status: "finished".to_string(),
-            pod: None,
-            session_uri: None,
-            best_score: None,
-            cost_usd: None,
-        },
-    )
-    .await?;
-    // Insert out of iteration order; the endpoint must return them ordered by iter.
-    for iter in [2_i64, 0, 1] {
-        crate::runs::store::insert_candidate(
-            db.pool(),
-            &NewCandidate {
-                run_id: "run-1".to_string(),
-                kind: Some("deep".to_string()),
-                lane: None,
-                iter: Some(iter),
-                score: Some(iter as f64),
-                decision: Some("keep".to_string()),
-                worktree: None,
-                sandbox: None,
-                pr_url: None,
-                branch: None,
-            },
-        )
-        .await?;
-    }
-    let app = app(db);
-
-    let (st, v) = get_json(&app, "/api/runs/run-1/iterations").await;
-    assert_eq!(st, StatusCode::OK);
-    let iters: Vec<i64> = v.iter().map(|c| c["iter"].as_i64().unwrap()).collect();
-    assert_eq!(iters, vec![0, 1, 2], "ordered by iter");
-
-    let (st, _v) = get_json(&app, "/api/runs/nope/iterations").await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
     Ok(())
 }
 
@@ -574,13 +456,11 @@ async fn run_graph_of_a_launch_whose_pack_is_refused_omits_outputs(pool: PgPool)
         db.pool(),
         &NewRun {
             run_id: "run-survey".to_string(),
-            scope: None,
             issue: Some("survey-1".to_string()),
             identity_digest: None,
             status: "running".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -609,13 +489,11 @@ async fn live_run_404s_unknown_and_ends_non_running(pool: PgPool) -> Result<()> 
         db.pool(),
         &NewRun {
             run_id: "run-done".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-done".to_string()),
             session_uri: None,
-            best_score: Some(240.0),
             cost_usd: Some(1.0),
         },
     )
@@ -818,34 +696,16 @@ async fn artifact_manifest_lists_local_files_and_derives_for_s3(pool: PgPool) ->
             db.pool(),
             &NewRun {
                 run_id: run_id.to_string(),
-                scope: None,
                 issue: None,
                 identity_digest: None,
                 status: "done".to_string(),
                 pod: None,
                 session_uri,
-                best_score: None,
                 cost_usd: None,
             },
         )
         .await?;
     }
-    crate::runs::store::insert_candidate(
-        db.pool(),
-        &NewCandidate {
-            run_id: "run-s3".to_string(),
-            kind: Some("deep".to_string()),
-            lane: None,
-            iter: Some(2),
-            score: Some(1.0),
-            decision: Some("keep".to_string()),
-            worktree: None,
-            sandbox: None,
-            pr_url: None,
-            branch: None,
-        },
-    )
-    .await?;
     let app = app(db);
 
     let res = app
@@ -876,7 +736,6 @@ async fn artifact_manifest_lists_local_files_and_derives_for_s3(pool: PgPool) ->
         paths,
         [
             "RESULTS.md",
-            "diffs/iter-2.patch",
             "flow.html",
             "flow.json",
             "session.jsonl",
@@ -976,7 +835,6 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/runs",
         "/api/clusters",
         "/api/runs/{run_id}",
-        "/api/runs/{run_id}/iterations",
         "/api/runs/{run_id}/graph",
         "/api/runs/{run_id}/tasks/{task}/evidence",
         "/api/runs/{run_id}/log",
@@ -999,7 +857,6 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/issues/{key}/park",
         "/api/issues/{key}/unpark",
         "/api/reconcile",
-        "/api/emissions/run",
         "/api/runs/{run_id}/session",
         "/api/config",
         "/api/config/overrides",
@@ -1545,163 +1402,14 @@ async fn broker_contracts_endpoint_lists_the_configured_names(pool: PgPool) -> R
     Ok(())
 }
 
-// --- external-run emission (`POST /api/emissions/run`) ---------------------------------------
-
-/// A real in-memory emitter for the endpoint tests: records creates, mints sequential ids.
-#[derive(Default)]
-struct MemEmitter {
-    created: std::sync::Mutex<Vec<crate::launches::tracker::NewTrackerIssue>>,
-}
-
-impl crate::launches::tracker::IssueEmitter for MemEmitter {
-    fn create_issue(
-        &self,
-        issue: crate::launches::tracker::NewTrackerIssue,
-    ) -> crate::daemon::queue::BoxFuture<anyhow::Result<String>> {
-        let mut created = self.created.lock().unwrap();
-        created.push(issue);
-        let id = format!("EMIT-{}", created.len());
-        Box::pin(async move { Ok(id) })
-    }
-
-    fn update_issue(
-        &self,
-        _id: &str,
-        _issue: crate::launches::tracker::NewTrackerIssue,
-    ) -> crate::daemon::queue::BoxFuture<anyhow::Result<()>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn add_web_link(
-        &self,
-        _id: &str,
-        _url: &str,
-        _title: &str,
-    ) -> crate::daemon::queue::BoxFuture<anyhow::Result<()>> {
-        Box::pin(async move { Ok(()) })
-    }
-}
-
-fn app_with_emission(db: Db, admins: Vec<String>, emitter: Option<Arc<MemEmitter>>) -> Router {
-    router(ApiState {
-        roles: crate::identity::auth::Roles::new(admins, vec![], vec![]),
-        emission: emitter.map(|e| crate::launches::emission::EmissionCtx {
-            emitter: e,
-            labels: vec!["agentops".to_string()],
-            public_url: None,
-        }),
-        ..ApiState::test(db)
-    })
-}
-
-const EMIT_BODY: &str = r#"{
-    "issue_key": "jira:example:ACME-9093",
-    "pack_digest": "sha256:abc",
-    "run_id": "run-42",
-    "prs": [{"url": "https://gh/pr/1", "repo": "o/r", "branch": "autoresearch/run-42/a"}],
-    "justification": "deepgemm harness run"
-}"#;
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn emit_run_unconfigured_returns_503(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_emission(db, vec!["wren".to_string()], None);
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/emissions/run")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(EMIT_BODY))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn emit_run_requires_admin(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let emitter = Arc::new(MemEmitter::default());
-    let app = app_with_emission(db, vec!["wren".to_string()], Some(emitter.clone()));
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/emissions/run")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "mallory")
-                .body(Body::from(EMIT_BODY))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    assert!(emitter.created.lock().unwrap().is_empty());
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn emit_run_files_trail_idempotently_and_ledgers_the_actor(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let emitter = Arc::new(MemEmitter::default());
-    let app = app_with_emission(db.clone(), vec!["wren".to_string()], Some(emitter.clone()));
-
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/emissions/run")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(EMIT_BODY))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let v: serde_json::Value =
-        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
-    assert_eq!(v["issues_created"], 2, "container + task");
-    assert_eq!(v["issues_updated"], 0);
-    {
-        let created = emitter.created.lock().unwrap();
-        assert_eq!(created.len(), 2, "container + task");
-        assert_eq!(created[1].parent.as_deref(), Some("EMIT-1"));
-        assert!(created[1].body.contains("https://gh/pr/1"));
-    }
-
-    // Replay: nothing new filed, both issues patched in place, still 201.
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/emissions/run")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(EMIT_BODY))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let v: serde_json::Value =
-        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
-    assert_eq!(v["issues_created"], 0, "replay files nothing new");
-    assert_eq!(v["issues_updated"], 2, "replay patches both in place");
-    assert_eq!(emitter.created.lock().unwrap().len(), 2);
-
-    let events = db.events().read_for_key("jira:example:ACME-9093").await?;
-    assert!(
-        events.iter().any(|e| e.actor.as_deref() == Some("wren")
-            && e.reason.as_deref().unwrap_or_default().contains("run-42")),
-        "audit event names the actor + run"
-    );
-    Ok(())
-}
-
 const EXTERNAL_SESSION: &str = r#"{"v":1,"kind":"identity","identity":{"digest":"v1:feed"}}
-{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":300.0},"solved":false}
-{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","score":250.0},"solved":false}
 {"v":1,"kind":"budget","spent":1.5,"elapsed_secs":200}
-{"v":1,"kind":"summary","rows":[],"gate":"bench","best_score":250.0}
-{"v":1,"kind":"pr_links","links":[{"url":"https://gh/pr/7","repo":"o/r","name":"","branch":"autoresearch/x/0"}]}
 {"v":1,"kind":"shutdown","outcome":"finished","reason":"done"}"#;
 
-/// The external-run approval: PUT ingests a scope-less run so the SPA renders it; a re-PUT REPLACES
-/// the row (patch-not-skip, same stance as emissions); a dispatched (scoped) run is refused.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn external_run_session_ingests_replaces_and_refuses_scoped(pool: PgPool) -> Result<()> {
+async fn external_run_session_ingests_replaces_and_refuses_dispatched(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
-    let app = app_with_emission(db.clone(), vec!["wren".to_string()], None);
+    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
 
     let put = |body: &'static str| {
         HttpRequest::put("/api/runs/run-ext-1/session?justification=integration+test")
@@ -1716,12 +1424,11 @@ async fn external_run_session_ingests_replaces_and_refuses_scoped(pool: PgPool) 
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
     assert_eq!(v["replaced"], false);
     assert_eq!(v["status"], "finished");
-    assert_eq!(v["pr_links"], 1);
     let run = crate::runs::store::get_run(db.pool(), "run-ext-1")
         .await?
         .expect("runs row folded");
-    assert_eq!(run.scope, None, "external runs carry no scope");
-    assert_eq!(run.best_score, Some(250.0));
+    assert_eq!(run.pod, None, "external runs carry no pod");
+    assert_eq!(run.cost_usd, Some(1.5));
 
     // Re-upload: replaced in place, not duplicated, not skipped.
     let res = app.clone().oneshot(put(EXTERNAL_SESSION)?).await?;
@@ -1730,42 +1437,15 @@ async fn external_run_session_ingests_replaces_and_refuses_scoped(pool: PgPool) 
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
     assert_eq!(v["replaced"], true);
 
-    // A scoped (dispatched) run refuses external replace.
-    crate::issues::store::upsert_issue(
-        db.pool(),
-        &crate::issues::model::NewIssue {
-            key: "o/r#1".into(),
-            repo: "o/r".into(),
-            priority: 0,
-            evidence_url: None,
-            title: Some("t".into()),
-            author: None,
-            body: None,
-            labels: vec![],
-            upstream_updated_at: None,
-        },
-    )
-    .await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "o/r#1".into(),
-            pack_digest: None,
-            check_outcome: None,
-        },
-    )
-    .await?;
     crate::runs::store::insert_run(
         db.pool(),
         &crate::runs::model::NewRun {
             run_id: "run-scoped-1".into(),
-            scope: Some(scope_id),
             issue: None,
             identity_digest: None,
             status: "running".into(),
-            pod: None,
+            pod: Some("crucible-run-scoped-1".into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -1791,13 +1471,11 @@ async fn insert_flow_run(db: &Db, run_id: &str, dir: &std::path::Path) -> Result
         db.pool(),
         &NewRun {
             run_id: run_id.to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: None,
             session_uri: Some(dir.join("session.jsonl").to_string_lossy().to_string()),
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -1940,13 +1618,11 @@ async fn flow_enriched_404s_without_run_or_evidence_or_session(pool: PgPool) -> 
         db.pool(),
         &NewRun {
             run_id: "run-noev".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -4377,13 +4053,11 @@ async fn a_launch_reads_back_its_dispatch_state_and_runs(pool: PgPool) -> Result
         db.pool(),
         &NewRun {
             run_id: run_id.clone(),
-            scope: None,
             issue: Some(key.clone()),
             identity_digest: None,
             status: "running".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: Some(0.67),
         },
     )
@@ -7413,13 +7087,11 @@ async fn evidence_rig(db: &Db, scratch: &std::path::Path) -> Result<()> {
         db.pool(),
         &NewRun {
             run_id: "run-ev".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "succeeded".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: Some(1.5),
         },
     )
@@ -7527,13 +7199,11 @@ async fn run_graph_and_evidence_serve_each_attempts_output(pool: PgPool) -> Resu
         db.pool(),
         &NewRun {
             run_id: "run-out".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "succeeded".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -7664,13 +7334,11 @@ async fn a_run_lists_and_serves_the_files_its_tasks_captured(pool: PgPool) -> Re
         db.pool(),
         &NewRun {
             run_id: "run-pod".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-abc".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -7747,13 +7415,11 @@ async fn task_evidence_serves_a_pod_runs_files_from_its_stored_bundle(pool: PgPo
         db.pool(),
         &NewRun {
             run_id: "run-pod".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-abc".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -7850,13 +7516,11 @@ async fn slash_instance_run(db: &Db, run_id: &str, pod: Option<&str>) -> Result<
         db.pool(),
         &NewRun {
             run_id: run_id.to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "succeeded".to_string(),
             pod: pod.map(str::to_string),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -7989,13 +7653,11 @@ async fn run_log_serves_local_output_and_points_a_pod_run_at_its_pod(pool: PgPoo
         db.pool(),
         &NewRun {
             run_id: "run-pod".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "running".to_string(),
             pod: Some("loop-abc".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -11848,7 +11510,6 @@ async fn a_real_blocks_run_serves_its_graph_evidence_and_crux_views(pool: PgPool
         &db,
         &crate::runs::ingest::IngestTarget {
             run_id: "run-blocks",
-            scope_id: None,
             issue: None,
             pod: None,
             session_uri: "s3://b/blocks",

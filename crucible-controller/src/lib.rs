@@ -59,7 +59,7 @@ pub use event_log::Event;
 pub use issues::model::{NewIssue, NewScope};
 pub use metrics::Metrics;
 pub use model::{ParkedBy, Status};
-pub use runs::model::{NewCandidate, NewRun, Run};
+pub use runs::model::{NewRun, Run};
 pub use runs::workpod::{
     KubePodDispatcher, PodDispatcher, RunDocs, RunRenderOpts, WorkPodState, reconcile_on_startup,
     render_run_docs, run_pod_name, stamp_run_pod,

@@ -412,29 +412,6 @@ pub struct ControllerCfg {
     /// unset ⇒ the API returns the delivery path alone.
     #[arg(long = "hooks-public-url", env = "CONTROLLER_HOOKS_PUBLIC_URL")]
     pub hooks_public_url: Option<String>,
-    /// The Jira project emitted experiment epics/tasks land in (e.g. `ACME`). All three
-    /// `jira_emission_*` fields plus the Jira creds must be set for emission to be on.
-    #[arg(long = "jira-emission-project", env = "JIRA_EMISSION_PROJECT")]
-    pub jira_emission_project: Option<String>,
-    /// Jira issue type id for the experiment container (the epic type; instance-specific).
-    #[arg(
-        long = "jira-emission-epic-type-id",
-        env = "JIRA_EMISSION_EPIC_TYPE_ID"
-    )]
-    pub jira_emission_epic_type_id: Option<String>,
-    /// Jira issue type id for per-PR review tasks (instance-specific).
-    #[arg(
-        long = "jira-emission-task-type-id",
-        env = "JIRA_EMISSION_TASK_TYPE_ID"
-    )]
-    pub jira_emission_task_type_id: Option<String>,
-    /// Labels stamped on every emitted issue (comma-separated, e.g. `agentops`).
-    #[arg(
-        long = "emission-labels",
-        env = "EMISSION_LABELS",
-        value_delimiter = ','
-    )]
-    pub emission_labels: Vec<String>,
     /// The named broker codegen tool contracts a scenario may be adopted against. A scenario that
     /// names one is GPU-measured: its scope turn renders with `--broker-measure`, and its loop pod
     /// gets the contract projected as `BROKER_CODEGEN_TOOLS_OVERLAY`, which the broker merges over

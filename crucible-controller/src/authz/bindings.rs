@@ -116,13 +116,6 @@ pub static BINDINGS: &[Binding] = &[
         Platform,
     ),
     bind("POST", "/api/reconcile", R::Platform, V::Update, Platform),
-    bind(
-        "POST",
-        "/api/emissions/run",
-        R::Platform,
-        V::Update,
-        Platform,
-    ),
     bind("GET", "/api/images", R::Platform, V::Read, Route),
     bind("POST", "/api/images/rank", R::Platform, V::Read, Route),
     bind(
@@ -190,13 +183,6 @@ pub static BINDINGS: &[Binding] = &[
     ),
     bind("GET", "/api/runs", R::Run, V::Read, Route),
     bind("GET", "/api/runs/{run_id}", R::Run, V::Read, Route),
-    bind(
-        "GET",
-        "/api/runs/{run_id}/iterations",
-        R::Run,
-        V::Read,
-        Route,
-    ),
     bind("GET", "/api/runs/{run_id}/graph", R::Run, V::Read, Route),
     bind(
         "GET",

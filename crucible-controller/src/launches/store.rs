@@ -1,8 +1,4 @@
-//! Raw SQL over playbook launches, their runs and the emission ledger.
-//!
-//! The tracker-emission idempotency ledger (migration 0025): one row per emitted tracker issue,
-//! keyed (issue_key, artifact). Lookup-before-create is the whole contract — see
-//! [`crate::launches::emission`].
+//! Raw SQL over playbook launches and their runs.
 
 #![allow(clippy::disallowed_macros)]
 
@@ -348,44 +344,6 @@ pub(crate) async fn list_runs_for_launch(ex: impl PgExecutor<'_>, key: &str) -> 
         .fetch_all(ex)
         .await
         .context("list_runs_for_launch")
-}
-
-/// The tracker-local id previously emitted for this artifact, or `None` if never emitted.
-#[tracing::instrument(name = "db.emission_for", skip(ex), fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn emission_for(
-    ex: impl PgExecutor<'_>,
-    issue_key: &str,
-    artifact: &str,
-) -> Result<Option<String>> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT tracker_issue_id FROM emissions WHERE issue_key = $1 AND artifact = $2",
-    )
-    .bind(issue_key)
-    .bind(artifact)
-    .fetch_optional(ex)
-    .await?;
-    Ok(row.map(|(id,)| id))
-}
-
-/// Record an emitted tracker issue. A duplicate (issue_key, artifact) is an error — the caller
-/// must have checked [`emission_for`] first; failing loud here beats silently shadowing a filed
-/// issue.
-#[tracing::instrument(name = "db.record_emission", skip(ex), fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn record_emission(
-    ex: impl PgExecutor<'_>,
-    issue_key: &str,
-    artifact: &str,
-    tracker_issue_id: &str,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO emissions (issue_key, artifact, tracker_issue_id) VALUES ($1, $2, $3)",
-    )
-    .bind(issue_key)
-    .bind(artifact)
-    .bind(tracker_issue_id)
-    .execute(ex)
-    .await?;
-    Ok(())
 }
 
 /// What a launch carries beside its row, written in the transaction that mints it, so nothing
@@ -941,25 +899,6 @@ mod tests {
             .await?
             .expect("launch");
         assert_eq!(recorded.exposure, Some(extracted));
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn ledger_round_trips_and_rejects_duplicates(pool: PgPool) -> Result<()> {
-        assert_eq!(emission_for(&pool, "k", "epic:sha").await?, None);
-        record_emission(&pool, "k", "epic:sha", "PROJ-1").await?;
-        assert_eq!(
-            emission_for(&pool, "k", "epic:sha").await?.as_deref(),
-            Some("PROJ-1")
-        );
-        // Same artifact, different issue key: independent.
-        assert_eq!(emission_for(&pool, "other", "epic:sha").await?, None);
-        assert!(
-            record_emission(&pool, "k", "epic:sha", "PROJ-2")
-                .await
-                .is_err(),
-            "double-record must fail loud"
-        );
         Ok(())
     }
 }

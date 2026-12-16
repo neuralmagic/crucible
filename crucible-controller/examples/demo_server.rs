@@ -6,9 +6,9 @@
 //! ```
 
 use crucible_controller::api::state::ApiState;
-use crucible_controller::issues::model::{NewIssue, NewScope};
+use crucible_controller::issues::model::NewIssue;
 use crucible_controller::model::{ParkReason, ParkedBy, Status};
-use crucible_controller::runs::model::{NewCandidate, NewRun};
+use crucible_controller::runs::model::NewRun;
 use crucible_controller::{ControllerCfg, Db, Event, OverrideStore, QueueOverrideSink, WorkQueue};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -164,53 +164,16 @@ async fn seed(db: &Db) -> anyhow::Result<()> {
         Some("sha256:def456"),
     )).await?;
 
-    crucible_controller::issues::store::insert_scope(
-        db.pool(),
-        &NewScope {
-            issue: "llm-d/llm-d-router#102".to_string(),
-            pack_digest: Some("sha256:demo".to_string()),
-            check_outcome: None,
-        },
-    )
-    .await?;
-
-    let run_scope = crucible_controller::issues::store::insert_scope(
-        db.pool(),
-        &NewScope {
-            issue: "llm-d/llm-d-router#101".to_string(),
-            pack_digest: Some("sha256:demo2".to_string()),
-            check_outcome: None,
-        },
-    )
-    .await?;
     crucible_controller::runs::store::insert_run(
         db.pool(),
         &NewRun {
             run_id: "run-demo-1".to_string(),
-            scope: Some(run_scope),
-            issue: None,
+            issue: Some("llm-d/llm-d-router#101".to_string()),
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-demo-1".to_string()),
             session_uri: None,
-            best_score: Some(234.0),
             cost_usd: Some(12.5),
-        },
-    )
-    .await?;
-    crucible_controller::runs::store::insert_candidate(
-        db.pool(),
-        &NewCandidate {
-            run_id: "run-demo-1".to_string(),
-            kind: Some("deep".to_string()),
-            lane: Some(0),
-            iter: Some(3),
-            score: Some(234.0),
-            decision: Some("keep".to_string()),
-            worktree: None,
-            sandbox: None,
-            pr_url: Some("https://github.com/llm-d/llm-d-router/pull/901".to_string()),
-            branch: Some("autoresearch/run-demo-1/0".to_string()),
         },
     )
     .await?;
@@ -249,7 +212,6 @@ async fn seed_task_graph(db: &Db) -> anyhow::Result<()> {
         db,
         &crucible_controller::runs::ingest::IngestTarget {
             run_id: "run-demo-1",
-            scope_id: None,
             issue: None,
             pod: Some("loop-demo-1"),
             session_uri: &crucible_controller::runs::blob_store::run_session_uri("run-demo-1"),

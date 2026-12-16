@@ -417,13 +417,11 @@ mod tests {
             &pool,
             &crate::NewRun {
                 run_id: "r".into(),
-                scope: None,
                 issue: None,
                 identity_digest: None,
                 status: "running".into(),
                 pod: None,
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )

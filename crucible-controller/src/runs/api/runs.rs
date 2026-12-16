@@ -26,23 +26,15 @@ pub struct RunRowDto {
     pub issue_key: Option<String>,
     pub repo: Option<String>,
     pub status: String,
-    pub best_score: Option<f64>,
     pub cost_usd: Option<f64>,
-    /// The kept-candidate PR url for this run, or null when the run kept no PR — the runs
-    /// leaderboard renders it as an out-link to the opened draft.
-    pub pr_url: Option<String>,
     /// When the run was recorded, RFC3339 UTC.
     pub created: String,
-    /// Every measured candidate score in iteration order. Empty when the run has measured nothing
-    /// yet. The first element is the run's baseline, so the list page charts a run without a
-    /// per-run request.
-    pub score_series: Vec<f64>,
     /// Task attempts that ended `transport`: lost to infrastructure, not to a verdict.
     pub transport_losses: i64,
 }
 
-impl RunRowDto {
-    pub(crate) fn from_parts(r: RunRow, score_series: Vec<f64>) -> Self {
+impl From<RunRow> for RunRowDto {
+    fn from(r: RunRow) -> Self {
         RunRowDto {
             transport_losses: r.transport_losses,
             run_id: r.run_id,
@@ -50,11 +42,8 @@ impl RunRowDto {
             issue_key: r.issue_key,
             repo: r.repo,
             status: r.status,
-            best_score: r.best_score,
             cost_usd: r.cost_usd,
-            pr_url: r.pr_url,
             created: r.created_at,
-            score_series,
         }
     }
 }
@@ -106,7 +95,7 @@ impl RunsQuery {
         ("run_id" = String, Path, description = "Run identifier")
     ),
     responses(
-        (status = 200, description = "Run metadata and candidates", body = RunDetail),
+        (status = 200, description = "Run metadata", body = RunDetail),
         (status = 404, description = "Run not found", body = ErrorBody)
     )
 )]
@@ -114,10 +103,9 @@ pub(crate) async fn get_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Response> {
-    let (run, (issue_key, repo), candidates, transport_losses, agent_tools) = tokio::try_join!(
+    let (run, (issue_key, repo), transport_losses, agent_tools) = tokio::try_join!(
         crate::runs::store::get_run(state.db.pool(), &run_id),
         crate::runs::store::run_issue_repo(state.db.pool(), &run_id),
-        crate::runs::store::list_candidates_for_run(state.db.pool(), &run_id),
         crate::runs::task_results::count_transport_losses(state.db.pool(), &run_id),
         async {
             match state.agent_tools {
@@ -180,11 +168,7 @@ pub(crate) async fn get_run(
             status: crate::calls::store::status_str(c.status).to_string(),
         })
         .collect();
-    let detail = RunDetail {
-        run,
-        candidates: candidates.into_iter().map(CandidateDto::from).collect(),
-        agent_tools,
-    };
+    let detail = RunDetail { run, agent_tools };
     Ok(Json(detail).into_response())
 }
 
@@ -588,7 +572,7 @@ pub(crate) async fn attach_run(
 }
 
 /// `GET /api/runs` — the runs leaderboard: filter by `status`/`repo`/`dispatch_target`, sort by
-/// `best_score`/`cost`/`created` (+ `dir`), page with `limit`/`offset`.
+/// `cost`/`created` (+ `dir`), page with `limit`/`offset`.
 #[utoipa::path(
     get,
     path = "/api/runs",
@@ -596,7 +580,7 @@ pub(crate) async fn attach_run(
         ("status" = Option<String>, Query, description = "Filter by run status (finished|incomplete|running|…)"),
         ("repo" = Option<String>, Query, description = "Filter by repository (owner/repo)"),
         ("dispatch_target" = Option<String>, Query, description = "Filter by the exact cluster target recorded on the run"),
-        ("sort" = Option<String>, Query, description = "Sort key (best_score|cost|created); default created"),
+        ("sort" = Option<String>, Query, description = "Sort key (cost|created); default created"),
         ("dir" = Option<String>, Query, description = "Sort direction (asc|desc); default desc"),
         ("limit" = Option<i64>, Query, description = "Max runs to return (default 50, max 500)"),
         ("offset" = Option<i64>, Query, description = "Rows to skip for paging (default 0)"),
@@ -617,53 +601,14 @@ pub(crate) async fn list_runs(
         }
     };
     let rows = crate::runs::store::list_runs_page(state.db.pool(), &query).await?;
-    let run_ids: Vec<String> = rows.iter().map(|r| r.run_id.clone()).collect();
-    let mut series = crate::runs::store::score_series_for_runs(state.db.pool(), &run_ids).await?;
-    let dtos: Vec<RunRowDto> = rows
-        .into_iter()
-        .map(|r| {
-            let s = series.remove(&r.run_id).unwrap_or_default();
-            RunRowDto::from_parts(r, s)
-        })
-        .collect();
-    Ok(Json(dtos).into_response())
-}
-
-/// `GET /api/runs/{run_id}/iterations` — the run's per-candidate rows (iter, lane, kind, score,
-/// decision, pr_url) ordered by iteration/lane index: the data the SSG's per-run decision table and
-/// score curve render from. A 404 for an unknown run.
-#[utoipa::path(
-    get,
-    path = "/api/runs/{run_id}/iterations",
-    params(
-        ("run_id" = String, Path, description = "Run identifier")
-    ),
-    responses(
-        (status = 200, description = "The run's candidates, ordered by iteration/lane", body = Vec<CandidateDto>),
-        (status = 404, description = "Run not found", body = ErrorBody)
-    )
-)]
-pub(crate) async fn get_run_iterations(
-    State(state): State<ApiState>,
-    Path(run_id): Path<String>,
-) -> ApiResult<Response> {
-    if crate::runs::store::get_run(state.db.pool(), &run_id)
-        .await?
-        .is_none()
-    {
-        return Ok(not_found(format!("run not found: {run_id}")));
-    }
-    let candidates =
-        crate::runs::store::list_candidates_for_run_by_iter(state.db.pool(), &run_id).await?;
-    let dtos: Vec<CandidateDto> = candidates.into_iter().map(CandidateDto::from).collect();
+    let dtos: Vec<RunRowDto> = rows.into_iter().map(RunRowDto::from).collect();
     Ok(Json(dtos).into_response())
 }
 
 /// `GET /api/runs/{run_id}/artifacts` — the run's artifact manifest, distinct from the
 /// `/artifacts/{path}` proxy below (axum routes the tail-less literal ahead of the catch-all).
 /// Every listed path is servable via the proxy. A local `session_uri` prefix is walked for real
-/// files with sizes; an `s3://` prefix gets the derived list (the standard names plus
-/// `diffs/iter-<N>.patch` per recorded deep iteration) with null sizes — the controller has no S3
+/// files with sizes; an `s3://` prefix gets the derived list of standard names with null sizes — the controller has no S3
 /// client by design. A run with no session evidence gets an empty manifest, not a 404.
 #[utoipa::path(
     get,
@@ -692,11 +637,7 @@ pub(crate) async fn list_run_artifacts(
             Json(crate::runs::artifacts::ArtifactManifest { entries: vec![] }).into_response(),
         );
     };
-    let candidates = crate::runs::store::list_candidates_for_run(state.db.pool(), &run_id).await?;
-    let mut iters: Vec<i64> = candidates.iter().filter_map(|c| c.iter).collect();
-    iters.sort_unstable();
-    iters.dedup();
-    Ok(Json(crate::runs::artifacts::build_manifest(prefix, &iters).await).into_response())
+    Ok(Json(crate::runs::artifacts::build_manifest(prefix).await).into_response())
 }
 
 /// `GET /api/runs/{run_id}/artifacts/{path}` — the lazy artifact proxy. `path` is one of the

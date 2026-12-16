@@ -51,7 +51,7 @@ enum Command {
     /// The runs leaderboard.
     Runs(ops::runs::Runs),
 
-    /// One run with its candidates, as JSON.
+    #[command(about = "One run, as JSON")]
     Run(ops::runs::Run),
 
     /// Recurrences: what fires when, and whether each is enabled.

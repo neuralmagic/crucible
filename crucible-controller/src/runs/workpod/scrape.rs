@@ -2,8 +2,8 @@ use crate::runs::workpod::*;
 
 /// Defensive cap on a scraped session payload. The kubelet's own log retention (default 10Mi
 /// rotation) bounds what `logs` can return well under this; the cap only guards a pathological
-/// dispatcher. Over it, the payload's TAIL is kept — the summary/shutdown/pr_links events ingest
-/// folds land last, and `parse_session` skips the torn first line.
+/// dispatcher. Over it, the payload's TAIL is kept — the budget/shutdown events ingest folds land
+/// last, and `parse_session` skips the torn first line.
 const RUN_SESSION_SCRAPE_CAP: usize = 64 << 20;
 
 /// The outcome of scraping a finished loop-run pod's stdout for its session log — a HONEST

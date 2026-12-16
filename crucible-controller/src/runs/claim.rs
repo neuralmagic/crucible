@@ -105,28 +105,22 @@ impl RunClaim<'_> {
         {
             return Ok(false);
         }
-        let (scope, identity_digest, image) = match &self.origin {
-            RunOrigin::Playbook { image } => (None, None, Some(image)),
-        };
+        let RunOrigin::Playbook { image } = &self.origin;
         crate::runs::store::insert_run(
             &mut *tx,
             &NewRun {
                 run_id: self.run_id.to_string(),
-                scope,
                 issue: Some(self.key.to_string()),
-                identity_digest,
+                identity_digest: None,
                 status: "running".to_string(),
                 pod: placed.work_pod.map(|w| w.pod_name.clone()),
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )
         .await?;
-        if let Some(image) = image {
-            crate::runs::store::attribute_run(&mut *tx, self.run_id).await?;
-            crate::runs::store::set_run_image(&mut *tx, self.run_id, image).await?;
-        }
+        crate::runs::store::attribute_run(&mut *tx, self.run_id).await?;
+        crate::runs::store::set_run_image(&mut *tx, self.run_id, image).await?;
         if placed.stamp_dispatcher {
             crate::runs::store::stamp_dispatcher(&mut *tx, self.run_id).await?;
         }

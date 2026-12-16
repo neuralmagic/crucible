@@ -1,12 +1,9 @@
-//! Pull ingest: fold a finished run's session log into `runs` + per-candidate `candidates` + a `run`
-//! ledger row (the controller-pull model — runs never touch the DB; the controller reads the log they
+//! Pull ingest: fold a finished run's session log into `runs` + a `run` ledger row (the controller-pull model — runs never touch the DB; the controller reads the log they
 //! wrote). This makes the controller the **second consumer** of the session-log wire format
 //! (`crucible::session`), so it re-declares only the fields it folds, as a plain serde mirror
 //! decoupled from the engine's own type — a version-discipline cost worth paying to keep runs off the
-//! DB. Per-candidate granularity is the point: one `candidates` row per wide-round lane
-//! (`phase = "wide"`) and per deep-loop iteration (the source of the provenance graph and wide-round
-//! resume). The one exception is the plan task node, which is stored verbatim rather than folded
-//! (see [`Ev::PlanAdmitted`]) and so uses the contract crate's own type.
+//! DB. The one exception is the plan task node, which is stored verbatim rather than folded (see
+//! [`Ev::PlanAdmitted`]) and so uses the contract crate's own type.
 //!
 //! The run's work graph lands alongside: `run_plans` + `run_task_results` (migration 0027), which
 //! `GET /api/runs/{run_id}/graph` renders.
@@ -14,7 +11,7 @@
 #![allow(clippy::disallowed_macros)]
 
 use crate::client::Db;
-use crate::runs::model::{NewCandidate, NewRun, TaskResult};
+use crate::runs::model::{NewRun, TaskResult};
 use anyhow::{Context, Result};
 use crucible_contract::path::{BLOCK_KIND, Blocks, count_spend};
 use crucible_contract::session::PlanTaskWire;
@@ -24,22 +21,6 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The subset of a `RowWire` ingest reads. Unlisted fields (diff, note, detail, total) are ignored;
-/// serde skips them since we don't `deny_unknown_fields`.
-#[derive(Debug, Clone, Deserialize)]
-struct RowWire {
-    #[serde(default)]
-    iter: u32,
-    #[serde(default)]
-    decision: String,
-    #[serde(default)]
-    score: Option<f64>,
-    /// `Some("wide")` for a wide-round lane row; `None` for the deep loop (mirrors
-    /// `crucible::reporter::Row::phase`).
-    #[serde(default)]
-    phase: Option<String>,
-}
-
 /// Only the run's comparability digest is folded from the identity event.
 #[derive(Debug, Clone, Deserialize)]
 struct IdentityWire {
@@ -47,33 +28,11 @@ struct IdentityWire {
     digest: String,
 }
 
-/// The subset of a `PrLinkWire` ingest reads (mirrors `crucible::session::PrLinkWire`, the same
-/// decoupling `RowWire` above uses). One opened draft PR: its url + repo, and the component name for
-/// a composite run (empty for single-repo).
-#[derive(Debug, Clone, Deserialize)]
-struct PrLinkWire {
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    repo: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    branch: String,
-}
-
 /// The session-log envelope's `kind`-tagged body, narrowed to the events ingest folds. The `v`
 /// envelope field and every other event ride along and are ignored ([`Ev::Other`]).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Ev {
-    Row {
-        row: RowWire,
-    },
-    Summary {
-        #[serde(default)]
-        best_score: Option<f64>,
-    },
     Budget {
         #[serde(default)]
         spent: f64,
@@ -84,10 +43,6 @@ enum Ev {
     },
     Identity {
         identity: IdentityWire,
-    },
-    PrLinks {
-        #[serde(default)]
-        links: Vec<PrLinkWire>,
     },
     /// A work graph admitted for execution. Unlike the mirrors above this borrows the contract's
     /// own [`PlanTaskWire`]: the task node is re-serialized verbatim into `run_plans.graph_json`,
@@ -147,32 +102,6 @@ struct TaskResultWire {
     blocked: Option<TaskBlocked>,
 }
 
-/// One folded candidate: a wide-round lane or a deep-loop iteration.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedCandidate {
-    /// `wide` for a wide-round lane, `deep` for a deep-loop iteration.
-    pub(crate) kind: String,
-    /// The lane index (wide rows carry it in `iter`); `None` for deep rows.
-    lane: Option<i64>,
-    /// The deep-loop iteration; `None` for wide rows.
-    iter: Option<i64>,
-    score: Option<f64>,
-    decision: String,
-}
-
-/// One draft PR a run opened (the controller-local mirror of the folded `PrLinks` event). Surfaced
-/// on [`ParsedRun`] so [`crate::runs::completion::complete_run`] can land `pr-open` vs `done`, and so the
-/// per-candidate `pr_url` fold has the links to work from.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PrLink {
-    pub(crate) url: String,
-    pub(crate) repo: String,
-    /// Component name for a composite run; empty for a single-repo run.
-    pub(crate) name: String,
-    /// The per-candidate head branch the PR was opened from (`autoresearch/<run_id>/<candidate>`).
-    pub(crate) branch: String,
-}
-
 /// One admitted work graph: its version and its task array, then its nested tasks, serialized back
 /// to JSON, which is what `run_plans.graph_json` stores.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,7 +114,6 @@ pub struct ParsedPlan {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParsedRun {
     identity_digest: Option<String>,
-    pub(crate) best_score: Option<f64>,
     cost_usd: Option<f64>,
     /// Wall-clock seconds the run took (the last budget checkpoint's `elapsed_secs`), or `None` if
     /// the log carried no timed budget line.
@@ -197,16 +125,12 @@ pub struct ParsedRun {
     /// The shutdown line's free-text reason (the engine's own words for WHY it exited) — the park
     /// reason when an errored run is folded back into the pipeline.
     pub(crate) outcome_reason: Option<String>,
-    pub(crate) candidates: Vec<ParsedCandidate>,
     /// Every admitted plan version, in emission order (a replan appends). Re-admissions of the
     /// same version merge into one entry by task-name union, first declaration wins.
     pub(crate) plans: Vec<ParsedPlan>,
     /// Every task attempt, in emission order. A retried `(iter, task)` appears more than once;
     /// the upsert that writes them makes the last one win.
     pub(crate) task_results: Vec<TaskResult>,
-    /// The draft PR(s) the run opened (from the `PrLinks` event). Empty when nothing was kept, no PR
-    /// repo was configured, or the open failed — the same conditions the engine emits nothing under.
-    pub(crate) pr_links: Vec<PrLink>,
     /// The run's result: each passing task's `output`, keyed by task name, last attempt winning.
     /// A schedule's cursor addresses a field of this (`$.scan.newest_created_at`); nothing else
     /// reads it, and a run whose tasks emit no output leaves it empty.
@@ -257,18 +181,15 @@ impl ParsedRun {
     /// reading `incomplete` with nothing in it. A genuine log always carries at least one of these
     /// — even a run that died in its first seconds emits its identity.
     fn ensure_session_log(&self, session_uri: &str) -> Result<()> {
-        let recognized = !self.candidates.is_empty()
-            || !self.plans.is_empty()
+        let recognized = !self.plans.is_empty()
             || !self.task_results.is_empty()
-            || !self.pr_links.is_empty()
             || self.identity_digest.is_some()
             || self.cost_usd.is_some()
-            || self.best_score.is_some()
             || self.outcome.is_some();
         anyhow::ensure!(
             recognized,
             "{session_uri} yielded no session events; expected NDJSON lines with a \
-             kind of identity/row/budget/summary/plan_admitted/task_result/shutdown"
+             kind of identity/budget/plan_admitted/task_result/shutdown"
         );
         Ok(())
     }
@@ -369,19 +290,6 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
             continue;
         };
         match ev {
-            Ev::Row { row } => {
-                let is_wide = row.phase.as_deref() == Some("wide");
-                run.candidates.push(ParsedCandidate {
-                    kind: if is_wide { "wide" } else { "deep" }.to_string(),
-                    lane: is_wide.then_some(row.iter as i64),
-                    iter: (!is_wide).then_some(row.iter as i64),
-                    score: row.score.filter(|s| s.is_finite()),
-                    decision: row.decision,
-                });
-            }
-            Ev::Summary { best_score } => {
-                run.best_score = best_score.filter(|s| s.is_finite());
-            }
             Ev::Budget {
                 spent,
                 elapsed_secs,
@@ -395,18 +303,6 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                 if !identity.digest.is_empty() {
                     run.identity_digest = Some(identity.digest);
                 }
-            }
-            Ev::PrLinks { links } => {
-                run.pr_links = links
-                    .into_iter()
-                    .filter(|l| !l.url.is_empty())
-                    .map(|l| PrLink {
-                        url: l.url,
-                        repo: l.repo,
-                        name: l.name,
-                        branch: l.branch,
-                    })
-                    .collect();
             }
             Ev::PlanAdmitted {
                 plan_version,
@@ -526,45 +422,27 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
             run.cost_usd = Some(spent);
         }
     }
-    // Fallback headline: with no Summary event, the last kept deep score is the best-so-far (the
-    // loop only keeps a candidate that beat the running best).
-    if run.best_score.is_none() {
-        run.best_score = run
-            .candidates
-            .iter()
-            .rev()
-            .find(|c| c.kind == "deep" && c.decision == "keep")
-            .and_then(|c| c.score);
-    }
     run
 }
 
-/// Where one ingest lands: the run's id, the scope it attaches to, the pod that produced it (the
-/// dispatched path only), and the evidence pointer stored on the row.
+/// Where one ingest lands: the run's id, the pod that produced it (the dispatched path only), and
+/// the evidence pointer stored on the row.
 pub struct IngestTarget<'a> {
     pub run_id: &'a str,
-    pub scope_id: Option<i64>,
     /// The issue the run belongs to; `None` leaves the row's existing link alone.
     pub issue: Option<&'a str>,
     pub pod: Option<&'a str>,
     pub session_uri: &'a str,
 }
 
-/// Write a folded run: the `runs` row, its candidates, its work graph, and (when `ledger`) its
-/// cost. One transaction, so a failure part-way through leaves the previous state intact instead
-/// of a half-refolded run. `replace_candidates` drops the run's existing candidate rows first —
-/// `candidates` has no primary key and [`crate::runs::store::insert_candidate`] is a plain INSERT,
-/// so a re-fold without it duplicates every row.
 async fn write_parsed_run(
     db: &Db,
     target: &IngestTarget<'_>,
     parsed: &ParsedRun,
     ledger: bool,
-    replace_candidates: bool,
 ) -> Result<()> {
     let IngestTarget {
         run_id,
-        scope_id,
         issue,
         pod,
         session_uri,
@@ -575,15 +453,10 @@ async fn write_parsed_run(
         .await
         .context("opening the ingest transaction")?;
 
-    if replace_candidates {
-        crate::runs::store::delete_candidates_for_run(&mut *tx, run_id).await?;
-    }
-
     crate::runs::store::insert_run(
         &mut *tx,
         &NewRun {
             run_id: run_id.to_string(),
-            scope: scope_id,
             issue: issue.map(str::to_string),
             identity_digest: parsed.identity_digest.clone(),
             status: parsed
@@ -592,67 +465,11 @@ async fn write_parsed_run(
                 .unwrap_or_else(|| "incomplete".to_string()),
             pod: pod.map(str::to_string),
             session_uri: Some(session_uri.to_string()),
-            best_score: parsed.best_score,
             cost_usd: parsed.cost_usd,
         },
     )
     .await
     .context("recording the run summary")?;
-
-    // Fold the opened PR(s) onto the kept candidate rows' `pr_url`. Granularity: a `candidates` row
-    // is a per-iteration (deep) or per-lane (wide) unit — it carries NO component identity (only
-    // kind/lane/iter/decision/score), so for a composite run it cannot be matched to a specific
-    // component's PR. The two honest cases:
-    //   * single-repo (one distinct PR url across all links) — the whole run maps to that one PR, so
-    //     every kept row carries it. This is the common path (EPP-style runs).
-    //   * composite (multiple distinct PR urls) — a kept candidate is a cross-component change
-    //     spanning ALL the component PRs, which a single-valued column can't hold, and the
-    //     candidate/component axes are orthogonal so there's no correct per-row mapping. We leave
-    //     `pr_url = None` on composite kept rows rather than invent one; the full set lives on
-    //     `ParsedRun::pr_links` (→ `complete_run` still lands `pr-open`) and in the S3 `summary.json`.
-    //     Per-component review-reseed for composite runs is a documented follow-up, not this fix.
-    let single_pr_url: Option<&str> = {
-        let mut urls: Vec<&str> = parsed.pr_links.iter().map(|l| l.url.as_str()).collect();
-        urls.sort_unstable();
-        urls.dedup();
-        match urls.as_slice() {
-            [only] => Some(only),
-            _ => None,
-        }
-    };
-    // The branch travels with its PR: single-repo (one PR) stamps that PR's branch onto every kept
-    // row alongside its url. A composite run (several distinct PR urls) leaves both NULL for the same
-    // reason — a single-valued column can't hold a cross-component set.
-    let single_branch: Option<&str> = single_pr_url.and_then(|url| {
-        parsed
-            .pr_links
-            .iter()
-            .find(|l| l.url == url)
-            .map(|l| l.branch.as_str())
-            .filter(|b| !b.is_empty())
-    });
-    for c in &parsed.candidates {
-        let kept = c.decision == "keep";
-        let pr_url = kept.then_some(single_pr_url).flatten().map(str::to_string);
-        let branch = kept.then_some(single_branch).flatten().map(str::to_string);
-        crate::runs::store::insert_candidate(
-            &mut *tx,
-            &NewCandidate {
-                run_id: run_id.to_string(),
-                kind: Some(c.kind.clone()),
-                lane: c.lane,
-                iter: c.iter,
-                score: c.score,
-                decision: Some(c.decision.clone()),
-                worktree: None,
-                sandbox: None,
-                pr_url,
-                branch,
-            },
-        )
-        .await
-        .context("recording a candidate")?;
-    }
 
     // The task graph: one row per admitted plan version, one per task attempt. Both are upserts,
     // so a re-ingest of the same log replays onto the same rows instead of failing on the PK.
@@ -701,8 +518,7 @@ async fn write_parsed_run(
 /// Ingest a finished run from its session-log content, booking its cost. `session_uri` is the
 /// evidence pointer stored on the run row (the `db://run-session/…` artifact-store spelling for
 /// runs the controller persists, a local path or S3 URI for adopted evidence). The write covers
-/// the `runs` summary row, one `candidates` row per folded candidate, and the `kind='run'` ledger
-/// entry for its cost. Idempotent by run_id only at the DB's PK level; re-ingesting the same run
+/// the `runs` summary row and the `kind='run'` ledger entry for its cost. Idempotent by run_id only at the DB's PK level; re-ingesting the same run
 /// twice is the caller's (the pod-watch) responsibility to avoid.
 pub async fn ingest_session(
     db: &Db,
@@ -710,7 +526,7 @@ pub async fn ingest_session(
     content: &str,
 ) -> Result<ParsedRun> {
     let parsed = parse_session(content);
-    write_parsed_run(db, target, &parsed, true, false).await?;
+    write_parsed_run(db, target, &parsed, true).await?;
     Ok(parsed)
 }
 
@@ -718,9 +534,7 @@ pub async fn ingest_session(
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdoptOutcome {
     pub status: String,
-    pub best_score: Option<f64>,
     pub cost_usd: Option<f64>,
-    pub candidates: usize,
     /// True on a re-adopt whose cost was already on the ledger (the append was skipped).
     pub ledger_skipped: bool,
 }
@@ -760,21 +574,19 @@ fn absolute_session_uri(session_uri: &str) -> String {
 /// Adopt a foreign run (launched outside the controller) into the ledger from its session log.
 /// `session_uri` is the ORIGINAL pointer (s3:// or a local path), never the downloaded temp path —
 /// the artifact proxy and Flow tab resolve evidence off it (a local one is stored absolute).
-/// Idempotent by `run_id`: the runs row upserts, the run's existing candidate rows are dropped
-/// before re-folding, and the `kind='run'` cost append is skipped when one is already booked (the
+/// Idempotent by `run_id`: the runs row upserts and the `kind='run'` cost append is skipped when one is already booked (the
 /// caps SUM the ledger). Refuses a file that isn't a session log and a run the controller is still
 /// driving, both before the first write.
 pub async fn adopt_session_file(
     db: &Db,
     run_id: &str,
-    scope_id: Option<i64>,
     path: &Path,
     session_uri: &str,
 ) -> Result<AdoptOutcome> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("reading session log {}", path.display()))?;
     // Everything that can reject the adopt runs before the first write: parse, shape check, live-run
-    // guard. Only then does the transaction below delete the old candidates and re-fold.
+    // guard. Only then does the transaction below re-fold.
     let parsed = parse_session(&content);
     parsed.ensure_session_log(session_uri)?;
     ensure_not_dispatched(db, run_id).await?;
@@ -782,31 +594,19 @@ pub async fn adopt_session_file(
     let stored_uri = absolute_session_uri(session_uri);
     let target = IngestTarget {
         run_id,
-        scope_id,
         issue: None,
         pod: None,
         session_uri: &stored_uri,
     };
-    write_parsed_run(db, &target, &parsed, !already_ledgered, true).await?;
+    write_parsed_run(db, &target, &parsed, !already_ledgered).await?;
     Ok(AdoptOutcome {
         status: parsed
             .outcome
             .clone()
             .unwrap_or_else(|| "incomplete".to_string()),
-        best_score: parsed.best_score,
         cost_usd: parsed.cost_usd,
-        candidates: parsed.candidates.len(),
         ledger_skipped: already_ledgered && parsed.cost_usd.is_some(),
     })
-}
-
-/// Resolve `--issue` for an adopt: the issue's latest scope id. An issue with no scope is an
-/// error — scopes are evidence of a real scoping turn and are never fabricated.
-pub async fn adopt_scope_for_issue(db: &Db, issue: &str) -> Result<i64> {
-    crate::issues::store::latest_scope_for_issue(db.pool(), issue)
-        .await?
-        .map(|s| s.id)
-        .with_context(|| format!("issue {issue} has no scope to attach; omit --issue"))
 }
 
 #[cfg(test)]
@@ -838,8 +638,6 @@ mod tests {
             "the final shutdown record is authoritative"
         );
     }
-    use crate::issues::model::NewIssue;
-    use crate::model::Status;
     use sqlx::PgPool;
     use std::path::PathBuf;
 
@@ -850,17 +648,12 @@ mod tests {
         [
             r#"{"v":1,"kind":"start","goal":"raise it","gate":"bench","model":"m","namespace":"ns","iters_total":3,"max_cost":5.0,"max_secs":900}"#,
             r#"{"v":1,"kind":"identity","identity":{"components":[],"manifest_hash":"aaaa","inject_hash":"bbbb","measure_cmd":"./m.sh","direction":"higher","rig":{},"digest":"v1:cafef00d"}}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"wide-keep-0","note":"cand 0","detail":"","diff":"","diffstat":"","score":300.0,"total":null,"phase":"wide"},"solved":false}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"wide-drop-1","note":"cand 1","detail":"","diff":"","diffstat":"","score":200.0,"total":null,"phase":"wide"},"solved":false}"#,
             r#"{"v":1,"kind":"agent","event":{"kind":"text","delta":"thinking out loud"}}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","note":"","detail":"","score":200.0,"total":10},"solved":false}"#,
             "",
-            r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","note":"","detail":"","score":260.0,"total":10},"solved":false}"#,
             r#"{"v":1,"kind":"budget","spent":2.5,"elapsed_secs":400}"#,
-            r#"{"v":1,"kind":"summary","rows":[],"gate":"bench","best_score":260.0}"#,
             r#"{"v":1,"kind":"finished"}"#,
             r#"{"v":1,"kind":"shutdown","outcome":"finished","reason":"all iterations completed"}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":2,"deci"#, // torn tail
+            r#"{"v":1,"kind":"budget","spe"#, // torn tail
         ]
         .join("\n")
     }
@@ -869,12 +662,7 @@ mod tests {
     fn single_repo_kept_log() -> String {
         [
             r#"{"v":1,"kind":"identity","identity":{"digest":"v1:aaaa"}}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":300.0},"solved":false}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"discard","score":290.0},"solved":false}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":2,"decision":"keep","score":250.0},"solved":false}"#,
             r#"{"v":1,"kind":"budget","spent":1.5,"elapsed_secs":200}"#,
-            r#"{"v":1,"kind":"summary","rows":[],"gate":"bench","best_score":250.0}"#,
-            r#"{"v":1,"kind":"pr_links","links":[{"url":"https://github.com/o/r/pull/7","repo":"o/r","name":"","branch":"autoresearch/run-xyz/0"}]}"#,
             r#"{"v":1,"kind":"shutdown","outcome":"finished","reason":"done"}"#,
         ]
         .join("\n")
@@ -1017,70 +805,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_folds_pr_links_and_ignores_urlless_entries() {
-        let parsed = parse_session(&single_repo_kept_log());
-        assert_eq!(parsed.pr_links.len(), 1);
-        assert_eq!(parsed.pr_links[0].url, "https://github.com/o/r/pull/7");
-        assert_eq!(parsed.pr_links[0].repo, "o/r");
-        assert!(parsed.pr_links[0].name.is_empty());
-        assert_eq!(parsed.pr_links[0].branch, "autoresearch/run-xyz/0");
-
-        // A composite run emits one link per component; a url-less entry is dropped.
-        let composite = [
-            r#"{"v":1,"kind":"pr_links","links":[{"url":"https://github.com/o/vllm/pull/1","repo":"o/vllm","name":"vllm"},{"url":"","repo":"o/epp","name":"epp"},{"url":"https://github.com/o/epp/pull/2","repo":"o/epp","name":"epp"}]}"#,
-        ]
-        .join("\n");
-        let parsed = parse_session(&composite);
-        assert_eq!(parsed.pr_links.len(), 2, "url-less entry dropped");
-        assert_eq!(parsed.pr_links[1].name, "epp");
-    }
-
-    #[test]
-    fn parse_folds_wide_lanes_and_deep_iters_distinctly() {
-        let parsed = parse_session(&sample_log());
-        assert_eq!(parsed.identity_digest.as_deref(), Some("v1:cafef00d"));
-        assert_eq!(parsed.best_score, Some(260.0));
-        assert_eq!(parsed.cost_usd, Some(2.5));
-        assert_eq!(parsed.outcome.as_deref(), Some("finished"));
-
-        assert_eq!(parsed.candidates.len(), 4, "2 wide lanes + 2 deep iters");
-        let wide: Vec<_> = parsed
-            .candidates
-            .iter()
-            .filter(|c| c.kind == "wide")
-            .collect();
-        assert_eq!(wide.len(), 2);
-        assert_eq!(wide[0].lane, Some(0));
-        assert_eq!(wide[0].iter, None);
-        assert_eq!(wide[0].score, Some(300.0));
-        assert_eq!(wide[0].decision, "wide-keep-0");
-
-        let deep: Vec<_> = parsed
-            .candidates
-            .iter()
-            .filter(|c| c.kind == "deep")
-            .collect();
-        assert_eq!(deep.len(), 2);
-        assert_eq!(deep[1].iter, Some(1));
-        assert_eq!(deep[1].lane, None);
-        assert_eq!(deep[1].decision, "keep");
-    }
-
-    #[test]
-    fn parse_falls_back_to_last_kept_deep_score_without_a_summary() {
-        let log = [
-            r#"{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":200.0}}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","score":190.0}}"#,
-            r#"{"v":1,"kind":"row","row":{"iter":2,"decision":"reject","score":195.0}}"#,
-        ]
-        .join("\n");
-        let parsed = parse_session(&log);
-        assert_eq!(parsed.best_score, Some(190.0), "last kept, not last seen");
-        assert_eq!(parsed.cost_usd, None);
-        assert_eq!(parsed.outcome, None, "no shutdown line = incomplete");
-    }
-
     /// A work-graph run: one admitted plan, then two iterations of task results — including a
     /// retry of `measure` in iteration 1 that the (run_id, iter, task) upsert must collapse.
     fn plan_run_log() -> String {
@@ -1104,7 +828,6 @@ mod tests {
             &db,
             &IngestTarget {
                 run_id: "run-plan",
-                scope_id: None,
                 issue: None,
                 pod: None,
                 session_uri: "s3://b/x",
@@ -1196,7 +919,6 @@ mod tests {
             &db,
             &IngestTarget {
                 run_id: "run-plan",
-                scope_id: None,
                 issue: None,
                 pod: None,
                 session_uri: "s3://b/x",
@@ -1420,7 +1142,6 @@ mod tests {
             &db,
             &IngestTarget {
                 run_id: "run-readmit",
-                scope_id: None,
                 issue: None,
                 pod: None,
                 session_uri: "s3://b/y",
@@ -1449,43 +1170,12 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn ingest_writes_run_candidates_and_ledger(pool: PgPool) -> Result<()> {
+    async fn ingest_writes_the_run_and_ledger(pool: PgPool) -> Result<()> {
         let (db, _d) = db_with(pool);
-        // A scope row to reference (FK on runs.scope), created off a tracked issue.
-        crate::issues::store::upsert_issue(
-            db.pool(),
-            &NewIssue {
-                key: "o/r#1".into(),
-                repo: "o/r".into(),
-                priority: 0,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
-            },
-        )
-        .await?;
-        assert!(
-            crate::issues::store::claim_issue(db.pool(), "o/r#1", Status::New, Status::Scoped)
-                .await?
-        );
-        let scope_id = crate::issues::store::insert_scope(
-            db.pool(),
-            &crate::issues::model::NewScope {
-                issue: "o/r#1".into(),
-                pack_digest: Some("v1:cafef00d".into()),
-                check_outcome: Some("PASS".into()),
-            },
-        )
-        .await?;
-
         let parsed = ingest_session(
             &db,
             &IngestTarget {
                 run_id: "run-xyz",
-                scope_id: Some(scope_id),
                 issue: None,
                 pod: Some("loop-xyz"),
                 session_uri: "s3://bucket/run-xyz/session.jsonl",
@@ -1493,26 +1183,17 @@ mod tests {
             &sample_log(),
         )
         .await?;
-        assert_eq!(parsed.candidates.len(), 4);
+        assert_eq!(parsed.outcome.as_deref(), Some("finished"));
 
         let run = sqlx::query!(
-            r#"SELECT status, best_score, cost_usd, identity_digest, pod, scope FROM runs WHERE run_id = 'run-xyz'"#
+            r#"SELECT status, cost_usd, identity_digest, pod FROM runs WHERE run_id = 'run-xyz'"#
         )
         .fetch_one(db.pool())
         .await?;
         assert_eq!(run.status, "finished");
-        assert_eq!(run.best_score, Some(260.0));
         assert_eq!(run.cost_usd, Some(2.5));
         assert_eq!(run.identity_digest.as_deref(), Some("v1:cafef00d"));
         assert_eq!(run.pod.as_deref(), Some("loop-xyz"));
-        assert_eq!(run.scope, Some(scope_id));
-
-        let cand_count = sqlx::query!(
-            r#"SELECT COUNT(*) AS "n!: i64" FROM candidates WHERE run_id = 'run-xyz'"#
-        )
-        .fetch_one(db.pool())
-        .await?;
-        assert_eq!(cand_count.n, 4);
 
         let run_ledger = sqlx::query!(
             r#"SELECT COALESCE(SUM(cost_usd),0.0) AS "t!: f64" FROM ledger WHERE kind='run' AND run_id='run-xyz'"#
@@ -1524,26 +1205,23 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn adopt_ingests_a_foreign_run_with_no_scope(pool: PgPool) -> Result<()> {
+    async fn adopt_ingests_a_foreign_run(pool: PgPool) -> Result<()> {
         let (db, _d) = db_with(pool);
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, sample_log())?;
 
-        let out =
-            adopt_session_file(&db, "adopted-1", None, &path, "s3://b/x/session.jsonl").await?;
+        let out = adopt_session_file(&db, "adopted-1", &path, "s3://b/x/session.jsonl").await?;
         assert_eq!(out.status, "finished");
-        assert_eq!(out.best_score, Some(260.0));
         assert_eq!(out.cost_usd, Some(2.5));
-        assert_eq!(out.candidates, 4);
         assert!(!out.ledger_skipped);
 
         let run = sqlx::query!(
-            r#"SELECT scope, session_uri, status FROM runs WHERE run_id = 'adopted-1'"#
+            r#"SELECT issue, session_uri, status FROM runs WHERE run_id = 'adopted-1'"#
         )
         .fetch_one(db.pool())
         .await?;
-        assert_eq!(run.scope, None, "no placeholder issue is fabricated");
+        assert_eq!(run.issue, None, "no placeholder issue is fabricated");
         assert_eq!(
             run.session_uri.as_deref(),
             Some("s3://b/x/session.jsonl"),
@@ -1569,9 +1247,9 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, sample_log())?;
 
-        let first = adopt_session_file(&db, "adopted-2", None, &path, "s3://b/y").await?;
+        let first = adopt_session_file(&db, "adopted-2", &path, "s3://b/y").await?;
         assert!(!first.ledger_skipped);
-        let second = adopt_session_file(&db, "adopted-2", None, &path, "s3://b/y").await?;
+        let second = adopt_session_file(&db, "adopted-2", &path, "s3://b/y").await?;
         assert!(second.ledger_skipped, "cost is booked exactly once");
 
         let runs =
@@ -1579,12 +1257,6 @@ mod tests {
                 .fetch_one(db.pool())
                 .await?;
         assert_eq!(runs.n, 1);
-        let cands = sqlx::query!(
-            r#"SELECT COUNT(*) AS "n!: i64" FROM candidates WHERE run_id = 'adopted-2'"#
-        )
-        .fetch_one(db.pool())
-        .await?;
-        assert_eq!(cands.n, 4, "candidates replaced, not appended");
         let ledger = sqlx::query!(
             r#"SELECT COALESCE(SUM(cost_usd),0.0) AS "t!: f64"
                FROM ledger WHERE kind='run' AND run_id='adopted-2'"#
@@ -1596,43 +1268,23 @@ mod tests {
     }
 
     /// The ledger is a function of the evidence: folding the same session log again reproduces the
-    /// run row and every candidate row field for field, and folding it under another run id
-    /// produces the same candidates.
+    /// run row field for field.
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn folding_the_same_session_reproduces_the_same_rows(pool: PgPool) -> Result<()> {
         let (db, _d) = db_with(pool);
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, sample_log())?;
-        let rows = |run_id: &'static str| {
-            let db = db.clone();
-            async move {
-                let run = crate::runs::store::get_run(db.pool(), run_id)
-                    .await?
-                    .expect("the run row");
-                let candidates =
-                    crate::runs::store::list_candidates_for_run(db.pool(), run_id).await?;
-                anyhow::Ok((run, candidates))
-            }
+        let row = || async {
+            crate::runs::store::get_run(db.pool(), "det-1")
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("the run row"))
         };
 
-        adopt_session_file(&db, "det-1", None, &path, "s3://b/det").await?;
-        let first = rows("det-1").await?;
-        adopt_session_file(&db, "det-1", None, &path, "s3://b/det").await?;
-        assert_eq!(rows("det-1").await?, first);
-
-        adopt_session_file(&db, "det-2", None, &path, "s3://b/det").await?;
-        let (_, other) = rows("det-2").await?;
-        let strip = |c: &[crate::runs::model::Candidate]| {
-            c.iter()
-                .map(|c| crate::runs::model::Candidate {
-                    run_id: String::new(),
-                    ..c.clone()
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(strip(&other), strip(&first.1));
-        assert!(!first.1.is_empty());
+        adopt_session_file(&db, "det-1", &path, "s3://b/det").await?;
+        let first = row().await?;
+        adopt_session_file(&db, "det-1", &path, "s3://b/det").await?;
+        assert_eq!(row().await?, first);
         Ok(())
     }
 
@@ -1644,7 +1296,7 @@ mod tests {
         // What a fetch against a bad url actually hands back: every line unrecognizable.
         std::fs::write(&path, "<html><body>403 Forbidden</body></html>\n")?;
 
-        let err = adopt_session_file(&db, "adopted-junk", None, &path, "s3://b/bad/session.jsonl")
+        let err = adopt_session_file(&db, "adopted-junk", &path, "s3://b/bad/session.jsonl")
             .await
             .unwrap_err();
         let msg = format!("{err:#}");
@@ -1671,42 +1323,23 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let good = dir.path().join("session.jsonl");
         std::fs::write(&good, sample_log())?;
-        adopt_session_file(&db, "adopted-keep", None, &good, "s3://b/y").await?;
+        adopt_session_file(&db, "adopted-keep", &good, "s3://b/y").await?;
 
         // Garbled re-adopt: rejected before anything is deleted.
         let junk = dir.path().join("junk.jsonl");
         std::fs::write(&junk, "not json at all\n")?;
         assert!(
-            adopt_session_file(&db, "adopted-keep", None, &junk, "s3://b/y")
+            adopt_session_file(&db, "adopted-keep", &junk, "s3://b/y")
                 .await
                 .is_err()
         );
 
-        // Mid-fold failure: a scope id with no row trips the FK on the runs upsert, after the
-        // candidate delete has already run inside the transaction.
-        let err = adopt_session_file(&db, "adopted-keep", Some(4242), &good, "s3://b/y")
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{err:#}").to_uppercase().contains("FOREIGN KEY"),
-            "the failure must land mid-transaction, not before it: {err:#}"
-        );
-
         let run =
-            sqlx::query!(r#"SELECT status, best_score FROM runs WHERE run_id = 'adopted-keep'"#)
+            sqlx::query!(r#"SELECT status, cost_usd FROM runs WHERE run_id = 'adopted-keep'"#)
                 .fetch_one(db.pool())
                 .await?;
         assert_eq!(run.status, "finished", "the first fold's row survives");
-        assert_eq!(run.best_score, Some(260.0));
-        let cands = sqlx::query!(
-            r#"SELECT COUNT(*) AS "n!: i64" FROM candidates WHERE run_id = 'adopted-keep'"#
-        )
-        .fetch_one(db.pool())
-        .await?;
-        assert_eq!(
-            cands.n, 4,
-            "candidates were not destroyed by the failed re-adopt"
-        );
+        assert_eq!(run.cost_usd, Some(2.5));
         Ok(())
     }
 
@@ -1729,18 +1362,16 @@ mod tests {
                 db.pool(),
                 &NewRun {
                     run_id: run_id.to_string(),
-                    scope: None,
                     issue: None,
                     identity_digest: None,
                     status: status.to_string(),
                     pod,
                     session_uri: None,
-                    best_score: None,
                     cost_usd: None,
                 },
             )
             .await?;
-            let err = adopt_session_file(&db, run_id, None, &path, "s3://b/y")
+            let err = adopt_session_file(&db, run_id, &path, "s3://b/y")
                 .await
                 .unwrap_err();
             assert!(
@@ -1790,7 +1421,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        adopt_session_file(&db, "adopted-rel", None, &PathBuf::from(&name), &name).await?;
+        adopt_session_file(&db, "adopted-rel", &PathBuf::from(&name), &name).await?;
 
         let run = sqlx::query!(r#"SELECT session_uri FROM runs WHERE run_id = 'adopted-rel'"#)
             .fetch_one(db.pool())
@@ -1801,76 +1432,6 @@ mod tests {
             "a relative uri would resolve against the server's cwd: {stored}"
         );
         assert!(stored.ends_with(&name));
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn adopt_attaches_latest_scope_when_issue_given(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        crate::issues::store::upsert_issue(
-            db.pool(),
-            &NewIssue {
-                key: "o/r#9".into(),
-                repo: "o/r".into(),
-                priority: 0,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
-            },
-        )
-        .await?;
-        assert!(
-            crate::issues::store::claim_issue(db.pool(), "o/r#9", Status::New, Status::Scoped)
-                .await?
-        );
-        let scope_id = crate::issues::store::insert_scope(
-            db.pool(),
-            &crate::issues::model::NewScope {
-                issue: "o/r#9".into(),
-                pack_digest: None,
-                check_outcome: None,
-            },
-        )
-        .await?;
-        assert_eq!(adopt_scope_for_issue(&db, "o/r#9").await?, scope_id);
-
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("session.jsonl");
-        std::fs::write(&path, single_repo_kept_log())?;
-        adopt_session_file(&db, "adopted-3", Some(scope_id), &path, "s3://b/z").await?;
-
-        let (issue, repo) = crate::runs::store::run_issue_repo(db.pool(), "adopted-3").await?;
-        assert_eq!(issue.as_deref(), Some("o/r#9"));
-        assert_eq!(repo.as_deref(), Some("o/r"));
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn adopt_errors_when_issue_has_no_scope(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        crate::issues::store::upsert_issue(
-            db.pool(),
-            &NewIssue {
-                key: "o/r#10".into(),
-                repo: "o/r".into(),
-                priority: 0,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
-            },
-        )
-        .await?;
-        let err = adopt_scope_for_issue(&db, "o/r#10").await.unwrap_err();
-        assert!(
-            format!("{err:#}").contains("no scope to attach"),
-            "tells the operator to omit --issue: {err:#}"
-        );
         Ok(())
     }
 }

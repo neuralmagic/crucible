@@ -46,11 +46,11 @@ fn work_pod_state_round_trips_and_flags_terminal() {
 fn extract_run_session_takes_the_dump_after_the_last_delimiter() {
     let logs = [
         "podman login noise",
-        r#"{"v":1,"kind":"row","row":{"iter":0}}"#, // the live tee copy, superseded by the dump
+        r#"{"v":1,"kind":"budget","spent":0.4}"#, // the live tee copy, superseded by the dump
         "=================== SESSION (rc=1) ===================",
         "stale first attempt",
         "=================== SESSION (rc=0) ===================",
-        r#"{"v":1,"kind":"row","row":{"iter":0}}"#,
+        r#"{"v":1,"kind":"budget","spent":1.0}"#,
         r#"{"v":1,"kind":"shutdown","outcome":"finished"}"#,
     ]
     .join("\n");
@@ -58,7 +58,7 @@ fn extract_run_session_takes_the_dump_after_the_last_delimiter() {
         panic!("expected Found");
     };
     assert!(
-        payload.starts_with(r#"{"v":1,"kind":"row""#),
+        payload.starts_with(r#"{"v":1,"kind":"budget","spent":1.0}"#),
         "last delimiter wins, nothing before it: {payload}"
     );
     assert!(payload.contains("shutdown"));
@@ -69,7 +69,7 @@ fn extract_run_session_falls_back_to_streamed_lines_without_a_delimiter() {
     // Rotation ate the tail dump: the `--ui=stream` tee lines are all that's left.
     let logs = [
         "Trying to pull ghcr.io/x/sandbox...",
-        r#"{"v":1,"kind":"row","row":{"iter":0}}"#,
+        r#"{"v":1,"kind":"budget","spent":0.4}"#,
         "broker: eprintln chatter",
         r#"{"v":1,"kind":"budget","spent":1.0}"#,
     ]
@@ -79,7 +79,7 @@ fn extract_run_session_falls_back_to_streamed_lines_without_a_delimiter() {
     };
     assert_eq!(
         payload,
-        "{\"v\":1,\"kind\":\"row\",\"row\":{\"iter\":0}}\n{\"v\":1,\"kind\":\"budget\",\"spent\":1.0}",
+        "{\"v\":1,\"kind\":\"budget\",\"spent\":0.4}\n{\"v\":1,\"kind\":\"budget\",\"spent\":1.0}",
         "only the JSON-shaped lines survive the fallback"
     );
 
@@ -4210,13 +4210,11 @@ async fn cancelling_an_isolated_run_deletes_its_gateway(pool: sqlx::PgPool) -> R
         db.pool(),
         &crate::NewRun {
             run_id: "run-iso".into(),
-            scope: None,
             issue: Some("owner/repo#7".into()),
             identity_digest: None,
             status: "running".into(),
             pod: Some("crucible-run-iso".into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -4496,13 +4494,11 @@ async fn cancelling_a_run_deletes_its_active_buildit_jobs(pool: sqlx::PgPool) ->
         db.pool(),
         &crate::NewRun {
             run_id: "run-bld".into(),
-            scope: None,
             issue: Some("owner/repo#8".into()),
             identity_digest: None,
             status: "running".into(),
             pod: Some("crucible-run-bld".into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -4765,13 +4761,11 @@ async fn cancelling_a_run_cleans_bound_kueue_workloads_across_namespaces(
         db.pool(),
         &crate::NewRun {
             run_id: "run-ended".into(),
-            scope: None,
             issue: Some("owner/repo#8".into()),
             identity_digest: None,
             status: "running".into(),
             pod: Some("crucible-run-ended".into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )

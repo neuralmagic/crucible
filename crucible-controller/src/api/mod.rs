@@ -62,7 +62,6 @@ pub(crate) mod tests;
         crate::identity::api::forge::put_forge_account,
         crate::identity::api::forge::delete_forge_account,
         crate::api::param_files::put,
-        crate::runs::api::runs::get_run_iterations,
         crate::runs::api::runs::get_run_graph,
         crate::runs::api::evidence::get_task_evidence,
         crate::runs::api::evidence::get_run_log,
@@ -160,7 +159,6 @@ pub(crate) mod tests;
         crate::launches::api::webhooks::set_webhook_enabled,
         crate::launches::api::webhooks::rotate_webhook_secret,
         crate::launches::api::webhooks::list_webhook_deliveries,
-        crate::launches::api::emissions::emit_run,
         crate::runs::api::external_runs::put_external_run_session,
         crate::daemon::api::overrides::get_config,
         crate::daemon::api::overrides::put_config_overrides,
@@ -238,8 +236,6 @@ pub(crate) mod tests;
         dto::CapMetric,
         dto::CostMetric,
         dto::LongText,
-        dto::IssueDto,
-        dto::ScopeDto,
         dto::RunDto,
         dto::RunParentDto,
         dto::RunChildDto,
@@ -254,7 +250,6 @@ pub(crate) mod tests;
         crate::playbooks::preflight::RankedImage,
         crate::playbooks::preflight::ExcludedImage,
         crate::playbooks::api::images::RankImagesBody,
-        dto::CandidateDto,
         dto::RunDetail,
         dto::PlanStageDto,
         dto::PlanTaskDto,
@@ -273,7 +268,6 @@ pub(crate) mod tests;
         dto::ExposureDto,
         crate::runs::artifacts::ArtifactManifest,
         crate::runs::artifacts::ArtifactEntry,
-        dto::ScopeDetail,
         dto::EventDto,
         dto::LedgerSummaryDto,
         dto::LedgerDayDto,
@@ -493,7 +487,6 @@ pub fn router(state: ApiState) -> Router {
             crate::runs::api::cluster_view::list_dispatch_targets
         ))
         .routes(routes!(crate::runs::api::runs::get_run))
-        .routes(routes!(crate::runs::api::runs::get_run_iterations))
         .routes(routes!(crate::runs::api::runs::get_run_graph))
         .routes(routes!(crate::runs::api::evidence::get_task_evidence))
         .routes(routes!(crate::runs::api::evidence::get_run_log))
@@ -669,7 +662,6 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(
             crate::launches::api::webhooks::list_webhook_deliveries
         ))
-        .routes(routes!(crate::launches::api::emissions::emit_run))
         .routes(routes!(
             crate::runs::api::external_runs::put_external_run_session
         ))

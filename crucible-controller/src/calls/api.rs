@@ -923,13 +923,11 @@ mod tests {
             pool,
             &crate::NewRun {
                 run_id: run.to_string(),
-                scope: None,
                 issue: Some(key.to_string()),
                 identity_digest: None,
                 status: status.to_string(),
                 pod: None,
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )

@@ -35,8 +35,6 @@ struct Inner {
     // --- run + turn outcomes (moved at ingest / dispatch) -------------------------------------
     runs_total: IntCounterVec,
     run_duration_seconds: Histogram,
-    run_iterations: Histogram,
-    run_best_score: Histogram,
     turns_total: IntCounterVec,
 
     spend_usd_total: CounterVec,
@@ -90,22 +88,6 @@ impl Metrics {
                 "Wall-clock duration of an ingested loop run.",
             )
             .buckets(run_duration_buckets()),
-        )?;
-        let run_iterations = Histogram::with_opts(
-            HistogramOpts::new(
-                "crucible_run_iterations",
-                "Deep-loop iterations recorded for an ingested run.",
-            )
-            .buckets(vec![1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0, 34.0, 55.0]),
-        )?;
-        let run_best_score = Histogram::with_opts(
-            HistogramOpts::new(
-                "crucible_run_best_score",
-                "Best score an ingested run reached (domain units; exponential buckets).",
-            )
-            .buckets(
-                prometheus::exponential_buckets(1.0, 2.0, 16).context("run_best_score buckets")?,
-            ),
         )?;
         let turns_total = IntCounterVec::new(
             Opts::new(
@@ -195,8 +177,6 @@ impl Metrics {
 
         registry.register(Box::new(runs_total.clone()))?;
         registry.register(Box::new(run_duration_seconds.clone()))?;
-        registry.register(Box::new(run_iterations.clone()))?;
-        registry.register(Box::new(run_best_score.clone()))?;
         registry.register(Box::new(turns_total.clone()))?;
         registry.register(Box::new(spend_usd_total.clone()))?;
         registry.register(Box::new(reconcile_duration_seconds.clone()))?;
@@ -215,8 +195,6 @@ impl Metrics {
             registry,
             runs_total,
             run_duration_seconds,
-            run_iterations,
-            run_best_score,
             turns_total,
             spend_usd_total,
             reconcile_duration_seconds,
@@ -253,22 +231,10 @@ impl Metrics {
 
     // --- choke-point moves --------------------------------------------------------------------
 
-    /// A finished run was ingested (`complete_run`). `iterations` is the deep-loop candidate count.
-    pub(crate) fn record_run(
-        &self,
-        outcome: &str,
-        repo: &str,
-        duration_secs: Option<f64>,
-        iterations: u64,
-        best_score: Option<f64>,
-    ) {
+    pub(crate) fn record_run(&self, outcome: &str, repo: &str, duration_secs: Option<f64>) {
         self.0.runs_total.with_label_values(&[outcome, repo]).inc();
         if let Some(d) = duration_secs.filter(|d| d.is_finite() && *d >= 0.0) {
             self.0.run_duration_seconds.observe(d);
-        }
-        self.0.run_iterations.observe(iterations as f64);
-        if let Some(s) = best_score.filter(|s| s.is_finite()) {
-            self.0.run_best_score.observe(s);
         }
     }
 

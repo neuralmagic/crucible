@@ -15,7 +15,7 @@ Commands:
                         stopped one
   playbook-run          One playbook launch whole, as JSON
   runs                  The runs leaderboard
-  run                   One run with its candidates, as JSON
+  run                   One run, as JSON
   schedules             Recurrences: what fires when, and whether each is enabled
   schedule-create       Schedule a registered playbook. Each firing spends against --max-cost
   schedule-fire         Fire a schedule now instead of at its next window. Its run advances the
@@ -165,7 +165,7 @@ Commands:
                         stopped one
   playbook-run          One playbook launch whole, as JSON
   runs                  The runs leaderboard
-  run                   One run with its candidates, as JSON
+  run                   One run, as JSON
   schedules             Recurrences: what fires when, and whether each is enabled
   schedule-create       Schedule a registered playbook. Each firing spends against --max-cost
   schedule-fire         Fire a schedule now instead of at its next window. Its run advances the
@@ -749,7 +749,7 @@ Options:
   -h, --help
           Print help
 ==== crux run --help ====
-One run with its candidates, as JSON
+One run, as JSON
 
 Usage: crux run [OPTIONS] <RUN_ID>
 
@@ -780,7 +780,7 @@ Options:
   -h, --help
           Print help
 ==== crux run -h ====
-One run with its candidates, as JSON
+One run, as JSON
 
 Usage: crux run [OPTIONS] <RUN_ID>
 
@@ -4519,7 +4519,7 @@ Commands:
                         stopped one
   playbook-run          One playbook launch whole, as JSON
   runs                  The runs leaderboard
-  run                   One run with its candidates, as JSON
+  run                   One run, as JSON
   schedules             Recurrences: what fires when, and whether each is enabled
   schedule-create       Schedule a registered playbook. Each firing spends against --max-cost
   schedule-fire         Fire a schedule now instead of at its next window. Its run advances the
@@ -4643,7 +4643,7 @@ Commands:
                         stopped one
   playbook-run          One playbook launch whole, as JSON
   runs                  The runs leaderboard
-  run                   One run with its candidates, as JSON
+  run                   One run, as JSON
   schedules             Recurrences: what fires when, and whether each is enabled
   schedule-create       Schedule a registered playbook. Each firing spends against --max-cost
   schedule-fire         Fire a schedule now instead of at its next window. Its run advances the

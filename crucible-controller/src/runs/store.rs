@@ -1,10 +1,9 @@
-//! Raw SQL over the run and candidate tables.
+//! Raw SQL over the run tables.
 
 use crate::model::SortDir;
-use crate::runs::model::{Candidate, NewCandidate, NewRun, Run, RunKindFilter, RunQuery, RunRow};
+use crate::runs::model::{NewRun, Run, RunKindFilter, RunQuery, RunRow};
 use anyhow::{Context, Result};
 use sqlx::{PgExecutor, Row};
-use std::collections::HashMap;
 
 /// Every issue a contract rejection parked, as `(key, parked_reason)`.
 #[tracing::instrument(name = "db.contract_parked", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
@@ -23,7 +22,7 @@ pub async fn contract_parked(ex: impl PgExecutor<'_>) -> Result<Vec<(String, Str
 
 /// The `runs` column list, in decode order. Every `runs` read that yields a [`Run`] builds its
 /// SELECT from this so a new column is a one-line edit here.
-pub(crate) const RUN_COLS: &str = "run_id, name, scope, issue, identity_digest, status, pod, session_uri, best_score, cost_usd, created_at, dispatch, cluster, namespace, image_ref, image_digest, capability_digest, image_override";
+pub(crate) const RUN_COLS: &str = "run_id, name, scope, issue, identity_digest, status, pod, session_uri, cost_usd, created_at, dispatch, cluster, namespace, image_ref, image_digest, capability_digest, image_override";
 
 /// Record the image provenance the preflight resolved for a run. Written once, at dispatch.
 #[tracing::instrument(name = "db.set_run_image", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
@@ -57,28 +56,6 @@ pub(crate) async fn get_run(ex: impl PgExecutor<'_>, run_id: &str) -> Result<Opt
         .context("get_run")
 }
 
-/// Every candidate recorded for one run (one wide-round lane or deep-loop iteration each), in
-/// insertion order.
-#[tracing::instrument(name = "db.list_candidates_for_run", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
-pub async fn list_candidates_for_run(
-    ex: impl PgExecutor<'_>,
-    run_id: &str,
-) -> Result<Vec<Candidate>> {
-    let sql = const_format::formatcp!(
-        "SELECT {CANDIDATE_COLS} FROM candidates WHERE run_id = $1 ORDER BY seq"
-    );
-    sqlx::query_as::<_, Candidate>(sql)
-        .bind(run_id)
-        .fetch_all(ex)
-        .await
-        .context("list_candidates_for_run")
-}
-
-/// The `candidates` column list, in decode order. Every `candidates` read that yields a
-/// [`Candidate`] builds its SELECT from this so a new column is a one-line edit here.
-pub(crate) const CANDIDATE_COLS: &str =
-    "run_id, kind, lane, iter, score, decision, worktree, sandbox, pr_url, branch";
-
 /// The runs leaderboard: `runs` joined out to their issue key + repo, under the
 /// `status=`/`repo=`/`dispatch_target=` filter + sorting and paging. A plain `sqlx::query`
 /// (not the macro) because the ORDER BY column is only known at runtime — the column comes from a
@@ -96,11 +73,7 @@ pub(crate) async fn list_runs_page(ex: impl PgExecutor<'_>, q: &RunQuery) -> Res
     let sql = format!(
         r#"
         SELECT r.run_id AS run_id, r.name AS name, r.issue AS issue_key, i.repo AS repo,
-               r.status AS status, r.best_score AS best_score, r.cost_usd AS cost_usd,
-               r.created_at AS created_at,
-               (SELECT c.pr_url FROM candidates c
-                 WHERE c.run_id = r.run_id AND c.pr_url IS NOT NULL AND c.decision = 'keep'
-                 ORDER BY c.seq DESC LIMIT 1) AS pr_url,
+               r.status AS status, r.cost_usd AS cost_usd, r.created_at AS created_at,
                (SELECT COUNT(*) FROM run_task_results t
                  WHERE t.run_id = r.run_id AND t.status = 'transport') AS transport_losses
         FROM runs r
@@ -140,65 +113,12 @@ pub(crate) async fn list_runs_page(ex: impl PgExecutor<'_>, q: &RunQuery) -> Res
                 issue_key: row.try_get("issue_key")?,
                 repo: row.try_get("repo")?,
                 status: row.try_get("status")?,
-                best_score: row.try_get("best_score")?,
                 cost_usd: row.try_get("cost_usd")?,
-                pr_url: row.try_get("pr_url")?,
                 transport_losses: row.try_get("transport_losses")?,
                 created_at: row.try_get("created_at")?,
             })
         })
         .collect()
-}
-
-/// Every run's measured scores in iteration order, keyed by run id. One query for the whole page
-/// rather than one per row.
-#[tracing::instrument(name = "db.score_series_for_runs", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn score_series_for_runs(
-    ex: impl PgExecutor<'_>,
-    run_ids: &[String],
-) -> Result<HashMap<String, Vec<f64>>> {
-    if run_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = sqlx::query(
-        "SELECT run_id, score FROM candidates \
-         WHERE run_id = ANY($1) AND score IS NOT NULL \
-         ORDER BY run_id, COALESCE(iter, lane), seq",
-    )
-    .bind(run_ids)
-    .fetch_all(ex)
-    .await
-    .context("score_series_for_runs")?;
-
-    let mut out: HashMap<String, Vec<f64>> = HashMap::new();
-    for row in &rows {
-        let run_id: String = row
-            .try_get("run_id")
-            .context("score_series_for_runs.run_id")?;
-        let score: f64 = row
-            .try_get("score")
-            .context("score_series_for_runs.score")?;
-        out.entry(run_id).or_default().push(score);
-    }
-    Ok(out)
-}
-
-/// Every candidate for one run, ordered by iteration/lane index (the order the SSG's per-run
-/// decision table + score curve render in) — `COALESCE(iter, lane)` picks the deep iter or the wide
-/// lane, whichever this row carries, then `rowid` breaks ties.
-#[tracing::instrument(name = "db.list_candidates_for_run_by_iter", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
-pub(crate) async fn list_candidates_for_run_by_iter(
-    ex: impl PgExecutor<'_>,
-    run_id: &str,
-) -> Result<Vec<Candidate>> {
-    let sql = const_format::formatcp!(
-        "SELECT {CANDIDATE_COLS} FROM candidates WHERE run_id = $1 ORDER BY COALESCE(iter, lane), seq"
-    );
-    sqlx::query_as::<_, Candidate>(sql)
-        .bind(run_id)
-        .fetch_all(ex)
-        .await
-        .context("list_candidates_for_run_by_iter")
 }
 
 /// The issue key + repo a run belongs to, via `runs.issue → issues.repo`. Both `None` when the
@@ -275,31 +195,27 @@ pub async fn stamp_dispatcher(ex: impl PgExecutor<'_>, run_id: &str) -> Result<(
 #[tracing::instrument(name = "db.insert_run", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run.run_id), err)]
 pub async fn insert_run(ex: impl PgExecutor<'_>, run: &NewRun) -> Result<()> {
     // Upsert on `run_id`: the launch path records the run at `running`, and the pod-completion edge
-    // folds the finished outcome onto the same row — status/score/cost/evidence advance,
+    // folds the finished outcome onto the same row — status/cost/evidence advance,
     // the run stays one row. A fresh run_id is a plain insert.
     sqlx::query!(
         r#"
-        INSERT INTO runs (run_id, scope, issue, identity_digest, status, pod, session_uri, best_score, cost_usd)
-        VALUES ($1, $2, COALESCE($9, (SELECT s.issue FROM scopes s WHERE s.id = $2)), $3, $4, $5, $6, $7, $8)
+        INSERT INTO runs (run_id, issue, identity_digest, status, pod, session_uri, cost_usd)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT(run_id) DO UPDATE SET
-            scope           = excluded.scope,
             issue           = COALESCE(excluded.issue, runs.issue),
             identity_digest = excluded.identity_digest,
             status          = excluded.status,
             pod             = excluded.pod,
             session_uri     = excluded.session_uri,
-            best_score      = excluded.best_score,
             cost_usd        = excluded.cost_usd
         "#,
         run.run_id,
-        run.scope,
+        run.issue,
         run.identity_digest,
         run.status,
         run.pod,
         run.session_uri,
-        run.best_score,
         run.cost_usd,
-        run.issue,
     )
     .execute(ex)
     .await
@@ -384,21 +300,6 @@ pub(crate) async fn delete_unstarted_run(tx: &mut sqlx::PgConnection, run_id: &s
     Ok(())
 }
 
-/// Drop a run's folded candidate rows so a re-ingest replaces instead of appending (`candidates`
-/// has no primary key and [`insert_candidate`] is a plain INSERT — without this an adopt re-run
-/// silently duplicates rows).
-pub(crate) async fn delete_candidates_for_run(
-    ex: impl sqlx::PgExecutor<'_>,
-    run_id: &str,
-) -> Result<()> {
-    sqlx::query("DELETE FROM candidates WHERE run_id = $1")
-        .bind(run_id)
-        .execute(ex)
-        .await
-        .context("delete_candidates_for_run")?;
-    Ok(())
-}
-
 /// Whether this run's cost is already booked as a `kind='run'` ledger row. The cost caps SUM the
 /// ledger, so a re-adopt that appended again would double-charge the day.
 pub(crate) async fn run_cost_ledgered(ex: impl sqlx::PgExecutor<'_>, run_id: &str) -> Result<bool> {
@@ -463,31 +364,6 @@ pub(crate) async fn set_run_status(
     .execute(ex)
     .await
     .context("set_run_status")?;
-    Ok(())
-}
-
-/// Record one candidate row (per wide-round lane / deep-loop iteration).
-#[tracing::instrument(name = "db.insert_candidate", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %cand.run_id), err)]
-pub async fn insert_candidate(ex: impl PgExecutor<'_>, cand: &NewCandidate) -> Result<()> {
-    sqlx::query!(
-        r#"
-        INSERT INTO candidates (run_id, kind, lane, iter, score, decision, worktree, sandbox, pr_url, branch)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        "#,
-        cand.run_id,
-        cand.kind,
-        cand.lane,
-        cand.iter,
-        cand.score,
-        cand.decision,
-        cand.worktree,
-        cand.sandbox,
-        cand.pr_url,
-        cand.branch,
-    )
-    .execute(ex)
-    .await
-    .context("insert_candidate")?;
     Ok(())
 }
 
@@ -559,13 +435,11 @@ mod tests {
     ) -> anyhow::Result<()> {
         let running = NewRun {
             run_id: "run-1".into(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "running".into(),
             pod: Some("crucible-run-1".into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         };
         insert_run(&pool, &running).await?;
@@ -587,7 +461,6 @@ mod tests {
             &pool,
             &NewRun {
                 status: "done".into(),
-                best_score: Some(231.0),
                 ..running
             },
         )
@@ -604,13 +477,11 @@ mod tests {
     fn bare_run(run_id: &str, status: &str) -> NewRun {
         NewRun {
             run_id: run_id.to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: status.to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         }
     }

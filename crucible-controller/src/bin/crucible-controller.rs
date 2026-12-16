@@ -96,16 +96,13 @@ pub(crate) enum DbAction {
     },
     /// Adopt a run launched outside the controller into the ledger from its published session log
     /// (`s3://` via `crucible fetch`, or a local path). Idempotent by run id: re-adopting updates
-    /// the same row instead of duplicating candidates or re-booking cost.
+    /// the same row instead of re-booking cost.
     Adopt {
         #[command(flatten)]
         cfg: crucible_controller::ControllerCfg,
         /// s3://bucket/prefix/session.jsonl or a local session.jsonl path.
         #[arg(long)]
         session_uri: String,
-        /// Attach the run to this tracked issue's latest scope (optional).
-        #[arg(long)]
-        issue: Option<String>,
         /// Reuse an id (re-adopt updates the same row); minted when omitted.
         #[arg(long)]
         run_id: Option<String>,
@@ -208,9 +205,8 @@ fn dispatch_db(action: DbAction) -> Result<()> {
         DbAction::Adopt {
             cfg,
             session_uri,
-            issue,
             run_id,
-        } => dispatch_db_adopt(cfg, session_uri, issue, run_id),
+        } => dispatch_db_adopt(cfg, session_uri, run_id),
     }
 }
 
@@ -257,18 +253,11 @@ fn dispatch_db_export_events(
 fn dispatch_db_adopt(
     cfg: crucible_controller::ControllerCfg,
     session_uri: String,
-    issue: Option<String>,
     run_id: Option<String>,
 ) -> Result<()> {
     let rt = cli_runtime()?;
     let (rid, outcome) = rt.block_on(async {
         let db = cfg.open_db().await?;
-        let scope_id = match &issue {
-            Some(key) => {
-                Some(crucible_controller::runs::ingest::adopt_scope_for_issue(&db, key).await?)
-            }
-            None => None,
-        };
         // The temp-dir guard outlives the ingest read below.
         let (_guard, local_path) = if session_uri.starts_with("s3://") {
             let dir = tempfile::tempdir().context("adopt download scratch dir")?;
@@ -289,17 +278,11 @@ fn dispatch_db_adopt(
             );
             (None, path)
         };
-        let rid = match run_id {
-            Some(id) => id,
-            None => match &issue {
-                Some(key) => crucible_controller::runs::model::new_run_id(key),
-                None => format!("adopted-{}", jiff::Timestamp::now().as_second()),
-            },
-        };
+        let rid =
+            run_id.unwrap_or_else(|| format!("adopted-{}", jiff::Timestamp::now().as_second()));
         let outcome = crucible_controller::runs::ingest::adopt_session_file(
             &db,
             &rid,
-            scope_id,
             &local_path,
             &session_uri,
         )
@@ -307,15 +290,11 @@ fn dispatch_db_adopt(
         Ok::<_, anyhow::Error>((rid, outcome))
     })?;
     println!(
-        "crucible-controller db adopt: {rid} — status {}, best_score {}, cost {}, {} candidate(s){}",
+        "crucible-controller db adopt: {rid} — status {}, cost {}{}",
         outcome.status,
-        outcome
-            .best_score
-            .map_or_else(|| "-".to_string(), |s| format!("{s}")),
         outcome
             .cost_usd
             .map_or_else(|| "-".to_string(), |c| format!("${c:.2}")),
-        outcome.candidates,
         if outcome.ledger_skipped {
             " (cost already ledgered; append skipped)"
         } else {

@@ -116,10 +116,6 @@ pub(crate) fn cfg_with(state_dir: &std::path::Path) -> crate::config::Controller
         agent_token_endpoint: None,
         agent_spire: None,
         hooks_public_url: None,
-        jira_emission_project: None,
-        jira_emission_epic_type_id: None,
-        jira_emission_task_type_id: None,
-        emission_labels: vec![],
         broker_contracts: Default::default(),
         profile: crate::config::Profile::default(),
     }

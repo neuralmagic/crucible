@@ -83,79 +83,6 @@ impl InputKind {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct Issue {
-    pub key: String,
-    #[serde(default)]
-    pub repo: String,
-    pub kind: InputKind,
-    #[serde(default)]
-    pub tier: Option<String>,
-    pub status: String,
-    #[serde(default)]
-    pub priority: i64,
-    #[serde(default)]
-    pub evidence_url: Option<String>,
-    #[serde(default)]
-    pub parked_reason: Option<LongText>,
-    #[serde(default)]
-    pub parked_by: Option<String>,
-    #[serde(default)]
-    pub updated_at: String,
-    #[serde(default)]
-    pub upstream_updated_at: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub author: Option<String>,
-    #[serde(default)]
-    pub labels: Vec<String>,
-    #[serde(default)]
-    pub pr_url: Option<String>,
-    #[serde(default)]
-    pub stale_closable: bool,
-    /// The branch/tag the turn clones, or null for the repo's default.
-    #[serde(default)]
-    pub git_ref: Option<String>,
-    /// The broker contract codegen runs under, or null for local measure.
-    #[serde(default)]
-    pub codegen_contract: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Scenario {
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub affected_repos: Vec<String>,
-    #[serde(default)]
-    pub authoritative: bool,
-    #[serde(default)]
-    pub created_by: String,
-    #[serde(default)]
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Scope {
-    pub id: i64,
-    #[serde(default)]
-    pub pack_digest: Option<String>,
-    #[serde(default)]
-    pub check_outcome: Option<String>,
-    #[serde(default)]
-    pub stale: bool,
-    /// The human-approval PR. Distinct from a candidate's `pr_url`.
-    #[serde(default)]
-    pub approval_pr: Option<String>,
-    #[serde(default)]
-    pub approved_by: Option<String>,
-    #[serde(default)]
-    pub approved_at: Option<String>,
-    #[serde(default)]
-    pub exposure: Exposure,
-}
-
 /// What a run of one pack revision may write and reach, as the controller renders it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Exposure {
@@ -181,39 +108,12 @@ pub struct Run {
     #[serde(default)]
     pub pod: Option<String>,
     #[serde(default)]
-    pub best_score: Option<f64>,
-    #[serde(default)]
     pub cost_usd: Option<f64>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Candidate {
-    #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub lane: Option<i64>,
-    #[serde(default)]
-    pub iter: Option<i64>,
-    #[serde(default)]
-    pub score: Option<f64>,
-    #[serde(default)]
-    pub decision: Option<String>,
-    #[serde(default)]
-    pub pr_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunDetail {
     pub run: Run,
-    #[serde(default)]
-    pub candidates: Vec<Candidate>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScopeDetail {
-    pub scope: Scope,
-    #[serde(default)]
-    pub runs: Vec<RunDetail>,
 }
 
 /// One status transition the controller recorded.
@@ -232,42 +132,6 @@ pub struct Event {
     pub reason: Option<LongText>,
     #[serde(default)]
     pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct IssueDetail {
-    pub issue: Issue,
-    #[serde(default)]
-    pub body: Option<String>,
-    #[serde(default)]
-    pub scopes: Vec<ScopeDetail>,
-    #[serde(default)]
-    pub events: Vec<Event>,
-    #[serde(default)]
-    pub scenario: Option<Scenario>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Turn {
-    pub pod_name: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub issue_key: Option<String>,
-    #[serde(default)]
-    pub state: String,
-    #[serde(default)]
-    pub cost_tag: String,
-    #[serde(default)]
-    pub result: Option<LongText>,
-    #[serde(default)]
-    pub error: Option<LongText>,
-    #[serde(default)]
-    pub created_at: String,
-    #[serde(default)]
-    pub updated_at: String,
-    #[serde(default)]
-    pub terminal_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1750,8 +1614,6 @@ pub struct RunRow {
     pub repo: Option<String>,
     #[serde(default)]
     pub issue_key: Option<String>,
-    #[serde(default)]
-    pub best_score: Option<f64>,
     #[serde(default)]
     pub cost_usd: Option<f64>,
     #[serde(default)]

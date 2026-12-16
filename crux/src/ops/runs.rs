@@ -57,7 +57,7 @@ impl Operation for Runs {
     }
 }
 
-/// One run with its candidates. Always JSON.
+/// One run. Always JSON.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args, Deserialize, schemars::JsonSchema)]
 pub struct Run {
     #[schemars(description = "Run id, as `crucible_runs` lists it.")]
@@ -452,9 +452,7 @@ mod tests {
             } else {
                 "running"
             };
-            axum::Json(
-                serde_json::json!({ "run": { "run_id": "r1", "status": status }, "candidates": [] }),
-            )
+            axum::Json(serde_json::json!({ "run": { "run_id": "r1", "status": status } }))
         }
 
         let app = axum::Router::new()

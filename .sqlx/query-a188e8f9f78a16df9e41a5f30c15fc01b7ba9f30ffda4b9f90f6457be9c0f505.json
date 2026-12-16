@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT best_score, cost_usd, status FROM runs WHERE run_id='run-7'",
+  "query": "SELECT status, cost_usd, identity_digest, pod FROM runs WHERE run_id = 'run-xyz'",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "best_score",
-        "type_info": "Float8",
+        "name": "status",
+        "type_info": "Text",
         "origin": {
           "Table": {
             "table": "runs",
-            "name": "best_score"
+            "name": "status"
           }
         }
       },
@@ -27,12 +27,23 @@
       },
       {
         "ordinal": 2,
-        "name": "status",
+        "name": "identity_digest",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "runs",
-            "name": "status"
+            "name": "identity_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "pod",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "pod"
           }
         }
       }
@@ -41,10 +52,11 @@
       "Left": []
     },
     "nullable": [
+      false,
       true,
       true,
-      false
+      true
     ]
   },
-  "hash": "d3b03c4db1a8c34a887d348874e5f2f990eb79708473c09057995ac4773d05ac"
+  "hash": "a188e8f9f78a16df9e41a5f30c15fc01b7ba9f30ffda4b9f90f6457be9c0f505"
 }

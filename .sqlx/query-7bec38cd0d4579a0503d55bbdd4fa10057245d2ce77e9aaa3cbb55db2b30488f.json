@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT status, best_score FROM runs WHERE run_id = 'adopted-keep'",
+  "query": "SELECT status, cost_usd FROM runs WHERE run_id = 'adopted-keep'",
   "describe": {
     "columns": [
       {
@@ -16,12 +16,12 @@
       },
       {
         "ordinal": 1,
-        "name": "best_score",
+        "name": "cost_usd",
         "type_info": "Float8",
         "origin": {
           "Table": {
             "table": "runs",
-            "name": "best_score"
+            "name": "cost_usd"
           }
         }
       }
@@ -34,5 +34,5 @@
       true
     ]
   },
-  "hash": "628fd57ed83b1fd9f04a93dd68d4c69cf1a4d4843ad2a2bc0ca579ced48a9b07"
+  "hash": "7bec38cd0d4579a0503d55bbdd4fa10057245d2ce77e9aaa3cbb55db2b30488f"
 }

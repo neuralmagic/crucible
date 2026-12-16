@@ -822,7 +822,6 @@ mod tests {
             status: "running".to_string(),
             repo: None,
             issue_key: None,
-            best_score: None,
             cost_usd: None,
             created: None,
             cluster: None,

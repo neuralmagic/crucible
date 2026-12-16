@@ -124,38 +124,17 @@ impl RunLocation {
     }
 }
 
-/// A `runs` row to record (per-run summary; per-candidate detail lives in
-/// [`NewCandidate`]). `status` is the run's own lifecycle (running/done/…), left as a string
+/// A `runs` row to record. `status` is the run's own lifecycle (running/done/…), left as a string
 /// here.
 #[derive(Debug, Clone)]
 pub struct NewRun {
     pub run_id: String,
-    pub scope: Option<i64>,
-    /// The issue the run belongs to. `None` lets the insert derive it from `scope`.
     pub issue: Option<String>,
     pub identity_digest: Option<String>,
     pub status: String,
     pub pod: Option<String>,
     pub session_uri: Option<String>,
-    pub best_score: Option<f64>,
     pub cost_usd: Option<f64>,
-}
-
-/// A `candidates` row — one wide-round lane or deep-loop iteration (per-candidate
-/// granularity, the source of wide-round resume and the full provenance graph).
-#[derive(Debug, Clone)]
-pub struct NewCandidate {
-    pub run_id: String,
-    pub kind: Option<String>,
-    pub lane: Option<i64>,
-    pub iter: Option<i64>,
-    pub score: Option<f64>,
-    pub decision: Option<String>,
-    pub worktree: Option<String>,
-    pub sandbox: Option<String>,
-    pub pr_url: Option<String>,
-    /// The head branch this candidate's PR was opened from (`autoresearch/<run_id>/<candidate>`).
-    pub branch: Option<String>,
 }
 
 /// One `runs` row read back in full ([`NewRun`] is write-only).
@@ -176,7 +155,6 @@ pub struct Run {
     pub status: String,
     pub(crate) pod: Option<String>,
     pub(crate) session_uri: Option<String>,
-    pub best_score: Option<f64>,
     pub cost_usd: Option<f64>,
     /// When the row was first recorded, RFC3339 UTC. The completion upsert never moves it.
     pub created_at: String,
@@ -196,23 +174,6 @@ pub struct RunImage {
     pub capability_digest: Option<String>,
     #[sqlx(rename = "image_override")]
     pub overridden: bool,
-}
-
-/// One `candidates` row read back in full. The table has no primary key; a run never repeats
-/// `(run_id, kind, lane, iter)`.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub struct Candidate {
-    pub(crate) run_id: String,
-    pub(crate) kind: Option<String>,
-    pub(crate) lane: Option<i64>,
-    pub(crate) iter: Option<i64>,
-    pub score: Option<f64>,
-    pub decision: Option<String>,
-    pub(crate) worktree: Option<String>,
-    pub(crate) sandbox: Option<String>,
-    pub(crate) pr_url: Option<String>,
-    /// The head branch this candidate's PR was opened from (`autoresearch/<run_id>/<candidate>`).
-    pub(crate) branch: Option<String>,
 }
 
 /// One admitted work graph, as folded from a run's `plan_admitted` event. `graph_json` is the
@@ -252,7 +213,6 @@ pub struct TaskResult {
 /// The sort column for `GET /api/runs` (the leaderboard).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::EnumIter)]
 pub enum RunSort {
-    BestScore,
     Cost,
     #[default]
     Created,
@@ -263,7 +223,6 @@ impl RunSort {
     /// match closes the set, keeping the dynamic ORDER BY injection-safe).
     pub(crate) fn order_col(self) -> &'static str {
         match self {
-            RunSort::BestScore => "r.best_score",
             RunSort::Cost => "r.cost_usd",
             RunSort::Created => "r.created_at",
         }
@@ -305,11 +264,7 @@ pub struct RunRow {
     pub(crate) issue_key: Option<String>,
     pub(crate) repo: Option<String>,
     pub(crate) status: String,
-    pub(crate) best_score: Option<f64>,
     pub(crate) cost_usd: Option<f64>,
-    /// The kept-candidate PR url for this run, or `None` when the run kept no PR (mirrors the issue
-    /// surfaces' PR chip; lets the runs leaderboard link straight out to the opened draft).
-    pub(crate) pr_url: Option<String>,
     /// Task attempts that ended `transport`: lost to infrastructure, not to a verdict.
     pub(crate) transport_losses: i64,
     pub(crate) created_at: String,
@@ -342,8 +297,7 @@ pub fn producing_task<'a>(kind: &str, tasks: &'a [TaskName]) -> Option<&'a TaskN
 }
 
 /// A run id for a launched pod: the sanitized key plus a second-resolution stamp (unique per launch
-/// of an issue; a re-launch after a crash gets a fresh id). Also the id `db adopt --issue` mints,
-/// so adopted and dispatched runs for one issue share a shape.
+/// of an issue; a re-launch after a crash gets a fresh id).
 pub fn new_run_id(key: &str) -> String {
     format!(
         "{}-{}",
@@ -353,7 +307,6 @@ pub fn new_run_id(key: &str) -> String {
 }
 
 wire_enum!(RunSort, "run sort key", parse_only, {
-    RunSort::BestScore => "best_score",
     RunSort::Cost => "cost",
     RunSort::Created => "created",
 });
