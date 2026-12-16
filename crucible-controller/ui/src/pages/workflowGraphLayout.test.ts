@@ -233,6 +233,9 @@ describe('what the marks say', () => {
   });
 });
 
+/// A layer-skipping edge that stays drawn: one an answer gates.
+const SHOWN = { when: { route: 'root', question: 'go', labels: ['yes'] } };
+
 describe('edge routing', () => {
   it('routes a layer-skipping edge through the gutter below the cards', () => {
     const doc: WorkflowGraphDoc = {
@@ -252,7 +255,7 @@ describe('edge routing', () => {
         edge('mid-a', 'sink'),
         edge('mid-b', 'sink'),
         edge('mid-c', 'sink'),
-        edge('root', 'sink'),
+        edge('root', 'sink', SHOWN),
       ],
     };
     const layout = layoutWorkflow(doc);
@@ -341,7 +344,7 @@ describe('direction', () => {
         edge('root', 'mid-b'),
         edge('mid-a', 'sink'),
         edge('mid-b', 'sink'),
-        edge('root', 'sink'),
+        edge('root', 'sink', SHOWN),
       ],
     };
     const layout = layoutWorkflow(doc, 'TD');
@@ -628,7 +631,7 @@ describe('gutters and labels', () => {
       workflow_type: 'playbook',
       result: null,
       nodes: [task('root'), task('mid'), task('low'), task('sink')],
-      edges: [edge('root', 'mid'), edge('root', 'low'), edge('mid', 'sink'), edge('low', 'sink'), edge('root', 'sink')],
+      edges: [edge('root', 'mid'), edge('root', 'low'), edge('mid', 'sink'), edge('low', 'sink'), edge('root', 'sink', SHOWN)],
     };
     for (const direction of ['LR', 'TD'] as const) {
       const layout = layoutWorkflow(bentDoc, direction);
@@ -668,7 +671,7 @@ describe('gutters and labels', () => {
         edge('a2', 'b'),
         edge('a3', 'b'),
         edge('b', 'sink'),
-        edge('root', 'sink'),
+        edge('root', 'sink', SHOWN),
       ],
     };
     const layout = layoutWorkflow(lanes);
@@ -846,7 +849,7 @@ describe('pills', () => {
 });
 
 /// scan -> fix narrows notes, but scan -> triage -> fix already orders the two: the edge is
-/// plumbing, drawn on demand like its label. One that carries a when or a join is not.
+/// plumbing, drawn on demand like its label. One that carries a when is not.
 describe('implied edges', () => {
   const doc = (overrides: Partial<WorkflowGraphDoc['edges'][number]>): WorkflowGraphDoc => ({
     workflow_type: 'playbook',
@@ -870,11 +873,25 @@ describe('implied edges', () => {
     expect(implied(layout, 'scan', 'side')).toBe(false);
   });
 
-  it('keeps an implied edge drawn when it carries a when or a join', () => {
+  it('keeps an implied edge drawn only when it carries a when', () => {
     const when = { route: 'scan', question: 'tier', labels: ['high'] };
     expect(implied(layoutWorkflow(doc({ when })), 'scan', 'fix')).toBe(false);
-    expect(implied(layoutWorkflow(doc({ join: 'passed' })), 'scan', 'fix')).toBe(false);
-    expect(implied(layoutWorkflow(doc({ join: 'settled' })), 'scan', 'fix')).toBe(false);
+    expect(implied(layoutWorkflow(doc({ join: 'passed' })), 'scan', 'fix')).toBe(true);
+    expect(implied(layoutWorkflow(doc({ join: 'settled' })), 'scan', 'fix')).toBe(true);
+  });
+
+  /// A long implied edge would hold a bend open in every layer it spans.
+  it('opens no lane for an implied edge', () => {
+    const chain = (extra: WorkflowGraphDoc['edges']): WorkflowGraphDoc => ({
+      workflow_type: 'playbook',
+      result: null,
+      nodes: [task('a'), task('b'), task('c'), task('d')],
+      edges: [edge('a', 'b'), edge('b', 'c'), edge('c', 'd'), ...extra],
+    });
+    const plain = layoutWorkflow(chain([]));
+    const layout = layoutWorkflow(chain([edge('a', 'd', { join: 'settled' })]));
+    expect([layout.width, layout.height]).toEqual([plain.width, plain.height]);
+    expect(layout.edges.find((e) => e.from === 'a' && e.to === 'd')?.label).toBe('settled');
   });
 
   /// An instance's edge is read at its deck: a row-to-row edge is implied only if the decks are.

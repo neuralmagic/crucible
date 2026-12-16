@@ -402,6 +402,31 @@ export function layoutWorkflow(
     if (deck !== null) members.set(deck, [...(members.get(deck) ?? []), node]);
   }
   const drawn = edges.filter((e) => headOf(e.from) !== headOf(e.to));
+  const next = new Map<string, Set<string>>();
+  for (const edge of drawn) {
+    const [head, tail] = [headOf(edge.from), headOf(edge.to)];
+    next.set(head, (next.get(head) ?? new Set()).add(tail));
+  }
+  // Whether `to` is reachable from `from` without the direct step between them.
+  const roundabout = (from: string, to: string): boolean => {
+    const pending = [...(next.get(from) ?? [])].filter((name) => name !== to);
+    const seen = new Set<string>([from]);
+    while (pending.length > 0) {
+      const name = pending.pop();
+      if (name === undefined || seen.has(name)) continue;
+      if (name === to) return true;
+      seen.add(name);
+      pending.push(...(next.get(name) ?? []));
+    }
+    return false;
+  };
+
+  // An edge a longer path already orders says nothing a reader needs until it is traced, whatever
+  // join it carries: the join is the consumer's, and its other edges still say it. It is left out
+  // of the layout too, so it bends no lane open.
+  const implied = drawn.map(
+    (edge) => edgeWhen(edge) === null && roundabout(headOf(edge.from), headOf(edge.to))
+  );
 
   const parents = new Map<string, string[]>();
   for (const edge of drawn) {
@@ -451,13 +476,14 @@ export function layoutWorkflow(
     const from = layerIndex.get(head) ?? 0;
     const to = layerIndex.get(tail) ?? 0;
     const chain = [head];
-    for (let layer = from + 1; layer < to; layer += 1) {
+    for (let layer = from + 1; layer < to && !implied[i]; layer += 1) {
       const bend = `${prefix}${i}:${layer}`;
       cellLayer.set(bend, layer);
       chain.push(bend);
     }
     chain.push(tail);
     chains.push(chain);
+    if (implied[i]) return;
     for (let step = 0; step + 1 < chain.length; step += 1) {
       const a = chain[step];
       const b = chain[step + 1];
@@ -663,25 +689,6 @@ export function layoutWorkflow(
     return [leaving ? along + length : along, across + breadth / 2];
   };
 
-  const next = new Map<string, Set<string>>();
-  for (const edge of drawn) {
-    const [head, tail] = [headOf(edge.from), headOf(edge.to)];
-    next.set(head, (next.get(head) ?? new Set()).add(tail));
-  }
-  // Whether `to` is reachable from `from` without the direct step between them.
-  const roundabout = (from: string, to: string): boolean => {
-    const pending = [...(next.get(from) ?? [])].filter((name) => name !== to);
-    const seen = new Set<string>([from]);
-    while (pending.length > 0) {
-      const name = pending.pop();
-      if (name === undefined || seen.has(name)) continue;
-      if (name === to) return true;
-      seen.add(name);
-      pending.push(...(next.get(name) ?? []));
-    }
-    return false;
-  };
-
   const laidEdges: LaidOutEdge[] = [];
   drawn.forEach((edge, i) => {
     const from = placed.get(edge.from);
@@ -745,11 +752,7 @@ export function layoutWorkflow(
       labelY,
       required: edge.required,
       aligned: edge.aligned,
-      implied:
-        edgeWhen(edge) === null &&
-        edge.join !== 'passed' &&
-        edge.join !== 'settled' &&
-        roundabout(headOf(edge.from), headOf(edge.to)),
+      implied: implied[i] ?? false,
       spine: spineStep(headOf(edge.from), headOf(edge.to)),
     });
   });
