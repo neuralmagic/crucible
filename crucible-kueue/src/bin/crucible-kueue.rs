@@ -714,7 +714,9 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("inferring kube config")?,
     };
-    let client = kube::Client::try_from(kube_config).context("building kube client")?;
+    let metrics = crucible_kueue::metrics::Metrics::new().context("initializing metrics")?;
+    let client = crucible_kueue::kube_telemetry::client(kube_config, Some(&metrics))
+        .context("building kube client")?;
     let kueue = crucible_kueue::kueue::KueueVersion::discover(&client)
         .await
         .context("discovering the cluster's Kueue API version")?;
@@ -814,6 +816,7 @@ async fn main() -> anyhow::Result<()> {
             kueue,
             config.labels.domain.clone(),
             config.labels.manager.clone(),
+            Some(metrics.clone()),
         )
         .with_context(|| format!("loading concurrency policy {}", path.display()))?;
         hooks.push(Arc::new(hook));
@@ -830,6 +833,7 @@ async fn main() -> anyhow::Result<()> {
             kinds,
             config,
             hooks,
+            metrics: Some(metrics),
         },
     );
     let listener = tokio::net::TcpListener::bind(&cli.bind)

@@ -86,6 +86,7 @@ pub struct ClusterClients {
     /// How a `personal:` target's kubeconfig is fetched. `None` on a deployment with no secrets
     /// registry, where personal targets cannot exist at all.
     personal: Option<RegistryKubeconfigs>,
+    metrics: Option<crate::metrics::Metrics>,
 }
 
 impl ClusterClients {
@@ -94,7 +95,13 @@ impl ClusterClients {
             clusters_dir,
             cache: moka::future::Cache::builder().build(),
             personal: None,
+            metrics: None,
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: crate::metrics::Metrics) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Install the personal-target resolver. Separate from [`ClusterClients::new`] because the
@@ -118,12 +125,14 @@ impl ClusterClients {
         self.cache
             .try_get_with_by_ref(cluster, async {
                 crate::install_crypto_provider();
-                match personal_secret_id(cluster) {
-                    Some(_) => self.personal_client(cluster).await,
-                    None => self.target(cluster)?.client().await.with_context(|| {
+                let config = match personal_secret_id(cluster) {
+                    Some(_) => self.personal_config(cluster).await?,
+                    None => self.target(cluster)?.config().await.with_context(|| {
                         format!("building the kube client for cluster `{cluster}`")
-                    }),
-                }
+                    })?,
+                };
+                crate::runs::kube_telemetry::client(config, cluster, self.metrics.as_ref())
+                    .with_context(|| format!("building the kube client for `{cluster}`"))
             })
             .await
             .map_err(|e: std::sync::Arc<anyhow::Error>| anyhow::anyhow!("{e:#}"))
@@ -154,11 +163,11 @@ impl ClusterClients {
         names
     }
 
-    /// Build a client for a personal target from its Vault-held kubeconfig. The YAML is parsed in
+    /// Resolve a personal target's connection config from its Vault-held kubeconfig. The YAML is parsed in
     /// memory and the resolved context's namespace becomes the target's namespace, exactly as a
     /// mounted spoke's does — a personal target is scoped to the namespace its owner pointed at,
     /// never to a namespace a launch names.
-    async fn personal_client(&self, cluster: &str) -> Result<kube::Client> {
+    async fn personal_config(&self, cluster: &str) -> Result<kube::Config> {
         let Some(resolver) = &self.personal else {
             bail!(
                 "dispatch target `{cluster}` is a personal cluster credential, and this deployment \
@@ -170,11 +179,9 @@ impl ClusterClients {
         };
         let parsed = kube::config::Kubeconfig::from_yaml(&yaml)
             .with_context(|| format!("parsing the kubeconfig for `{cluster}`"))?;
-        let config = kube::Config::from_custom_kubeconfig(parsed, &Default::default())
+        kube::Config::from_custom_kubeconfig(parsed, &Default::default())
             .await
-            .with_context(|| format!("resolving the kubeconfig for `{cluster}`"))?;
-        kube::Client::try_from(config)
-            .with_context(|| format!("building the kube client for `{cluster}`"))
+            .with_context(|| format!("resolving the kubeconfig for `{cluster}`"))
     }
 
     /// The loop-pod namespace on `cluster`: the hub uses the controller's configured

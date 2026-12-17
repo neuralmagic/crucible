@@ -31,6 +31,7 @@ pub struct Auth {
     pub claims: ClaimMap,
     /// Supplies the default namespace of a token that names none.
     pub namespaces: Arc<Namespaces>,
+    pub metrics: Option<crate::metrics::Metrics>,
 }
 
 /// A token that names no namespace gets the one namespace its caller can use, when there is
@@ -156,9 +157,16 @@ pub async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next:
     let mut principal = match auth.oidc.authenticate(headers).await {
         Ok(p) => p,
         Err(error) => {
+            if let Some(m) = &auth.metrics {
+                m.record_auth("unauthorized", "unknown");
+            }
             tracing::info!(%error, "token refused");
             return auth.oidc.challenge(headers, &error);
         }
+    };
+    let caller_kind = match principal.callers {
+        Callers::People => "person",
+        Callers::Runs => "run",
     };
     if principal.callers == Callers::People {
         auth.claims.canonicalize(&mut principal);
@@ -167,6 +175,9 @@ pub async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next:
     let identity = match Identity::from_principal(&principal, auth.people) {
         Ok(identity) => identity,
         Err(error) => {
+            if let Some(m) = &auth.metrics {
+                m.record_auth("forbidden", caller_kind);
+            }
             tracing::info!(sub = %principal.subject, %error, "token identifies no caller this server serves");
             return refused(
                 StatusCode::FORBIDDEN,
@@ -175,6 +186,9 @@ pub async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next:
             );
         }
     };
+    if let Some(m) = &auth.metrics {
+        m.record_auth("ok", caller_kind);
+    }
     tracing::info!(
         sub = %principal.subject,
         presenter = principal.presenter(),
@@ -421,6 +435,7 @@ mod tests {
                 namespaces: "namespaces".into(),
             },
             namespaces: Arc::new(served(&[])),
+            metrics: None,
         };
         let app = axum::Router::new()
             .route(
@@ -552,6 +567,7 @@ mod tests {
             people: false,
             claims: ClaimMap::default(),
             namespaces: Arc::new(served(&[])),
+            metrics: None,
         };
         let app = axum::Router::new()
             .route(

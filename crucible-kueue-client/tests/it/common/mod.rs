@@ -65,6 +65,7 @@ pub async fn serve_on(
             kinds: crucible_kueue::manifest::WorkloadKind::ALL.to_vec(),
             config,
             hooks: Vec::new(),
+            metrics: None,
         },
     );
     let addr = listener.local_addr().unwrap();

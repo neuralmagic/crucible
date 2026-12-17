@@ -17,10 +17,11 @@
 
 use anyhow::{Context, Result};
 use prometheus::{
-    CounterVec, Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
-    IntGaugeVec, Opts, Registry, TextEncoder,
+    CounterVec, Encoder, Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 /// The content type of the Prometheus text exposition format, echoed on the `/metrics` response.
 pub(crate) const TEXT_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
@@ -41,7 +42,16 @@ struct Inner {
 
     // --- reconcile + upstream ----------------------------------------------------------------
     reconcile_duration_seconds: HistogramVec,
+    reconcile_inflight_seconds: Gauge,
+    reconcile_started: Mutex<Option<Instant>>,
     ingest_failures_total: IntCounter,
+
+    leader: IntGauge,
+    policy_fallback: IntGauge,
+    trigger_fires_total: IntCounterVec,
+
+    kube_requests_total: IntCounterVec,
+    kube_request_duration_seconds: HistogramVec,
 
     // --- live relay (read-only SSE over the loop-pod control bridge) --------------------------
     live_streams: prometheus::IntGauge,
@@ -58,6 +68,12 @@ struct Inner {
     daily_spend_usd: prometheus::Gauge,
     daily_ceiling_usd: prometheus::Gauge,
     workpods: IntGaugeVec,
+    launches_pending: IntGaugeVec,
+    launch_pending_oldest_seconds: Gauge,
+    runs_running: IntGauge,
+    runs_cap: IntGauge,
+    schedules: IntGaugeVec,
+    schedule_overdue_seconds: Gauge,
 }
 
 /// Buckets sized minutes-to-hours: a loop run is a multi-minute-to-multi-hour affair.
@@ -111,9 +127,45 @@ impl Metrics {
             ]),
             &["outcome"],
         )?;
+        let reconcile_inflight_seconds = Gauge::new(
+            "crucible_reconcile_inflight_seconds",
+            "How long the reconcile step now running has been running; 0 when idle.",
+        )?;
         let ingest_failures_total = IntCounter::new(
             "crucible_ingest_failures_total",
             "Run-completion ingests that failed to fold a session log.",
+        )?;
+
+        let leader = IntGauge::new(
+            "crucible_leader",
+            "1 on the replica holding the leader lease and fence, else 0.",
+        )?;
+        let policy_fallback = IntGauge::new(
+            "crucible_policy_fallback",
+            "1 when the active policy set failed to load and the shipped default is in force.",
+        )?;
+        let trigger_fires_total = IntCounterVec::new(
+            Opts::new(
+                "crucible_trigger_fires_total",
+                "Standing-trigger sweep results, by trigger and outcome (fired/skipped/error).",
+            ),
+            &["trigger", "outcome"],
+        )?;
+
+        let kube_requests_total = IntCounterVec::new(
+            Opts::new(
+                "crucible_kube_requests_total",
+                "Kube API requests, by cluster, verb, resource and outcome (ok, status code, connect/timeout/tls/transport).",
+            ),
+            &["cluster", "verb", "resource", "outcome"],
+        )?;
+        let kube_request_duration_seconds = HistogramVec::new(
+            HistogramOpts::new(
+                "crucible_kube_request_duration_seconds",
+                "Time to a kube API response or failure, by cluster and verb.",
+            )
+            .buckets(vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0]),
+            &["cluster", "verb"],
         )?;
 
         let live_streams = prometheus::IntGauge::new(
@@ -166,13 +218,49 @@ impl Metrics {
             ),
             &["kind", "state"],
         )?;
+        let launches_pending = IntGaugeVec::new(
+            Opts::new(
+                "crucible_launches_pending",
+                "Playbook launches at new, not yet dispatched, by playbook.",
+            ),
+            &["playbook"],
+        )?;
+        let launch_pending_oldest_seconds = Gauge::new(
+            "crucible_launch_pending_oldest_seconds",
+            "Age of the oldest playbook launch still at new; 0 when none wait.",
+        )?;
+        let runs_running = IntGauge::new(
+            "crucible_runs_running",
+            "Launches at running, the count the concurrency cap admits against.",
+        )?;
+        let runs_cap = IntGauge::new(
+            "crucible_runs_cap",
+            "The effective max_concurrent_pods cap.",
+        )?;
+        let schedules = IntGaugeVec::new(
+            Opts::new(
+                "crucible_schedules",
+                "Recurring schedules, by target kind and whether enabled.",
+            ),
+            &["target_kind", "enabled"],
+        )?;
+        let schedule_overdue_seconds = Gauge::new(
+            "crucible_schedule_overdue_seconds",
+            "How far past due the most overdue enabled schedule is; 0 when none are.",
+        )?;
 
         registry.register(Box::new(runs_total.clone()))?;
         registry.register(Box::new(run_duration_seconds.clone()))?;
         registry.register(Box::new(turns_total.clone()))?;
         registry.register(Box::new(spend_usd_total.clone()))?;
         registry.register(Box::new(reconcile_duration_seconds.clone()))?;
+        registry.register(Box::new(reconcile_inflight_seconds.clone()))?;
         registry.register(Box::new(ingest_failures_total.clone()))?;
+        registry.register(Box::new(leader.clone()))?;
+        registry.register(Box::new(policy_fallback.clone()))?;
+        registry.register(Box::new(trigger_fires_total.clone()))?;
+        registry.register(Box::new(kube_requests_total.clone()))?;
+        registry.register(Box::new(kube_request_duration_seconds.clone()))?;
         registry.register(Box::new(live_streams.clone()))?;
         registry.register(Box::new(live_relay_errors_total.clone()))?;
         registry.register(Box::new(artifact_requests_total.clone()))?;
@@ -181,6 +269,12 @@ impl Metrics {
         registry.register(Box::new(daily_spend_usd.clone()))?;
         registry.register(Box::new(daily_ceiling_usd.clone()))?;
         registry.register(Box::new(workpods.clone()))?;
+        registry.register(Box::new(launches_pending.clone()))?;
+        registry.register(Box::new(launch_pending_oldest_seconds.clone()))?;
+        registry.register(Box::new(runs_running.clone()))?;
+        registry.register(Box::new(runs_cap.clone()))?;
+        registry.register(Box::new(schedules.clone()))?;
+        registry.register(Box::new(schedule_overdue_seconds.clone()))?;
 
         Ok(Metrics(Arc::new(Inner {
             registry,
@@ -189,7 +283,14 @@ impl Metrics {
             turns_total,
             spend_usd_total,
             reconcile_duration_seconds,
+            reconcile_inflight_seconds,
+            reconcile_started: Mutex::new(None),
             ingest_failures_total,
+            leader,
+            policy_fallback,
+            trigger_fires_total,
+            kube_requests_total,
+            kube_request_duration_seconds,
             live_streams,
             live_relay_errors_total,
             artifact_requests_total,
@@ -198,6 +299,12 @@ impl Metrics {
             daily_spend_usd,
             daily_ceiling_usd,
             workpods,
+            launches_pending,
+            launch_pending_oldest_seconds,
+            runs_running,
+            runs_cap,
+            schedules,
+            schedule_overdue_seconds,
         })))
     }
 
@@ -241,6 +348,52 @@ impl Metrics {
             self.0
                 .reconcile_duration_seconds
                 .with_label_values(&[outcome])
+                .observe(secs);
+        }
+    }
+
+    pub(crate) fn reconcile_guard(&self) -> ReconcileGuard {
+        *self
+            .0
+            .reconcile_started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        ReconcileGuard(self.clone())
+    }
+
+    pub fn set_leader(&self, leading: bool) {
+        self.0.leader.set(i64::from(leading));
+    }
+
+    pub fn set_policy_fallback(&self, fallback: bool) {
+        self.0.policy_fallback.set(i64::from(fallback));
+    }
+
+    pub(crate) fn record_trigger_fires(&self, trigger: &str, outcome: &str, n: usize) {
+        if n > 0 {
+            self.0
+                .trigger_fires_total
+                .with_label_values(&[trigger, outcome])
+                .inc_by(u64::try_from(n).unwrap_or(u64::MAX));
+        }
+    }
+
+    pub(crate) fn record_kube_request(
+        &self,
+        cluster: &str,
+        verb: &str,
+        resource: &str,
+        outcome: &str,
+        secs: f64,
+    ) {
+        self.0
+            .kube_requests_total
+            .with_label_values(&[cluster, verb, resource, outcome])
+            .inc();
+        if secs.is_finite() && secs >= 0.0 {
+            self.0
+                .kube_request_duration_seconds
+                .with_label_values(&[cluster, verb])
                 .observe(secs);
         }
     }
@@ -310,6 +463,39 @@ impl Metrics {
                 .with_label_values(&[kind.as_str(), pod_state])
                 .set(*n);
         }
+        self.0.launches_pending.reset();
+        for (playbook, n) in &state.launches_pending {
+            self.0
+                .launches_pending
+                .with_label_values(&[playbook.as_str()])
+                .set(*n);
+        }
+        self.0
+            .launch_pending_oldest_seconds
+            .set(state.launch_pending_oldest_seconds);
+        self.0.runs_running.set(state.runs_running);
+        if let Some(cap) = state.runs_cap {
+            self.0.runs_cap.set(i64::from(cap));
+        }
+        self.0.schedules.reset();
+        for (target_kind, enabled, n) in &state.schedules {
+            let enabled = if *enabled { "true" } else { "false" };
+            self.0
+                .schedules
+                .with_label_values(&[target_kind.as_str(), enabled])
+                .set(*n);
+        }
+        self.0
+            .schedule_overdue_seconds
+            .set(state.schedule_overdue_seconds);
+        let started = *self
+            .0
+            .reconcile_started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.0
+            .reconcile_inflight_seconds
+            .set(started.map_or(0.0, |at| at.elapsed().as_secs_f64()));
         let mut buf = Vec::new();
         let encoder = TextEncoder::new();
         encoder
@@ -334,6 +520,21 @@ impl Drop for LiveStreamGuard {
     }
 }
 
+/// Holds the reconcile step in flight; dropping it marks the worker idle. Built through
+/// [`Metrics::reconcile_guard`].
+pub(crate) struct ReconcileGuard(Metrics);
+
+impl Drop for ReconcileGuard {
+    fn drop(&mut self) {
+        *self
+            .0
+            .0
+            .reconcile_started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// The DB-mirrored gauge values one scrape sets before rendering. Read by the `/metrics` route,
 /// which owns the queries; the registry itself never touches the database.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -342,12 +543,19 @@ pub(crate) struct GaugeState {
     pub(crate) daily_ceiling_usd: Option<f64>,
     /// `(kind, state, count)` for every observed work-pod pair.
     pub(crate) workpods: Vec<(String, &'static str, i64)>,
+    pub(crate) launches_pending: Vec<(String, i64)>,
+    pub(crate) launch_pending_oldest_seconds: f64,
+    pub(crate) runs_running: i64,
+    pub(crate) runs_cap: Option<u32>,
+    pub(crate) schedules: Vec<(String, bool, i64)>,
+    pub(crate) schedule_overdue_seconds: f64,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::client::Db;
+    use crate::metrics::{Metrics, TEXT_CONTENT_TYPE};
+    use prometheus::{Encoder, TextEncoder};
 
     /// The `/metrics` route returns 200, the Prometheus text content type, and a rendered family —
     /// with a DB-mirrored gauge (the ceiling) reflecting the caps on the state.

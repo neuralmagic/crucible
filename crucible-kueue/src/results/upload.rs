@@ -58,6 +58,7 @@ pub struct Uploads {
     /// The most bytes of files one pod's upload may hold.
     pub max_bytes: u64,
     pub guest_api: GuestApi,
+    pub metrics: Option<crate::metrics::Metrics>,
 }
 
 /// The audience of the tokens of collectors in environment `environment` of namespace `home`,
@@ -539,7 +540,12 @@ async fn put_part(
 ) -> Response {
     let (id, open) = match authorized(&uploads, &raw, &headers).await {
         Ok(found) => found,
-        Err(refused) => return *refused,
+        Err(refused) => {
+            if let Some(m) = &uploads.metrics {
+                m.record_results_upload("refused", 0);
+            }
+            return *refused;
+        }
     };
     let part = match part.parse::<u32>() {
         Ok(n) if (1..=open.max_parts).contains(&n) => n,
@@ -635,7 +641,12 @@ async fn finish(
 ) -> Response {
     let (id, open) = match authorized(&uploads, &raw, &headers).await {
         Ok(found) => found,
-        Err(refused) => return *refused,
+        Err(refused) => {
+            if let Some(m) = &uploads.metrics {
+                m.record_results_upload("refused", 0);
+            }
+            return *refused;
+        }
     };
     let finish = match read_body(body, MAX_FINISH_BYTES).await {
         Ok(raw) => serde_json::from_slice::<Finish>(&raw).map_err(|e| e.to_string()),
@@ -663,14 +674,28 @@ async fn finish(
     let in_force = match published {
         Ok(Published::Stored(in_force)) => in_force,
         Ok(Published::Damaged(reason)) => {
+            if let Some(m) = &uploads.metrics {
+                m.record_results_upload("damaged", 0);
+            }
             tracing::warn!(namespace = key.namespace(), job = key.job(), pod = open.pod.as_str(), error = %reason, "results upload not stored");
             return error(StatusCode::UNPROCESSABLE_ENTITY, reason);
         }
-        Err(e) => return storage(e),
+        Err(e) => {
+            if let Some(m) = &uploads.metrics {
+                m.record_results_upload("error", 0);
+            }
+            return storage(e);
+        }
     };
     let Some(receipt) = in_force.receipt() else {
+        if let Some(m) = &uploads.metrics {
+            m.record_results_upload("error", 0);
+        }
         return storage(std::io::Error::other("a published record holds no receipt"));
     };
+    if let Some(m) = &uploads.metrics {
+        m.record_results_upload("ok", receipt.archive_bytes);
+    }
     tracing::info!(
         environment = key.environment().map_or("", |e| e.name()),
         namespace = key.namespace(),

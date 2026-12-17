@@ -425,7 +425,7 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
         cfg.overrides_configmap.clone(),
         cfg.overrides_namespace(),
         std::sync::Arc::new(crucible_controller::KubeConfigMapApi),
-        Some(metrics),
+        Some(metrics.clone()),
         Some(db.events().clone()),
     );
     let overrides_watched = kube::Config::infer().await.is_ok();
@@ -464,7 +464,8 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
         cfg.github_app.clone(),
     );
     let clusters =
-        crucible_controller::runs::clusters::ClusterClients::new(cfg.clusters_dir.clone());
+        crucible_controller::runs::clusters::ClusterClients::new(cfg.clusters_dir.clone())
+            .with_metrics(metrics.clone());
     // Personal dispatch targets are kubeconfig secrets, so they resolve only where the registry
     // has a Vault to read from. Without one they cannot be registered either, and the eligible set
     // is the shared clusters alone.
@@ -649,6 +650,7 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
             )
         }
         crucible_controller::authz::bootstrap::PolicyOutcome::Fallback { digest, error } => {
+            metrics.set_policy_fallback(true);
             tracing::error!(
                 digest,
                 error,
@@ -715,6 +717,7 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
         else {
             return Ok(());
         };
+        metrics.set_leader(true);
         // Live runs' GitHub App tokens are re-minted by the leader alone (ADR-0051).
         if let Some(provider) = cfg.secret_provider.clone() {
             tokio::spawn(crucible_controller::secrets::refresh::watch_loop(

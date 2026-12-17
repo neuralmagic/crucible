@@ -887,6 +887,7 @@ pub struct ConcurrencyHook {
     domain: String,
     manager: Manager,
     rx: watch::Receiver<Arc<ConcurrencyPolicy>>,
+    metrics: Option<crate::metrics::Metrics>,
 }
 
 impl ConcurrencyHook {
@@ -904,6 +905,7 @@ impl ConcurrencyHook {
             domain,
             manager,
             rx,
+            metrics: None,
         }
     }
 
@@ -913,6 +915,7 @@ impl ConcurrencyHook {
         kueue: KueueVersion,
         domain: String,
         manager: Manager,
+        metrics: Option<crate::metrics::Metrics>,
     ) -> Result<Self, ConcurrencyPolicyError> {
         let bytes = std::fs::read(&path).map_err(|source| ConcurrencyPolicyError::Read {
             path: path.clone(),
@@ -928,12 +931,15 @@ impl ConcurrencyHook {
         let r_client = client.clone();
         let r_domain = domain.clone();
         let r_mgr = manager.clone();
+        let r_metrics = metrics.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(RELOAD_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                if let Some(updated) = reload_file(&path, &mut last_hash, &tx).await {
+                if let Some(updated) =
+                    reload_file_with_metrics(&path, &mut last_hash, &tx, r_metrics.as_ref()).await
+                {
                     let ar = kueue.cohorts();
                     for c in updated.declared_team_cohorts() {
                         let extra = resolve_extra_resources(
@@ -960,13 +966,14 @@ impl ConcurrencyHook {
         let gc_client = client.clone();
         let gc_domain = domain.clone();
         let gc_rx = rx.clone();
+        let gc_metrics = metrics.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(GC_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
                 let grace = Duration::from_secs(gc_rx.borrow().defaults.gc_grace_seconds);
-                gc_once(&gc_client, kueue, &gc_domain, grace).await;
+                gc_once(&gc_client, kueue, &gc_domain, grace, gc_metrics.as_ref()).await;
             }
         });
 
@@ -976,6 +983,7 @@ impl ConcurrencyHook {
             domain,
             manager,
             rx,
+            metrics,
         })
     }
 
@@ -1046,14 +1054,27 @@ impl ConcurrencyHook {
     }
 }
 
+#[cfg(test)]
 async fn reload_file(
     path: &Path,
     last_hash: &mut [u8; 32],
     tx: &watch::Sender<Arc<ConcurrencyPolicy>>,
 ) -> Option<Arc<ConcurrencyPolicy>> {
+    reload_file_with_metrics(path, last_hash, tx, None).await
+}
+
+async fn reload_file_with_metrics(
+    path: &Path,
+    last_hash: &mut [u8; 32],
+    tx: &watch::Sender<Arc<ConcurrencyPolicy>>,
+    metrics: Option<&crate::metrics::Metrics>,
+) -> Option<Arc<ConcurrencyPolicy>> {
     let bytes = match tokio::fs::read(path).await {
         Ok(b) => b,
         Err(error) => {
+            if let Some(m) = metrics {
+                m.record_concurrency_reload("error");
+            }
             tracing::error!(path = %path.display(), %error, "failed to read concurrency policy; keeping previous");
             return None;
         }
@@ -1065,6 +1086,9 @@ async fn reload_file(
     let text = match String::from_utf8(bytes) {
         Ok(t) => t,
         Err(error) => {
+            if let Some(m) = metrics {
+                m.record_concurrency_reload("error");
+            }
             tracing::error!(path = %path.display(), %error, "concurrency policy is not UTF-8; keeping previous");
             return None;
         }
@@ -1074,10 +1098,16 @@ async fn reload_file(
             let arc = Arc::new(parsed);
             *last_hash = hash;
             let _ = tx.send(arc.clone());
+            if let Some(m) = metrics {
+                m.record_concurrency_reload("ok");
+            }
             tracing::info!(path = %path.display(), "reloaded concurrency policy");
             Some(arc)
         }
         Err(error) => {
+            if let Some(m) = metrics {
+                m.record_concurrency_reload("error");
+            }
             tracing::error!(path = %path.display(), %error, "invalid concurrency policy on reload; keeping previous");
             None
         }
@@ -1107,21 +1137,49 @@ impl CallHook for ConcurrencyHook {
             .map(str::to_string);
         let decision = policy.resolve(principal, tool, ns.as_deref(), queue.as_deref());
         Box::pin(async move {
-            match decision? {
-                Decision::Passthrough => Ok(()),
+            let decision = match decision {
+                Ok(d) => d,
+                Err(e) => {
+                    if let Some(m) = &self.metrics {
+                        m.record_concurrency_decision("none", "none", "refused");
+                    }
+                    return Err(e);
+                }
+            };
+            match decision {
+                Decision::Passthrough => {
+                    if let Some(m) = &self.metrics {
+                        m.record_concurrency_decision("none", "passthrough", "allow");
+                    }
+                    Ok(())
+                }
                 Decision::StaticQueue(q) => {
                     args.insert("queue".into(), Value::String(q));
+                    if let Some(m) = &self.metrics {
+                        m.record_concurrency_decision("none", "static", "allow");
+                    }
                     Ok(())
                 }
                 Decision::Dynamic(plan) => {
-                    let ns = ns.ok_or_else(|| {
-                        refusal(
+                    let Some(ns) = ns else {
+                        if let Some(m) = &self.metrics {
+                            m.record_concurrency_decision(&plan.pool, "dynamic", "refused");
+                        }
+                        return Err(refusal(
                             tool,
                             "concurrency-namespace",
                             "namespace is required to provision a bounded LocalQueue".into(),
-                        )
-                    })?;
-                    self.ensure_dynamic(&plan, &ns, tool).await?;
+                        ));
+                    };
+                    if let Err(e) = self.ensure_dynamic(&plan, &ns, tool).await {
+                        if let Some(m) = &self.metrics {
+                            m.record_concurrency_decision(&plan.pool, "dynamic", "error");
+                        }
+                        return Err(e);
+                    }
+                    if let Some(m) = &self.metrics {
+                        m.record_concurrency_decision(&plan.pool, "dynamic", "allow");
+                    }
                     args.insert("queue".into(), Value::String(plan.run_queue_name));
                     Ok(())
                 }
@@ -1158,7 +1216,13 @@ fn is_older_than(ts: Option<&str>, grace: Duration) -> bool {
         >= i64::try_from(grace.as_secs()).unwrap_or(i64::MAX)
 }
 
-async fn gc_once(client: &kube::Client, version: KueueVersion, domain: &str, grace: Duration) {
+async fn gc_once(
+    client: &kube::Client,
+    version: KueueVersion,
+    domain: &str,
+    grace: Duration,
+    metrics: Option<&crate::metrics::Metrics>,
+) {
     let params = ListParams::default().labels(&format!(
         "{domain}/concurrency-managed=true,{domain}/concurrency-tier=run"
     ));
@@ -1171,9 +1235,20 @@ async fn gc_once(client: &kube::Client, version: KueueVersion, domain: &str, gra
             if idle
                 && is_older_than(lq.metadata.creation_timestamp.as_deref(), grace)
                 && let Some(ns) = lq.metadata.namespace.as_deref()
-                && let Err(error) = kueue::delete(client, &lq_ar, Some(ns), &lq.metadata.name).await
             {
-                tracing::warn!(namespace = ns, queue = %lq.metadata.name, %error, "failed to gc idle managed LocalQueue");
+                match kueue::delete(client, &lq_ar, Some(ns), &lq.metadata.name).await {
+                    Ok(()) => {
+                        if let Some(m) = metrics {
+                            m.record_concurrency_gc("deleted");
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(m) = metrics {
+                            m.record_concurrency_gc("error");
+                        }
+                        tracing::warn!(namespace = ns, queue = %lq.metadata.name, %error, "failed to gc idle managed LocalQueue");
+                    }
+                }
             }
         }
     }
@@ -1192,9 +1267,20 @@ async fn gc_once(client: &kube::Client, version: KueueVersion, domain: &str, gra
             if idle
                 && !held.contains(&cq.metadata.name)
                 && is_older_than(cq.metadata.creation_timestamp.as_deref(), grace)
-                && let Err(error) = kueue::delete(client, &cq_ar, None, &cq.metadata.name).await
             {
-                tracing::warn!(queue = %cq.metadata.name, %error, "failed to gc idle managed ClusterQueue");
+                match kueue::delete(client, &cq_ar, None, &cq.metadata.name).await {
+                    Ok(()) => {
+                        if let Some(m) = metrics {
+                            m.record_concurrency_gc("deleted");
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(m) = metrics {
+                            m.record_concurrency_gc("error");
+                        }
+                        tracing::warn!(queue = %cq.metadata.name, %error, "failed to gc idle managed ClusterQueue");
+                    }
+                }
             }
         }
     }

@@ -28,17 +28,18 @@ use kube::api::{
 };
 use kube::core::SelectorExt;
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::tool::Extension;
+use rmcp::handler::server::tool::{Extension, ToolCallContext};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock, CreateTaskResult,
-    DetailedTask, GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult,
-    ListResourcesResult, ListSkillsResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
+    CreateTaskResult, DetailedTask, GetSkillRequestParams, GetSkillResult, GetTaskParams,
+    GetTaskResult, ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Task,
+    TaskPayload, TaskStatus, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
-use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
+use rmcp::{ServerHandler, schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -306,6 +307,24 @@ fn reply(result: Result<Value, ToolError>) -> CallToolResult {
                 true,
             )
         }
+    }
+}
+
+fn tool_result_outcome(result: &CallToolResult) -> &'static str {
+    if result.is_error != Some(true) {
+        return "ok";
+    }
+    let status = result
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .and_then(|t| serde_json::from_str::<Value>(&t.text).ok())
+        .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_string));
+    match status.as_deref() {
+        Some("refused") => "refused",
+        Some("rejected") => "rejected",
+        Some("not_found") => "not_found",
+        _ => "error",
     }
 }
 
@@ -860,6 +879,7 @@ pub struct KueueMcp {
     namespaces: Arc<Namespaces>,
     skill: Arc<crucible_mcp_skills::SkillBundle>,
     tool_router: ToolRouter<Self>,
+    metrics: Option<crate::metrics::Metrics>,
 }
 
 #[derive(Serialize)]
@@ -947,7 +967,13 @@ impl KueueMcp {
             namespaces,
             skill,
             tool_router: Self::router(),
+            metrics: None,
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Option<crate::metrics::Metrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     fn router() -> ToolRouter<Self> {
@@ -3528,7 +3554,6 @@ Kueue chooses the node; pin hardware with a nodeSelector only when hardware_desc
     )
 }
 
-#[tool_handler(router = self.tool_router)]
 impl ServerHandler for KueueMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
@@ -3540,6 +3565,49 @@ impl ServerHandler for KueueMcp {
                 .build(),
         )
         .with_instructions(instructions(&self.config, &self.kinds))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let start = Instant::now();
+        let tool = request.name.to_string();
+        let caller_kind = match request_parts(&context)
+            .ok()
+            .and_then(|p| p.extensions.get::<Identity>())
+            .map(|id| id.owner)
+        {
+            Some(crate::caller::OwnerKind::Person) => "person",
+            Some(crate::caller::OwnerKind::Run) => "run",
+            None => "unknown",
+        };
+        let res = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+        if let Some(m) = &self.metrics {
+            let outcome = match &res {
+                Ok(CallToolResponse::Complete(r)) => tool_result_outcome(r),
+                Ok(_) => "ok",
+                Err(_) => "error",
+            };
+            m.record_tool_call(&tool, outcome, caller_kind, start.elapsed().as_secs_f64());
+        }
+        res
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router.get(name).cloned()
     }
 
     async fn list_skills(
