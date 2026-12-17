@@ -3,25 +3,23 @@
 //! own sandboxes, through the run's gateway, and takes only run tokens the controller issued for
 //! this run. Its grant, egress and `.mcp.json` entry are any agent server's.
 
+use crate::openshell::sidecar::Sidecar;
 use anyhow::{Context, Result};
 use crucible_contract::agent_servers::{BuilditSite, CacheWriters, NodeArch};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const POLICY: &str = include_str!("../../../buildit/deploy/buildit-policy.toml");
 
-const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
+const SIDECAR: Sidecar = Sidecar {
+    name: "buildit",
+    boot_timeout: Duration::from_secs(10),
+    poll: Duration::from_millis(100),
+};
 
 /// The loop pod's push authfile (`[secrets] push_authfile`), for a run that brings none.
 const ENV_PUSH_AUTHFILE: &str = "FORGE_AUTHFILE";
-
-#[derive(Debug, thiserror::Error)]
-#[error("buildit did not start listening on {probe} within {seconds}s")]
-struct BootTimeout {
-    probe: String,
-    seconds: u64,
-}
 
 /// Where the run's own command and evaluate tasks reach its buildit: a unix socket in the run's
 /// state dir, whose builds read their contexts from the run's workspace.
@@ -225,14 +223,13 @@ impl Buildit<'_> {
             .stderr(Stdio::inherit())
             .spawn()
             .context("spawning buildit")?;
-        let deadline = Instant::now() + BOOT_TIMEOUT;
-        while Instant::now() < deadline {
-            if self.listening(&probe) {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if local_socket.is_some() {
+        let shown = match self.socket {
+            Some(socket) if socket.local_run_id.is_some() => socket.path.display().to_string(),
+            Some(socket) => format!("{probe} and {}", socket.path.display()),
+            None => probe.clone(),
+        };
+        let started = SIDECAR.wait_listening(&shown, || self.listening(&probe));
+        if started.is_err() && local_socket.is_some() {
             child
                 .kill()
                 .context("stopping buildit after its socket timed out")?;
@@ -240,16 +237,7 @@ impl Buildit<'_> {
                 .wait()
                 .context("reaping buildit after its socket timed out")?;
         }
-        let probe = match self.socket {
-            Some(socket) if socket.local_run_id.is_some() => socket.path.display().to_string(),
-            Some(socket) => format!("{probe} and {}", socket.path.display()),
-            None => probe,
-        };
-        Err(BootTimeout {
-            probe,
-            seconds: BOOT_TIMEOUT.as_secs(),
-        }
-        .into())
+        Ok(started?)
     }
 }
 
