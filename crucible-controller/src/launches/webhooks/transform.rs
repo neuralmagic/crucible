@@ -1,7 +1,7 @@
 //! Webhook transforms (ADR-0055): the CEL filter, deduplication key, and param map a delivery
 //! settles with, and the save-time rules that bound what they cost.
 
-use crate::playbooks::registry::FieldError;
+use crate::response::FieldError;
 use cel::common::ast::{EntryExpr, Expr};
 use cel::objects::{Key, Map as CelMap};
 use cel::parser::Parser;

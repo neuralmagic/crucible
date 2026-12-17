@@ -15,7 +15,8 @@ use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouterExt};
 use utoipa_axum::routes;
 
 pub mod state;
-use state::*;
+use crate::api::state::*;
+use crate::response::{ErrorBody, Json, ValidationErrorBody};
 
 mod agent_auth;
 mod conditional;
@@ -379,7 +380,7 @@ pub(crate) mod tests;
         crate::launches::api::webhooks::CelFunctionDto,
         crate::launches::api::webhooks::CelLanguageDto,
         ValidationErrorBody,
-        crate::playbooks::registry::FieldError,
+        crate::response::FieldError,
         ErrorBody,
         crate::daemon::api::overrides::ConfigDto,
         crate::daemon::overrides_store::KnobView,
@@ -882,7 +883,7 @@ pub(crate) async fn trace_requests(
     );
     let response_id = request_id.clone();
     async move {
-        crate::api::state::with_request_id(request_id, async move {
+        crate::response::with_request_id(request_id, async move {
             let mut resp = next.run(req).await;
             let span = tracing::Span::current();
             span.record("http.status_code", resp.status().as_u16());

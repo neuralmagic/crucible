@@ -7,9 +7,9 @@
 //! own revocation: revoke it and whatever it minted still works. Minting stays a thing a person
 //! does in a browser, once, deliberately.
 
-use crate::api::dto::{bad_request, forbidden, not_found};
-use crate::api::state::{ApiResult, ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::identity::api_key::ApiKey;
+use crate::response::{ApiResult, ErrorBody, Json, bad_request, forbidden, not_found};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

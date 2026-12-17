@@ -2,7 +2,6 @@
 //! only to a principal the caller acts as (or, for a platform administrator, any user or team),
 //! and the change is audited with the prior and new owner.
 
-use crate::api::dto::*;
 use crate::api::state::*;
 use crate::authz::Caller;
 use crate::authz::action::{Action, ResourceType, Verb};
@@ -10,6 +9,7 @@ use crate::authz::decision::Resource;
 use crate::authz::model::Principal;
 use crate::authz::owner::decide;
 use crate::authz::store;
+use crate::response::{ApiError, ErrorBody, Json, not_found, unprocessable};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

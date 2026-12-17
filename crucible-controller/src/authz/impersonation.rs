@@ -2,11 +2,11 @@
 //! binding decides `platform:impersonate` before `start` runs; the auth middleware does the rest,
 //! answering every request on the session as the snapshot and refusing every write but a stop.
 
-use crate::api::dto::{not_found, unprocessable};
-use crate::api::state::{ApiError, ApiState, ErrorBody};
+use crate::api::state::ApiState;
 use crate::authz::Caller;
 use crate::identity::auth::AuthPath;
 use crate::identity::session::Impersonation;
+use crate::response::{ApiError, ErrorBody, not_found, unprocessable};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

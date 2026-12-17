@@ -4,11 +4,12 @@
 //! Authorization is fail-closed: callers must hold `run:attach` on the run under Cedar, pass
 //! WebSocket `Origin` validation when browser-authenticated, and every attach attempt is audited.
 
-use crate::api::state::{ApiError, ApiState, ErrorBody};
+use crate::api::state::ApiState;
 use crate::authz::Caller;
 use crate::authz::action::{Action, ResourceType, Verb};
 use crate::authz::decision::{Decision, Resource};
 use crate::authz::model::Principal;
+use crate::response::{ApiError, ErrorBody};
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};

@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_macros)]
 
-use crate::api::dto::*;
 use crate::dto::dto;
+use crate::response::{ApiError, ErrorBody, Json, bad_request, not_found, unprocessable};
 
 use crate::api::state::*;
 
@@ -1455,8 +1455,8 @@ impl PinRefusal {
     }
 
     /// The refusal as the field-level body the playbook and schedule forms render.
-    pub(crate) fn field_error(self) -> crate::playbooks::registry::FieldError {
-        crate::playbooks::registry::FieldError {
+    pub(crate) fn field_error(self) -> crate::response::FieldError {
+        crate::response::FieldError {
             field: self.field.to_string(),
             message: self.message,
         }

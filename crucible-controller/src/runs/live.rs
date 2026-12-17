@@ -23,7 +23,8 @@
 //! is thread-per-accept); when the SSE client disconnects, the relay task observes the dropped
 //! receiver and drops the TCP connection promptly, so no dial leaks to a pod.
 
-use crate::api::state::{ApiError, ApiState, ErrorBody};
+use crate::api::state::ApiState;
+use crate::response::{ApiError, ErrorBody};
 use anyhow::{Context, Result};
 use axum::Json;
 use axum::http::StatusCode;

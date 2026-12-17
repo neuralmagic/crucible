@@ -4,8 +4,7 @@
 
 use crate::agent_auth::people::directory::ClusterUser;
 use crate::agent_auth::people::{Approved, CODE_TTL_SECS, CodeGrant, PENDING_KEY, Pending};
-use crate::api::dto::{bad_request, conflict, forbidden, not_found, unavailable};
-use crate::api::state::{ApiResult, ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::identity::api::cluster_identities::no_subject;
 use crate::identity::api::cluster_identities::{
     ClusterIdentityDto, identity_of, person_row, rules,
@@ -13,6 +12,9 @@ use crate::identity::api::cluster_identities::{
 use crate::identity::api_key::constant_time_eq;
 use crate::identity::auth::{AuthPath, Subject};
 use crate::identity::cluster_identity::Person;
+use crate::response::{
+    ApiResult, ErrorBody, Json, bad_request, conflict, forbidden, not_found, unavailable,
+};
 use anyhow::Context;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, header};

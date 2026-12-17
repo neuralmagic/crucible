@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use utoipa::ToSchema;
 
-use crate::api::state::{ApiError, ApiState, ErrorBody};
+use crate::api::state::ApiState;
 use crate::authz::Caller;
 use crate::authz::action::{Action, ResourceType, Verb};
 use crate::authz::decision::Resource;
 use crate::authz::model::Principal;
 use crate::event_log::Event;
+use crate::response::{ApiError, ErrorBody};
 use crate::runs::pod_token::Grant;
 
 /// The longest note an answer may carry, in bytes. Overridden by `CONTROLLER_DECISION_NOTE_MAX`.

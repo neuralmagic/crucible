@@ -5,6 +5,10 @@ use crate::playbooks::api::admission::{
     Admissible, LaunchRequest, UNREADABLE_MANIFEST, decide_launch,
 };
 use crate::playbooks::registry::{PlaybookRow, PlaybookSource, RegisterError, RegisterPlaybook};
+use crate::response::{
+    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, invalid_fields, not_found, refused,
+    unprocessable,
+};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -248,7 +252,7 @@ pub(crate) async fn authorize_image(
             verdict
                 .refusals
                 .into_iter()
-                .map(|r| crate::playbooks::registry::FieldError {
+                .map(|r| crate::response::FieldError {
                     field: r.field,
                     message: r.message,
                 })
@@ -871,7 +875,7 @@ pub(crate) async fn dedupe_target(
         return Ok(None);
     };
     let refuse = |message: String| {
-        invalid_fields(vec![crate::playbooks::registry::FieldError {
+        invalid_fields(vec![crate::response::FieldError {
             field: "dedupe_schedule".to_string(),
             message,
         }])

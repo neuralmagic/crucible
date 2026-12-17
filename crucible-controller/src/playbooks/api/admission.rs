@@ -1,10 +1,10 @@
 //! Launch admission: the one place a launch request is checked against the pack it targets, for
 //! every endpoint that launches or stores a launch.
 
-use crate::api::dto::*;
 use crate::api::state::*;
 use crate::launches::param_files::FileValues;
-use crate::playbooks::registry::{FieldError, PlaybookRow};
+use crate::playbooks::registry::PlaybookRow;
+use crate::response::{ApiError, FieldError, conflict, invalid_fields, not_found, refused};
 use axum::response::{IntoResponse, Response};
 
 /// The newest save of a draft, compiled: what a draft launch or a draft-head schedule targets.
@@ -240,7 +240,7 @@ pub(crate) const UNREADABLE_MANIFEST: &str =
 pub(crate) fn undispatchable(refusal: String) -> Response {
     refused(
         "this deployment cannot dispatch the pack's agent backend",
-        vec![crate::playbooks::registry::FieldError {
+        vec![crate::response::FieldError {
             field: String::new(),
             message: refusal,
         }],

@@ -10,12 +10,14 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::api::dto::{bad_request, conflict, forbidden, not_found, unavailable};
-use crate::api::state::{ApiResult, ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::authz::Caller;
 use crate::authz::model::Principal;
 use crate::identity::forge::links::{self, ForgeLink, LinkError};
 use crate::identity::forge::{Forge, ForgeHost};
+use crate::response::{
+    ApiResult, ErrorBody, Json, bad_request, conflict, forbidden, not_found, unavailable,
+};
 
 pub(crate) const FORGE_ACCOUNTS_PATH: &str = "/api/me/forge-accounts";
 pub(crate) const FORGE_APPS_PATH: &str = "/api/me/forge-apps";

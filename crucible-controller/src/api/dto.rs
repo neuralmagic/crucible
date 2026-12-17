@@ -4,7 +4,6 @@ use crate::dto::dto;
 use crate::issues::model::Issue;
 use crate::model::LedgerDay;
 use crate::runs::model::{Run, TaskName};
-use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -722,35 +721,6 @@ pub async fn overview_dto(db: &Db, caps: Option<&Caps>) -> anyhow::Result<Overvi
     })
 }
 
-pub(crate) fn not_found(msg: impl Into<String>) -> Response {
-    ApiError::NotFound(msg.into()).into_response()
-}
-
-pub(crate) fn forbidden(msg: impl Into<String>) -> Response {
-    ApiError::Forbidden(msg.into()).into_response()
-}
-
-pub(crate) fn conflict(msg: impl Into<String>) -> Response {
-    ApiError::Conflict(msg.into()).into_response()
-}
-
-pub(crate) fn bad_gateway(msg: impl Into<String>) -> Response {
-    ApiError::BadGateway(msg.into()).into_response()
-}
-
-pub(crate) fn unavailable(msg: impl Into<String>) -> Response {
-    ApiError::Unavailable(msg.into()).into_response()
-}
-
-/// A refusal of what the caller sent, in the same shape as [`not_found`].
-pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
-    ApiError::BadRequest(msg.into()).into_response()
-}
-
-pub(crate) fn unprocessable(msg: impl Into<String>) -> Response {
-    ApiError::Unprocessable(msg.into()).into_response()
-}
-
 /// Reduce a pasted GitHub URL to the `owner/repo` slug the rest of the controller keys on
 /// (per-repo checkouts and the issues table's repo grouping assume slugs). Anything that isn't a GitHub URL passes through untouched — non-GitHub remotes
 /// stay full URLs on purpose ([`crate::runs::engine::repo_clone_url`] passes them through).
@@ -824,24 +794,6 @@ pub(crate) fn require_non_empty(fields: &[(&str, &str)]) -> Option<String> {
     } else {
         Some(format!("{} must be non-empty", missing.join(", ")))
     }
-}
-
-pub(crate) fn invalid_fields(fields: Vec<crate::playbooks::registry::FieldError>) -> Response {
-    ApiError::invalid_fields(fields).into_response()
-}
-
-/// A 422 with its own headline. The field list carries the detail either way; the headline names
-/// which of the two refusals this is, since a deployment that cannot dispatch a backend has
-/// nothing to do with the parameters the launcher supplied.
-pub(crate) fn refused(
-    error: &str,
-    fields: Vec<crate::playbooks::registry::FieldError>,
-) -> Response {
-    ApiError::Invalid {
-        error: error.to_string(),
-        fields,
-    }
-    .into_response()
 }
 
 #[cfg(test)]
@@ -1130,9 +1082,9 @@ mod tests {
     /// to the field that produced it.
     #[test]
     fn playbook_validation_errors_carry_a_field_and_a_message() {
-        let body = crate::api::state::ValidationErrorBody {
+        let body = crate::response::ValidationErrorBody {
             error: "the supplied parameters do not satisfy the playbook's schema".to_string(),
-            fields: vec![crate::playbooks::registry::FieldError {
+            fields: vec![crate::response::FieldError {
                 field: "topic".to_string(),
                 message: "\"ATTENTION\" does not match \"^[a-z ]+$\"".to_string(),
             }],

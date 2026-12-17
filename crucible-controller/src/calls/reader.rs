@@ -10,9 +10,10 @@ use axum::response::{IntoResponse, Response};
 use crucible_contract::calls::CallView;
 use serde::{Deserialize, Serialize};
 
-use crate::api::state::{ApiError, ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::authz::Caller;
 use crate::calls::{CallCtx, CallError, CallRecord};
+use crate::response::{ApiError, ErrorBody, Json};
 
 fn ctx(state: &ApiState) -> CallCtx {
     crate::calls::api::ctx(state)

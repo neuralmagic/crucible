@@ -456,6 +456,24 @@ pub async fn probe(kubeconfig_yaml: &str) -> Result<ProbedTarget, ProbeFailure> 
     }
 }
 
+impl From<TargetRefusal> for crate::response::ApiError {
+    fn from(refusal: crate::runs::dispatch_target::TargetRefusal) -> Self {
+        let message = refusal.to_string();
+        match refusal {
+            TargetRefusal::Unknown { .. } => crate::response::ApiError::NotFound(message),
+            TargetRefusal::Incompatible { .. }
+            | TargetRefusal::NoneEligible { .. }
+            | TargetRefusal::Pinned { .. }
+            | TargetRefusal::PinnedUnknown { .. } => {
+                crate::response::ApiError::Unprocessable(message)
+            }
+            TargetRefusal::NotAuthorized { .. } | TargetRefusal::Anonymous => {
+                crate::response::ApiError::Forbidden(message)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::config::PlaybookExecutor;

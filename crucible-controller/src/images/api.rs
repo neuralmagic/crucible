@@ -5,9 +5,10 @@ use crucible_capability::CapabilityDoc;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use crate::api::state::{ApiResult, ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::dto::dto;
 use crate::images::model::{CatalogImage, RepositoryStatus};
+use crate::response::{ApiResult, ErrorBody, Json};
 
 dto! {
     /// One catalogued sandbox image: a digest in a watched repository.

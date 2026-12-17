@@ -33,9 +33,9 @@ pub(crate) enum RerunRefusal {
     Internal(#[from] anyhow::Error),
 }
 
-impl From<RerunRefusal> for crate::api::state::ApiError {
+impl From<RerunRefusal> for crate::response::ApiError {
     fn from(refusal: RerunRefusal) -> Self {
-        use crate::api::state::ApiError;
+        use crate::response::ApiError;
         match refusal {
             RerunRefusal::NoRun(_) => ApiError::NotFound(refusal.to_string()),
             RerunRefusal::Internal(e) => ApiError::Internal(e),

@@ -10,7 +10,7 @@ use crucible_contract::calls::MAX_FILE_PARAM_BYTES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::playbooks::registry::FieldError;
+use crate::response::FieldError;
 
 pub(crate) const UPLOAD_ROUTE: &str = "/api/param-files/{digest}";
 
