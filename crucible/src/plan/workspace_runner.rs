@@ -310,6 +310,9 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         let workspace = match &task.block_worktree {
             Some(key) => {
                 block_root = block_worktree(&self.paths, key);
+                if !block_root.join(".git").exists() {
+                    return;
+                }
                 &block_root
             }
             None => &self.paths.workspace,
@@ -343,11 +346,16 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         batch: &[BatchItem<'_>],
         admission: &Admission,
     ) -> Vec<Result<Attempt, Refusal>> {
-        // Every item clones the same workspace, so its pending state is captured once here:
-        // concurrent `git add -A` in one repo races on `.git/index.lock`.
-        let pending = match batch {
-            [_] => None,
-            _ => match crate::plan::worktree::capture_diff(&self.paths.workspace) {
+        // Every item cloning the workspace shares one pending patch: concurrent `git add -A` in
+        // one repo races on `.git/index.lock`. Skip capturing when every item already has an open
+        // block worktree.
+        let needs_clone = batch.len() > 1
+            && batch.iter().any(|b| match &b.task.block_worktree {
+                Some(key) => !block_worktree(&self.paths, key).join(".git").exists(),
+                None => b.task.isolation == Some(Isolation::Worktree),
+            });
+        let pending = if needs_clone {
+            match crate::plan::worktree::capture_diff(&self.paths.workspace) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     let note = format!("capturing the workspace's uncommitted state failed: {e:#}");
@@ -356,7 +364,9 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
                         .map(|_| Ok(Attempt::failed(0.0, note.clone())))
                         .collect();
                 }
-            },
+            }
+        } else {
+            None
         };
         let budget_left = self.budget_left;
         let (dispatch, paths, frozen_injects, captured_bytes, staged, param_files) = (

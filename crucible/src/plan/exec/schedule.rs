@@ -177,9 +177,10 @@ impl<'p, 'c> Schedule<'p, 'c> {
             if self.dispatch(&dispatch, runner, ledger)? {
                 self.conclude(&dispatch, ledger)?;
             }
-            runner.keep_worktrees(&live_worktrees(ledger));
+            runner.keep_worktrees(&live_worktrees(ledger, self.cfg.prior));
         }
-        runner.keep_worktrees(&live_worktrees(ledger));
+        let prior = ledger.interrupted.then_some(self.cfg.prior).flatten();
+        runner.keep_worktrees(&live_worktrees(ledger, prior));
         Ok(())
     }
 
@@ -634,10 +635,32 @@ impl<'p, 'c> Schedule<'p, 'c> {
     }
 }
 
-/// The block executions some open frame still runs in.
-fn live_worktrees(ledger: &RunLedger<'_, '_>) -> BTreeSet<String> {
-    ledger
+/// The block executions some open frame still runs in, plus any unsettled execution from an
+/// interrupted run that the walk has not reentered yet.
+fn live_worktrees(
+    ledger: &RunLedger<'_, '_>,
+    prior: Option<&crate::plan::exec::types::Prior>,
+) -> BTreeSet<String> {
+    let mut live: BTreeSet<String> = ledger
         .active_frames()
         .filter_map(|f| ledger.frame(f).ok()?.worktree.clone())
-        .collect()
+        .collect();
+    if let Some(prior) = prior {
+        for frame in prior.frames.keys() {
+            let exec = match frame.0.rsplit_once("[round-") {
+                Some((base, rest))
+                    if rest.strip_suffix(']').is_some_and(|n| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                    }) =>
+                {
+                    TaskName(base.to_owned())
+                }
+                _ => frame.clone(),
+            };
+            if !ledger.rows.contains(&exec) && !prior.results.contains_key(&exec) {
+                live.insert(exec.0);
+            }
+        }
+    }
+    live
 }

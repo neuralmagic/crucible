@@ -81,10 +81,20 @@ pub fn mirror_workspace(workspace: &Path, clone: &Path) -> Result<()> {
         if name == WORKSPACE_REMOTE {
             continue;
         }
-        let remote = source.find_remote(name)?;
-        dest.remote(name, remote.url()?)?;
-        if let Some(push) = remote.pushurl()? {
-            dest.remote_set_pushurl(name, Some(push))?;
+        let remote = source
+            .find_remote(name)
+            .with_context(|| format!("reading workspace remote {name:?}"))?;
+        let url = remote
+            .url()
+            .with_context(|| format!("reading url of workspace remote {name:?}"))?;
+        dest.remote(name, url)
+            .with_context(|| format!("adding remote {name:?} to the clone"))?;
+        if let Some(push) = remote
+            .pushurl()
+            .with_context(|| format!("reading pushurl of workspace remote {name:?}"))?
+        {
+            dest.remote_set_pushurl(name, Some(push))
+                .with_context(|| format!("setting pushurl of clone remote {name:?}"))?;
         }
     }
     Ok(())

@@ -254,6 +254,17 @@ impl<'c, 'a> Scope<'c, 'a> {
             .map(|level| level.block_path.clone())
     }
 
+    /// The innermost enclosing block that runs every task in a disposable worktree.
+    pub fn enclosing_isolated(&self) -> Option<String> {
+        self.enclosing()
+            .find(|level| {
+                level
+                    .block
+                    .is_some_and(|b| b.isolation == Some(Isolation::Worktree))
+            })
+            .map(|level| level.block_path.clone())
+    }
+
     fn isolated(&self) -> bool {
         self.enclosing()
             .any(|level| level.block.is_some_and(|b| b.isolation.is_some()))
@@ -363,6 +374,14 @@ pub(crate) fn check_placement(t: &Task, scope: &Scope<'_, '_>) -> Result<(), Pla
         && let Some(block) = scope.enclosing_worktree()
     {
         return Err(PlanError::IsolatedInBlockWorktree {
+            task: task(),
+            block,
+        });
+    }
+    if t.isolation == Some(Isolation::Block)
+        && let Some(block) = scope.enclosing_isolated()
+    {
+        return Err(PlanError::BlockWorktreeInIsolated {
             task: task(),
             block,
         });
@@ -749,6 +768,16 @@ pub(crate) mod tests {
             PlanError::IsolatedInBlockWorktree {
                 task: "rel/inner/a".into(),
                 block: "rel".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([with(
+                block("iso", &[], json!([worktree(json!([command("a", &[])]))])),
+                json!({"isolation": "worktree"})
+            )])),
+            PlanError::BlockWorktreeInIsolated {
+                task: "iso/rel".into(),
+                block: "iso".into()
             }
         );
         assert_eq!(

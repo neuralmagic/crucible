@@ -714,6 +714,11 @@ pub enum PlanError {
     )]
     IsolatedInBlockWorktree { task: String, block: String },
     #[error(
+        "block {task:?} requests a block worktree inside isolated block {block:?}, which already \
+         runs every task in a disposable worktree"
+    )]
+    BlockWorktreeInIsolated { task: String, block: String },
+    #[error(
         "task {task:?} resumes a session inside mapped block {block:?}; items run apart and \
          would interleave one transcript"
     )]

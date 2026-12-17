@@ -283,7 +283,7 @@ export function pillChipChars(chip: PillChip | null): number {
   return (chip.kind === 'link' ? chip.link.label.length : String(chip.count).length) + 3;
 }
 
-/// A block with isolation `block` gives each of its executions one worktree for all its tasks.
+// A block with isolation `block` gives each of its executions one worktree for all its tasks.
 function isolationLabel(isolation: string): string {
   return isolation === 'block' ? 'block worktree' : isolation;
 }
