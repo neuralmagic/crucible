@@ -204,7 +204,6 @@ dependencies = [
  "flate2",
  "hex",
  "reqwest",
- "serde",
  "serde_json",
  "sha2",
  "tar",
