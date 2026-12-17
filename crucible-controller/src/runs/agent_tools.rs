@@ -382,13 +382,6 @@ mod tests {
             &crate::issues::model::NewIssue {
                 key: "owner/repo#1".into(),
                 repo: "owner/repo".into(),
-                priority: 5,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
             },
         )
         .await

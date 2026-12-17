@@ -791,13 +791,6 @@ mod tests {
                 &NewIssue {
                     key: key.to_string(),
                     repo: "owner/repo".to_string(),
-                    priority: 0,
-                    evidence_url: None,
-                    title: None,
-                    author: None,
-                    body: None,
-                    labels: Vec::new(),
-                    upstream_updated_at: None,
                 },
             )
             .await?;
@@ -819,7 +812,7 @@ mod tests {
                     controller_version: CONTROLLER_CONTRACT_VERSION.to_string(),
                 },
             ),
-            ("owner/repo#3", ParkReason::UpstreamClosed),
+            ("owner/repo#3", ParkReason::PlaybookLaunchMissing),
         ];
         for (key, reason) in &parks {
             assert!(

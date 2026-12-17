@@ -2,29 +2,11 @@
 
 use crate::model::{ParkedBy, Status};
 
-use anyhow::{Context, Result};
-
 /// The source an issue came from, persisted via `issues.input_kind` plus the existing
 /// `key`/`repo` columns. `Unknown` is the inert fallback for a tag this binary doesn't
 /// recognize, so an unfamiliar row degrades instead of failing the read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputKind {
-    /// `key` = `"owner/repo#N"`.
-    GitHub {
-        owner: String,
-        repo: String,
-        number: u64,
-    },
-    /// `key` = `"scenario:{id}"`, a human-adopted free-text problem framing.
-    Scenario { id: String },
-    /// `key` = `"jira:{site}:{PROJ-N}"`, a human-adopted Jira issue. The controller fetches the
-    /// issue's title/body once at adopt time and stores them like a scenario's — the loop never
-    /// touches Jira, so this behaves as a non-upstream adopted item (no live re-fetch in v1).
-    Jira {
-        site: String,
-        project: String,
-        number: u64,
-    },
     /// `key` = `"playbook:{playbook}:{uuidv7}"`, one launch of a registered playbook pack. Its
     /// param values and launcher ceilings live on a `playbook_launches` row, re-read by key at
     /// dispatch — the pack already exists, so the row never runs a scope turn.
@@ -32,7 +14,6 @@ pub enum InputKind {
     /// Inert: never fetched, never published. A row whose tag this binary doesn't recognize (or
     /// whose key didn't parse for its own tag) degrades to this instead of failing the read.
     Unknown { tag: String },
-    // future: Forge { host, owner, repo, number }
 }
 
 impl InputKind {
@@ -41,9 +22,6 @@ impl InputKind {
     /// spellings against the serialized DTO `type` field.
     pub(crate) fn tag(&self) -> &str {
         match self {
-            InputKind::GitHub { .. } => "github",
-            InputKind::Scenario { .. } => "scenario",
-            InputKind::Jira { .. } => "jira",
             InputKind::Playbook { .. } => "playbook",
             InputKind::Unknown { tag } => tag,
         }
@@ -53,32 +31,6 @@ impl InputKind {
     /// unknown tag becomes `Unknown`, so a single bad (or forward-rolled) row can't bail the sweep.
     pub(crate) fn from_parts(tag: &str, key: &str) -> Self {
         match tag {
-            "github" => match split_github_key(key) {
-                Some((owner, repo, number)) => InputKind::GitHub {
-                    owner,
-                    repo,
-                    number,
-                },
-                None => InputKind::Unknown {
-                    tag: tag.to_string(),
-                },
-            },
-            "scenario" => match key.strip_prefix("scenario:") {
-                Some(id) if !id.is_empty() => InputKind::Scenario { id: id.to_string() },
-                _ => InputKind::Unknown {
-                    tag: tag.to_string(),
-                },
-            },
-            "jira" => match split_jira_key(key) {
-                Some((site, project, number)) => InputKind::Jira {
-                    site,
-                    project,
-                    number,
-                },
-                None => InputKind::Unknown {
-                    tag: tag.to_string(),
-                },
-            },
             "playbook" => match split_playbook_key(key) {
                 Some((playbook, launch)) => InputKind::Playbook { playbook, launch },
                 None => InputKind::Unknown {
@@ -90,33 +42,6 @@ impl InputKind {
             },
         }
     }
-}
-
-/// Split `owner/repo#N` into its owner, repo, and issue number. `None` on anything that doesn't
-/// parse — the caller ([`InputKind::from_parts`]) folds that into `Unknown` rather than erroring.
-fn split_github_key(key: &str) -> Option<(String, String, u64)> {
-    let (slug, num) = key.rsplit_once('#')?;
-    let number = num.parse().ok()?;
-    let (owner, repo) = slug.split_once('/')?;
-    Some((owner.to_string(), repo.to_string(), number))
-}
-
-/// Split `jira:{site}:{PROJ-N}` into its site, project key, and issue number. The site (a Jira
-/// Cloud host label like `example`) can't itself contain a colon, so the first colon after the
-/// `jira:` prefix bounds it; the trailing `PROJ-N` splits on its last `-`. `None` on anything that
-/// doesn't parse — [`InputKind::from_parts`] folds that into `Unknown` rather than erroring.
-fn split_jira_key(key: &str) -> Option<(String, String, u64)> {
-    let rest = key.strip_prefix("jira:")?;
-    let (site, issue) = rest.split_once(':')?;
-    if site.is_empty() {
-        return None;
-    }
-    let (project, num) = issue.rsplit_once('-')?;
-    let number = num.parse().ok()?;
-    if project.is_empty() {
-        return None;
-    }
-    Some((site.to_string(), project.to_string(), number))
 }
 
 /// Split `playbook:{playbook}:{uuidv7}` into its registry id and launch id. Registry ids are
@@ -139,57 +64,10 @@ pub struct Issue {
     pub(crate) repo: String,
     /// The source this issue came from (`issues.input_kind`), decoded via [`InputKind::from_parts`].
     pub(crate) kind: InputKind,
-    pub tier: Option<String>,
     pub status: Status,
-    pub(crate) priority: i64,
-    pub(crate) evidence_url: Option<String>,
     pub(crate) parked_reason: Option<String>,
     pub(crate) parked_by: Option<ParkedBy>,
     pub(crate) updated_at: String,
-    /// The cache key stage 2 last confirmed against (a hash of title+body+labels), or `None`
-    /// before the issue has ever been ranked.
-    pub(crate) ranked_content_hash: Option<String>,
-    /// The content hash the pre-scope grounded gate (migration 0006) last confirmed against —
-    /// `None` before a grounded verdict has ever been recorded for this issue. A reconcile whose
-    /// `ranked_content_hash` matches this is a cache hit: the gate never re-spends on unchanged
-    /// content. See [`crate::issues::reconcile`]'s pre-scope confirmation gate.
-    pub(crate) grounded_content_hash: Option<String>,
-    /// The upstream issue's title (migration 0004). `None` until the row's first triage sweep
-    /// after the column existed, or a `crucible-controller triage --full` backfill.
-    pub(crate) title: Option<String>,
-    /// The upstream issue's author login (migration 0004). Same backfill story as `title`.
-    pub(crate) author: Option<String>,
-    /// The upstream issue's body markdown (migration 0011). Same backfill story as `title`;
-    /// display-only — the ranker's content hash still comes from its own live fetch.
-    pub(crate) body: Option<String>,
-    /// The upstream issue's label names (migration 0004; stored as a serde_json array string,
-    /// decoded here — NULL/empty both read back as an empty vec). Same backfill story as `title`.
-    pub(crate) labels: Vec<String>,
-    /// The upstream issue's last activity time (migration 0007, RFC3339 from GitHub's `updated_at`).
-    /// NULL until the row's first triage sweep after the column existed, or a `--full` backfill.
-    pub(crate) upstream_updated_at: Option<String>,
-    /// ScopeNow override: a human's justification for bypassing all gates. `Some` = pending
-    /// ScopeNow, `None` = normal autopilot flow. Cleared after the scope dispatch completes.
-    pub(crate) scope_now_justification: Option<String>,
-    /// ScopeNow override: optional cost ceiling the human specified.
-    pub(crate) scope_now_max_cost: Option<f64>,
-    /// Redispatch override: a human's justification for re-running an already-approved pack (a new
-    /// loop run off the SAME stored pack, no new scope turn or approval). `Some` = a pending redispatch
-    /// the awaiting-approval reconcile honors past the autopilot pause; `None` = normal flow. Cleared
-    /// once the re-dispatched run launches.
-    pub(crate) redispatch_justification: Option<String>,
-    /// The branch/tag every turn pod must clone `repo` at (migration 0028), forwarded to the turn
-    /// as `--repo-ref`. Only scenario adoption sets it — a github/jira row has no way to name a
-    /// ref, so it reads NULL and the clone takes the repo's default branch.
-    pub(crate) git_ref: Option<String>,
-    /// The NAME of the broker codegen tool contract this item is measured under (migration 0029),
-    /// resolved against `ControllerCfg::broker_contracts` at each dispatch. `Some` ⇒ GPU-measured:
-    /// the scope turn renders with `--broker-measure` and the loop pod carries the contract as
-    /// `BROKER_CODEGEN_TOOLS_OVERLAY`. `None` (every github/jira row) ⇒ the pack measures locally.
-    pub(crate) codegen_contract: Option<String>,
-    /// The ranker's affinity verdict (`perf` | `perf-adjacent` | `unrelated`); `None` = ranked
-    /// before the column existed or never ranked.
-    pub(crate) affinity: Option<String>,
     /// The cluster every pod this issue dispatches must land on (migration 0025), chosen at launch
     /// from the set the launcher was authorized for. `None` = the controller's configured default,
     /// resolved at each dispatch.
@@ -205,51 +83,15 @@ pub struct Issue {
 
 impl Issue {}
 
-/// Discovery metadata for [`crate::client::Db::upsert_issue`]: what triage knows about an issue
-/// independent of its lifecycle and its tier. An upsert sets these columns and never disturbs
-/// `status`, the park fields, or `tier` — triage is pure discovery: tiering is the
-/// ranker's job alone, done at reconcile time, never re-derived or clobbered by a triage sweep.
 #[derive(Debug, Clone)]
 pub struct NewIssue {
     pub key: String,
     pub repo: String,
-    pub priority: i64,
-    pub evidence_url: Option<String>,
-    pub title: Option<String>,
-    pub author: Option<String>,
-    pub body: Option<String>,
-    /// Serialized to a JSON array string on write; an empty vec is stored as NULL.
-    pub labels: Vec<String>,
-    /// The upstream issue's last activity time (RFC3339, from GitHub's `updated_at`).
-    pub upstream_updated_at: Option<String>,
-}
-
-/// `owner/repo#N` -> `(owner/repo, N)`, the `scope.rs` `parse_issue` sibling for a key already
-/// known to be well-formed (every issue in the DB entered through triage's own upsert).
-pub(crate) fn split_issue_key(key: &str) -> Result<(String, u64)> {
-    let (repo, number) = key
-        .rsplit_once('#')
-        .with_context(|| format!("issue key must be owner/repo#N, got {key:?}"))?;
-    let number: u64 = number
-        .parse()
-        .with_context(|| format!("issue key number isn't an integer: {key:?}"))?;
-    Ok((repo.to_string(), number))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn split_issue_key_parses_repo_and_number() -> Result<()> {
-        assert_eq!(
-            split_issue_key("owner/repo#42")?,
-            ("owner/repo".to_string(), 42)
-        );
-        assert!(split_issue_key("no-hash").is_err());
-        assert!(split_issue_key("owner/repo#x").is_err());
-        Ok(())
-    }
 
     #[test]
     fn input_kind_unparseable_playbook_key_falls_back_to_unknown() {

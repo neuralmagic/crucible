@@ -1035,13 +1035,6 @@ waitpid($outsider, 0);
             &crate::NewIssue {
                 key: key.to_string(),
                 repo: "o/r".to_string(),
-                priority: 0,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
             },
         )
         .await?;

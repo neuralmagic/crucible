@@ -9,7 +9,6 @@ use crate::playbooks::registry::PackRevision;
 use crate::runs::model::Run;
 use crate::runs::store::RUN_COLS;
 use anyhow::{Context, Result};
-use crucible_contract::Tier;
 use sqlx::{PgExecutor, PgPool};
 use std::collections::BTreeMap;
 
@@ -36,7 +35,6 @@ pub(crate) async fn insert_playbook_launch_with(
 ) -> Result<bool> {
     let (exposure_json, exposure_digest) = exposure.stored()?;
     let now = crate::clock::now_rfc3339();
-    let tier = Tier::T1.as_str();
     let max_time = launch.bounds.max_time.as_str();
     let max_queue = launch
         .bounds
@@ -51,11 +49,10 @@ pub(crate) async fn insert_playbook_launch_with(
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     sqlx::query!(
-        "INSERT INTO issues (key, repo, tier, status, priority, input_kind, title, updated_at) \
-         VALUES ($1, $2, $3, 'new', 0, 'playbook', $4, $5)",
+        "INSERT INTO issues (key, repo, status, input_kind, title, updated_at) \
+         VALUES ($1, $2, 'new', 'playbook', $3, $4)",
         key,
         launch.repo,
-        tier,
         launch.title,
         now,
     )
@@ -513,7 +510,6 @@ pub(crate) async fn adopt_draft_branch_launch(
 
     let (exposure_json, exposure_digest) = exposure.stored()?;
     let now = crate::clock::now_rfc3339();
-    let tier = Tier::T1.as_str();
     let max_time = launch.bounds.max_time.as_str();
     let max_queue = launch
         .bounds
@@ -529,12 +525,11 @@ pub(crate) async fn adopt_draft_branch_launch(
         .unwrap_or_else(|| serde_json::json!({}));
 
     sqlx::query(
-        "INSERT INTO issues (key, repo, tier, status, priority, input_kind, title, updated_at)
-         VALUES ($1, $2, $3, 'new', 0, 'playbook', $4, $5)",
+        "INSERT INTO issues (key, repo, status, input_kind, title, updated_at)
+         VALUES ($1, $2, 'new', 'playbook', $3, $4)",
     )
     .bind(key)
     .bind(launch.repo)
-    .bind(tier)
     .bind(launch.title)
     .bind(&now)
     .execute(&mut *tx)

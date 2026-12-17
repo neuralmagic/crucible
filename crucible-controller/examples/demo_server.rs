@@ -6,10 +6,8 @@
 //! ```
 
 use crucible_controller::api::state::ApiState;
-use crucible_controller::issues::model::NewIssue;
-use crucible_controller::model::{ParkReason, ParkedBy, Status};
 use crucible_controller::runs::model::NewRun;
-use crucible_controller::{ControllerCfg, Db, Event, OverrideStore, QueueOverrideSink, WorkQueue};
+use crucible_controller::{ControllerCfg, Db, OverrideStore, QueueOverrideSink, WorkQueue};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -70,95 +68,11 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn seed(db: &Db) -> anyhow::Result<()> {
-    for (n, title) in [
-        (101, "EPP filter panics on empty pool"),
-        (102, "prefix-cache scorer misses on chunked prefill"),
-        (103, "router drops streaming responses under load"),
-        (104, "flaky e2e: leader election times out"),
-        (105, "memory leak in connection pooling"),
-        (106, "incorrect timeout handling in retry logic"),
-        (107, "duplicate report of the empty-pool panic"),
-    ] {
-        let key = format!("llm-d/llm-d-router#{n}");
-        crucible_controller::issues::store::upsert_issue(
-            db.pool(),
-            &NewIssue {
-                key: key.clone(),
-                repo: "llm-d/llm-d-router".to_string(),
-                priority: 5,
-                evidence_url: Some(format!("https://github.com/llm-d/llm-d-router/issues/{n}")),
-                title: Some(title.to_string()),
-                author: Some("octocat".to_string()),
-                body: Some(format!(
-                    "Demo body for issue #{n}: steps to reproduce, expected vs actual."
-                )),
-                labels: vec!["kind/bug".to_string()],
-                upstream_updated_at: Some("2026-07-01T12:00:00Z".to_string()),
-            },
-        )
-        .await?;
-    }
-
-    // Status changes go through the event-logging verbs so /activity has a real tail:
-    // transition() for machine progress, park() for machine parks (reason + authority + event),
-    // unpark(actor) for the one human action so the feed shows an actor badge.
-    crucible_controller::issues::transitions::transition(
-        db.pool(),
-        db.events(),
-        "llm-d/llm-d-router#101",
-        Status::New,
-        Status::Running,
-        Some("picked up by loop daemon"),
-        None,
-    )
-    .await?;
-    for (n, reason) in [
-        (103, "no upstream activity in 30 days"),
-        (105, "unscopeable per ranker"),
-        (106, "stale: already fixed in src/retry.rs:142"),
-        (107, "duplicate of llm-d/llm-d-router#101"),
-    ] {
-        crucible_controller::issues::transitions::park(
-            db.pool(),
-            db.events(),
-            &format!("llm-d/llm-d-router#{n}"),
-            Status::New,
-            &ParkReason::Legacy(reason.to_string()),
-            ParkedBy::Machine,
-        )
-        .await?;
-    }
-    crucible_controller::issues::transitions::unpark(
-        db.pool(),
-        db.events(),
-        "llm-d/llm-d-router#107",
-        Some("re-evaluated priority"),
-        Some("alice"),
-    )
-    .await?;
-
-    // Ranking rationale: reconcile records the ranker's verdict as a `new -> new` event whose
-    // reason carries the file:line evidence — the shape the issues page's expanded row surfaces.
-    db.events().append(&Event::now(
-        "llm-d/llm-d-router#101",
-        "new",
-        "new",
-        Some("src/filter.rs:78 assumes pool.len() > 0 without checking; src/pool.rs:42 can return empty Vec; panics in low-traffic windows"),
-        Some("sha256:abc123"),
-    )).await?;
-    db.events().append(&Event::now(
-        "llm-d/llm-d-router#102",
-        "new",
-        "new",
-        Some("src/scorer.rs:156 chunked prefill path misses cache check; full prefill path (scorer.rs:120) hits correctly"),
-        Some("sha256:def456"),
-    )).await?;
-
     crucible_controller::runs::store::insert_run(
         db.pool(),
         &NewRun {
             run_id: "run-demo-1".to_string(),
-            issue: Some("llm-d/llm-d-router#101".to_string()),
+            issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-demo-1".to_string()),

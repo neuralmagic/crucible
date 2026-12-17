@@ -34,13 +34,6 @@ async fn complete_run_moves_the_run_counter(pool: PgPool) -> Result<()> {
         &NewIssue {
             key: "o/r#7".into(),
             repo: "o/r".into(),
-            priority: 0,
-            evidence_url: None,
-            title: None,
-            author: None,
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
         },
     )
     .await?;
@@ -131,13 +124,6 @@ async fn an_idle_tick_creates_no_span_but_an_ingest_still_traces(pool: PgPool) -
         &NewIssue {
             key: "o/r#8".into(),
             repo: "o/r".into(),
-            priority: 0,
-            evidence_url: None,
-            title: None,
-            author: None,
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
         },
     )
     .await?;
@@ -165,13 +151,6 @@ async fn an_idle_tick_creates_no_span_but_an_ingest_still_traces(pool: PgPool) -
         &NewIssue {
             key: "o/r#7".into(),
             repo: "o/r".into(),
-            priority: 0,
-            evidence_url: None,
-            title: None,
-            author: None,
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
         },
     )
     .await?;
@@ -213,16 +192,6 @@ fn sample_issue(key: &str) -> NewIssue {
     NewIssue {
         key: key.to_string(),
         repo: "owner/repo".to_string(),
-        priority: 0,
-        evidence_url: Some(format!(
-            "https://github.com/{}",
-            key.replace('#', "/issues/")
-        )),
-        title: None,
-        author: None,
-        body: None,
-        labels: Vec::new(),
-        upstream_updated_at: None,
     }
 }
 

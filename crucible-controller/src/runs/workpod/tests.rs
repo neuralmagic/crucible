@@ -319,13 +319,6 @@ async fn the_dispatch_cluster_prefers_the_pin_then_the_contract_then_the_default
     let plain = crate::issues::model::NewIssue {
         key: "owner/repo#1".to_string(),
         repo: "owner/repo".to_string(),
-        priority: 1,
-        evidence_url: None,
-        title: None,
-        author: None,
-        body: None,
-        labels: Vec::new(),
-        upstream_updated_at: None,
     };
     crate::issues::store::upsert_issue(db.pool(), &plain).await?;
     assert_eq!(
@@ -948,13 +941,6 @@ async fn seed_running_issue(db: &Db, key: &str) -> Result<()> {
         &crate::issues::model::NewIssue {
             key: key.to_string(),
             repo: "owner/repo".to_string(),
-            priority: 0,
-            evidence_url: None,
-            title: None,
-            author: None,
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
         },
     )
     .await?;

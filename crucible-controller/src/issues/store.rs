@@ -1,6 +1,6 @@
 //! Raw SQL over the issue, scope, comment and adoption tables.
 
-use crate::issues::model::{InputKind, Issue, NewIssue};
+use crate::issues::model::{InputKind, Issue};
 
 use crate::model::{ParkedBy, Status};
 
@@ -8,61 +8,18 @@ use anyhow::{Context, Result};
 
 use sqlx::{PgExecutor, Row};
 
-/// Serialize a label set for the `issues.labels` TEXT column: a serde_json array string, or NULL
-/// for an empty set (indistinguishable from "not yet backfilled", which is fine — both render and
-/// filter as "no labels").
-fn labels_to_json(labels: &[String]) -> Result<Option<String>> {
-    if labels.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(
-        serde_json::to_string(labels).context("serializing issue labels")?,
-    ))
-}
-
-/// Decode the `issues.labels` column back into the label set; NULL reads as empty.
-pub(crate) fn labels_from_json(raw: Option<String>) -> Result<Vec<String>> {
-    match raw {
-        Some(s) => serde_json::from_str(&s).context("decoding issue labels"),
-        None => Ok(Vec::new()),
-    }
-}
-
-/// Insert an issue (entering at `new`, tier `NULL`) or, if already tracked, refresh its discovery
-/// metadata — repo, evidence, title, author, body, labels, `updated_at`, `upstream_updated_at`.
-/// The `ON CONFLICT` deliberately omits `status`, the park fields, `tier`, and `priority`: triage
-/// is pure discovery — it never resurrects or freezes a row, never guesses or clobbers a tier the
-/// ranker already set, and never resets a priority a human bumped.
-#[tracing::instrument(name = "db.upsert_issue", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %iss.key), err)]
-pub async fn upsert_issue(ex: impl PgExecutor<'_>, iss: &NewIssue) -> Result<()> {
-    let updated_at = crate::clock::now_rfc3339();
-    let labels = labels_to_json(&iss.labels)?;
-    let upstream_updated_at = iss.upstream_updated_at.as_deref();
-    sqlx::query!(
-        r#"
-        INSERT INTO issues (key, repo, status, priority, evidence_url, title, author, body, labels, updated_at, upstream_updated_at)
-        VALUES ($1, $2, 'new', $3, $4, $5, $6, $7, $8, $9, $10)
-        ON CONFLICT(key) DO UPDATE SET
-            repo                 = excluded.repo,
-            evidence_url         = excluded.evidence_url,
-            title                = excluded.title,
-            author               = excluded.author,
-            body                 = excluded.body,
-            labels               = excluded.labels,
-            updated_at           = excluded.updated_at,
-            upstream_updated_at  = excluded.upstream_updated_at
-        "#,
-        iss.key,
-        iss.repo,
-        iss.priority,
-        iss.evidence_url,
-        iss.title,
-        iss.author,
-        iss.body,
-        labels,
-        updated_at,
-        upstream_updated_at,
+#[cfg(test)]
+pub async fn upsert_issue(
+    ex: impl PgExecutor<'_>,
+    iss: &crate::issues::model::NewIssue,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO issues (key, repo, status, updated_at) VALUES ($1, $2, 'new', $3)
+         ON CONFLICT(key) DO UPDATE SET repo = excluded.repo, updated_at = excluded.updated_at",
     )
+    .bind(&iss.key)
+    .bind(&iss.repo)
+    .bind(crate::clock::now_rfc3339())
     .execute(ex)
     .await
     .context("upsert_issue")?;
@@ -136,11 +93,8 @@ pub async fn get_issue(ex: impl PgExecutor<'_>, key: &str) -> Result<Option<Issu
 
 /// The `issues` column list, in decode order. Every `issues` read that yields an [`Issue`] builds
 /// its SELECT from this so a new column is a one-line edit here plus [`issue_from_row`].
-pub(crate) const ISSUE_COLS: &str = "key, repo, input_kind, tier, status, priority, evidence_url, \
-     parked_reason, parked_by, updated_at, ranked_content_hash, grounded_content_hash, title, \
-     author, body, labels, upstream_updated_at, scope_now_justification, scope_now_max_cost, \
-     redispatch_justification, git_ref, codegen_contract, affinity, dispatch_target, \
-     agent_provider, agent_model";
+pub(crate) const ISSUE_COLS: &str = "key, repo, input_kind, status, parked_reason, parked_by, \
+     updated_at, dispatch_target, agent_provider, agent_model";
 
 /// Decode one `issues` row into strong types. Shared by every `issues` read; these use
 /// `sqlx::query` (not the `query!` macro), so a new column needs no `.sqlx` cache entry, at the
@@ -152,26 +106,10 @@ pub(crate) fn issue_from_row(row: &sqlx::postgres::PgRow) -> Result<Issue> {
         kind: InputKind::from_parts(&input_kind, &key),
         key,
         repo: row.try_get("repo")?,
-        tier: row.try_get("tier")?,
         status: row.try_get("status")?,
-        priority: row.try_get("priority")?,
-        evidence_url: row.try_get("evidence_url")?,
         parked_reason: row.try_get("parked_reason")?,
         parked_by: row.try_get("parked_by")?,
         updated_at: row.try_get("updated_at")?,
-        ranked_content_hash: row.try_get("ranked_content_hash")?,
-        grounded_content_hash: row.try_get("grounded_content_hash")?,
-        title: row.try_get("title")?,
-        author: row.try_get("author")?,
-        body: row.try_get("body")?,
-        labels: labels_from_json(row.try_get("labels")?)?,
-        upstream_updated_at: row.try_get("upstream_updated_at")?,
-        scope_now_justification: row.try_get("scope_now_justification")?,
-        scope_now_max_cost: row.try_get("scope_now_max_cost")?,
-        redispatch_justification: row.try_get("redispatch_justification")?,
-        git_ref: row.try_get("git_ref")?,
-        codegen_contract: row.try_get("codegen_contract")?,
-        affinity: row.try_get("affinity")?,
         dispatch_target: row.try_get("dispatch_target")?,
         agent_provider: row.try_get("agent_provider")?,
         agent_model: row.try_get("agent_model")?,
@@ -365,7 +303,7 @@ pub(crate) mod tests {
     /// NULL is the compatibility path: it means the controller's configured default, resolved late.
     #[sqlx::test(migrator = "crate::MIGRATOR")]
     async fn an_issues_dispatch_target_is_pinned_and_read_back(pool: PgPool) -> anyhow::Result<()> {
-        upsert_issue(&pool, &seed("owner/repo#1", "owner/repo", 5)).await?;
+        upsert_issue(&pool, &seed("owner/repo#1", "owner/repo")).await?;
         assert_eq!(
             dispatch_target(&pool, "owner/repo#1").await?.target,
             None,
@@ -405,17 +343,10 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    fn seed(key: &str, repo: &str, priority: i64) -> NewIssue {
-        NewIssue {
+    fn seed(key: &str, repo: &str) -> crate::issues::model::NewIssue {
+        crate::issues::model::NewIssue {
             key: key.to_string(),
             repo: repo.to_string(),
-            priority,
-            evidence_url: None,
-            title: Some(format!("title for {key}")),
-            author: Some("octocat".to_string()),
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
         }
     }
 

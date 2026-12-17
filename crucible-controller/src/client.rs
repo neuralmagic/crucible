@@ -670,13 +670,6 @@ mod tests {
         NewIssue {
             key: key.to_string(),
             repo: "owner/repo".to_string(),
-            priority: 5,
-            evidence_url: Some("https://github.com/owner/repo/issues/1".to_string()),
-            title: Some("a sample issue".to_string()),
-            author: Some("octocat".to_string()),
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
         }
     }
 
@@ -690,46 +683,12 @@ mod tests {
             .expect("issue exists");
         assert_eq!(got.key, "owner/repo#1");
         assert_eq!(got.repo, "owner/repo");
-        assert!(
-            got.tier.is_none(),
-            "triage is pure discovery: no tier guess"
-        );
         assert_eq!(got.status, Status::New, "enters at new");
-        assert_eq!(got.priority, 5);
         assert!(got.parked_by.is_none());
         assert!(
             crate::issues::store::get_issue(db.pool(), "nope#9")
                 .await?
                 .is_none()
-        );
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn upsert_refreshes_body(pool: PgPool) -> Result<()> {
-        let db = Db::new(pool);
-        let mut iss = sample_issue("owner/repo#1");
-        iss.body = Some("original body".to_string());
-        crate::issues::store::upsert_issue(db.pool(), &iss).await?;
-        assert_eq!(
-            crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-                .await?
-                .expect("issue")
-                .body
-                .as_deref(),
-            Some("original body")
-        );
-
-        // A re-sweep with an edited body refreshes it, like title/author/labels.
-        iss.body = Some("edited body".to_string());
-        crate::issues::store::upsert_issue(db.pool(), &iss).await?;
-        assert_eq!(
-            crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-                .await?
-                .expect("issue")
-                .body
-                .as_deref(),
-            Some("edited body")
         );
         Ok(())
     }

@@ -308,13 +308,6 @@ mod tests {
             &crate::issues::model::NewIssue {
                 key: launch.to_string(),
                 repo: "(draft)".to_string(),
-                priority: 0,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
             },
         )
         .await

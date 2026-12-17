@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO issues (key, repo, status, input_kind, title, updated_at) VALUES ($1, $2, 'new', 'playbook', $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d01c5d1b6aa07c3c7be25631386b7e6378db9e047461925c9766cbbeaae485fd"
+}

@@ -2,7 +2,7 @@
 
 use crate::client::Db;
 use crate::config::ControllerCfg;
-use crate::issues::model::{InputKind, split_issue_key};
+use crate::issues::model::InputKind;
 use crate::model::{ParkReason, ParkedBy, Status};
 use crate::runs::blob_store::objects::StorageUnavailable;
 use crate::runs::ingest;
@@ -52,13 +52,12 @@ pub async fn complete_run(
             return Err(e);
         }
     };
+    let issue = crate::issues::store::get_issue(db.pool(), key).await?;
     if let Some(m) = db.metrics() {
         // Repo (not the run id) is the run metric's bounded dimension.
-        let repo = split_issue_key(key)
-            .map(|(repo, _)| repo)
-            .unwrap_or_else(|_| "unknown".to_string());
+        let repo = issue.as_ref().map_or("unknown", |i| i.repo.as_str());
         let outcome = parsed.outcome.as_deref().unwrap_or("incomplete");
-        m.record_run(outcome, &repo, parsed.elapsed_secs);
+        m.record_run(outcome, repo, parsed.elapsed_secs);
     }
     // A run that ERRORED parks (retryable — `done` means solved-or-exhausted, and completing on an
     // error buried the first live loop failure as terminal; Will's call 2026-07-07). The engine's
@@ -67,8 +66,8 @@ pub async fn complete_run(
     // `budget` is its exhausted end and completes.
     let parks = match parsed.outcome.as_deref() {
         Some("error") => true,
-        Some("budget") => crate::issues::store::get_issue(db.pool(), key)
-            .await?
+        Some("budget") => issue
+            .as_ref()
             .is_some_and(|issue| matches!(issue.kind, InputKind::Playbook { .. })),
         _ => false,
     };
