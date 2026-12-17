@@ -102,9 +102,6 @@ from a `curl` delivery to a finished run.
 
 ## What is disabled
 
-- By default, the build does not include the autoresearch lane (see
-  [Deploying the controller](./controller-deploy.md#the-autoresearch-lane)), so the UI shows
-  only playbooks.
 - Without Vault, the write routes of the secrets registry answer 503. A pack that binds no
   secrets launches normally. A launch of a pack that binds secrets fails.
 - Runtime overrides (the live caps on the admin page) need the overrides ConfigMap, so the

@@ -1,13 +1,13 @@
 # Crucible implementation contract (frozen interface)
 
 This is the specification of the interface between the engine (`crucible`) and a
-domain. The engine implements it, and a domain satisfies it. A minimal fake domain
-(`examples/counter/`) tests it end to end without EPP and without a cluster.
+pack. The engine implements it, and a pack satisfies it. A minimal example
+(`examples/counter/`) tests it end to end without a cluster.
 
-Trust line (engine hands the agent a World, never a Judge): [ADR-0001](./adr/ADR-0001.md).
+Trust line (frozen evaluation boundary): [ADR-0001](./adr/ADR-0001.md).
 
 > **Contract status: NORMATIVE.** Words like *must* / *exactly one* are binding. The engine
-> and every domain (EPP included) conform to this; tests assert it.
+> and every pack conform to this; tests assert it.
 
 ---
 
@@ -18,11 +18,11 @@ The engine reads exactly one manifest per run. Default path `./crucible.toml` (o
 config-relative paths below.
 
 ```toml
-edition = 2                                   # pack contract edition; absent = 1 (§3)
+edition = 3                                   # pack contract edition; absent = 1 (§3)
 
 [repo]
-# Exactly one of url|path. The upstream the agent edits a checkout of. A playbook may omit the
-# whole table: its workspace is then an empty dir the injects populate.
+# Exactly one of url|path. Optional: omit the whole table for an empty workspace populated by
+# [workspace].inject.
 url  = "https://github.com/owner/name.git"   # OR
 path = "."                                    # local path, relative to manifest dir
 ref  = "main"                                 # optional; default: clone default branch
@@ -32,13 +32,11 @@ filter = "blob:none"                          # optional: a partial clone, every
 dir       = "workspace"                       # checkout dir, relative to manifest dir. default "workspace"
 setup_cmd = "git clone ... && git checkout"   # optional; default: engine git clone+checkout of [repo]
 
-# Frozen-judge / fixture injection (optional). After setup, the engine copies each `src` (relative
-# to the manifest dir, a baked artifact outside the clone target, so the agent has no pre-clone
-# copy) to `dst` (relative to the workspace), then commits the result as the baseline. A `frozen`
-# inject (default true) is ALSO re-copied before every scored measure and before every plan task,
-# so a candidate can't edit the gate (a T1 scoring harness, a seeded regression test) to game it;
-# set `frozen = false` for a one-time fixture the agent may then edit. This is the generic
-# alternative to hand-chaining an `install` into `setup_cmd`.
+# Frozen fixture injection (optional). After setup, the engine copies each `src` (relative to the
+# manifest dir) to `dst` (relative to the workspace), then commits the result as the baseline. A
+# `frozen` inject (default true) is ALSO re-copied before every plan task, so a task cannot edit
+# a frozen script or evaluation harness to game it; set `frozen = false` for a one-time fixture
+# that tasks may edit. This is the generic alternative to hand-chaining an install into `setup_cmd`.
 #
 # A string entry is a frozen copy to the same path. A directory or a glob (`*`, `?`, `[`) expands
 # to every regular file under it, sorted; it must stay under the manifest dir and must match
@@ -46,7 +44,7 @@ setup_cmd = "git clone ... && git checkout"   # optional; default: engine git cl
 inject = [
   "measure.sh",                                                                    # -> measure.sh, frozen
   "tools/*.py",                                                                    # every script, frozen
-  { src = "judges/1489/judge_harness_test.go", dst = "pkg/.../judge_harness_test.go" },
+  { src = "eval/harness_test.go", dst = "pkg/.../harness_test.go" },
   { src = "fixtures/seed.json", dst = "testdata/seed.json", frozen = false },
 ]
 
@@ -55,7 +53,7 @@ model         = "claude-opus-4-6"             # default engine constant
 method_prompt = "method.md"                   # manifest-relative file; template, {{GOAL}}/{{STATUS}}/{{STEER}}
 goal          = "raise the score"             # OR goal_file = "goals/x.md" (manifest-relative)
 toolbox_dir   = "commands"                    # optional; copied into <workspace>/.claude/skills
-backend       = "local"                       # local | openshell | command   (see §6)
+backend       = "local"                       # local | openshell | command   (see §4)
 sandbox_image = "ghcr.io/<org>/<domain>-sandbox:<tag>"  # openshell backend only
 allow_unverified_image = false            # launch on an image the controller's catalog cannot vouch for
 
@@ -70,7 +68,7 @@ gpus   = 1                                # nvidia.com/gpu; the deploy profile's
 cpu    = "8"                              # Kubernetes quantities, requested and limited alike
 memory = "32Gi"
 node_selector = { "nvidia.com/gpu.product" = "NVIDIA-H100-80GB-HBM3" }  # node labels, passed to the pod as written
-agent_cmd     = "..."                          # command backend only (§6)
+agent_cmd     = "..."                          # command backend only (§4)
 [agent.env]                                   # injected into the agent process (creds, Vertex, etc.)
 ANTHROPIC_VERTEX_PROJECT_ID = "my-gcp-project"
 
@@ -78,30 +76,9 @@ ANTHROPIC_VERTEX_PROJECT_ID = "my-gcp-project"
 plugin = "repeat_guard"                       # see tool-plugins.md
 limit  = 25
 
-[judge]
-measure_cmd = "./measure.sh"                  # REQUIRED. §3. Any executable, any language.
-direction   = "lower"                         # lower | higher. REQUIRED.
-tiebreak_direction = "lower"                  # optional; direction of the `tiebreak` scalar (§4). default: direction
-objective   = "score"                         # display label (the old `gate` name). default "score"
-env         = ["KUBECONFIG", "EPP_ENDPOINT?"] # edition 2: engine env measure_cmd receives (§3); NAME? only when set
-
-[judge.selftest]                              # optional (ADR-0012). Runs in `crucible check`, never in a loop iteration.
-good_cmd = "..."                              # stages a known-good config in the workspace
-bad_cmd  = "..."                              # stages a known-bad config in the workspace
-runs     = 1                                  # measurements averaged per control. default 1
-
-[world]
-# All three omitted  →  GitWorld (tree-only reversibility; the 80% case).
-apply_cmd    = "..."                          # optional. §3.
-snapshot_cmd = "..."                          # optional. §3.
-restore_cmd  = "..."                          # optional. §3.
-env          = ["KUBECONFIG"]                 # edition 2: engine env the three commands receive (§3); NAME? only when set
-
-[search]                                      # optional (ADR-0010). Absent or wide=0 → pure-deep, the default.
-wide       = 0                                # u32. N parallel propose turns before the deep loop. default 0
-approaches = ["...", "..."]                   # REQUIRED when wide > 0: one distinct approach string per candidate slot
-policy     = "top-k"                          # only v1 policy. default "top-k"
-policy_k   = 1                                # how many wide-round winners seed the deep loop. default 1, must be in 1..=wide
+[workflow]
+file = "workflow.star"                        # playbook source; compiled to [[workflow.task]]
+env  = ["KUBECONFIG", "ENDPOINT?"]            # edition 2+: engine env command/evaluate tasks receive (§3); NAME? only when set
 
 [dispatch]                                    # optional. Read by the controller, never by the engine.
 target = "cluster-a"                          # the one shared cluster every launch of this pack dispatches to
@@ -117,15 +94,8 @@ pull_secrets = [                              # registry credentials this pack's
 ```
 
 Rules:
-- **Required:** `[agent]`. A scored run also requires `[repo]` (url xor path),
-  `[judge].measure_cmd`, and `[judge].direction`. A playbook can omit `[repo]`. A manifest
-  without `[judge]` is a task.
-- `[world]` with no commands ⇒ **GitWorld** (§5). Any command given ⇒ **CommandWorld** (§5),
-  which still owns git memory and layers the given commands on top.
-- `[judge.selftest]`, if present, requires both `good_cmd` and `bad_cmd` (a self-test that only
-  stages one side isn't a control); `runs` must be `>= 1`.
-- `[search]`, if present with `wide > 0`, requires `approaches.len() >= wide` (hard error,
-  diversity is engineered, not auto-generated) and `policy_k` in `1..=wide`.
+- **Required:** `[agent]`. `[repo]` (url xor path) is optional; omitting it gives an empty
+  workspace populated by `[workspace].inject`.
 - `[dispatch].target`, if present, is a shared cluster name (`hub` or a clusters-directory
   entry: letters, digits, `.`, `-`, `_`). A personal target cannot be pinned. The controller sends
   every launch of the pack there (draft test-fire, registered launch, schedule, one-shot, watch,
@@ -147,17 +117,17 @@ Rules:
 - A launch whose scope binds no secret for a name either table uses, or whose cluster has no
   buildit (for `[buildit]`) or no crucible-kueue that takes run pull secrets (for `[kueue]`), is
   refused before anything is created.
-- **Edition.** `edition` is 1 when absent; 1 and 2 are the editions this engine runs, and any
-  other value fails the parse naming them. An `env` list in `[judge]`, `[world]`, or
-  `[workflow]` needs edition 2 and fails the parse of an edition-1 manifest (§3).
+- **Edition.** `edition` is 1 when absent; 1, 2, and 3 are the editions this engine runs, and any
+  other value fails the parse naming them. An `env` list in `[workflow]` needs edition 2 or later
+  and fails the parse of an edition-1 manifest (§3).
 - Unknown keys are an error (typo protection), not silently ignored.
 - **Frozen loading (`load_frozen`).** When the manifest file lives *inside* the workspace it
   targets (the BYO on-ramp: `crucible init` scaffolds `[repo] path = "."`), the engine parses it
   from the workspace's pristine base commit, not the current working tree (so an in-flight agent
-  edit to `crucible.toml` can't retarget its own gate mid-run). Before any base commit exists (the
-  very first run), it hard-warns and trusts the working tree for that run only; later runs freeze
-  to the base commit. A manifest that lives outside the workspace (any out-of-workspace pack) is
-  unaffected.
+  edit to `crucible.toml` cannot retarget its own manifest mid-run). Before any base commit exists
+  (the very first run), it hard-warns and trusts the working tree for that run only; later runs
+  freeze to the base commit. A manifest that lives outside the workspace (any out-of-workspace pack)
+  is unaffected.
 - **Variants.** One manifest can carry per-environment variants as `[variant.<name>]` tables:
 
   ```toml
@@ -175,157 +145,37 @@ Rules:
   below the top level). Without `--variant` the base is read, without any `[variant]` table.
   Every declared variant is validated on every load, and `crucible check` compiles every
   variant's graph, so a broken variant fails whichever one runs. A resume must name the variant
-  the run started with. A composite manifest declares no variants.
+  the run started with.
 
-### 1.1 The gate self-test (`crucible check`, ADR-0012)
+### 1.1 Authored workflows (`workflow.star`)
 
-`[judge.selftest]` declares two controls the gate must tell apart before it's trusted. `crucible
-check` (§9) runs it pre-loop, never inside a loop iteration:
+A pack may include `workflow.star` beside `crucible.toml`. It is authoring syntax, not a
+runtime interpreter: `crucible plan compile-workflow` compiles it to `[[workflow.task]]` manifest
+IR before validation. The generated TOML is the runtime authority.
 
-1. snapshot the pristine workspace,
-2. restore to pristine, stage `good_cmd`, measure `runs` times through the domain's own `Judge`,
-   restore to pristine again,
-3. same for `bad_cmd`,
-4. **pass** iff both controls' readings are all `valid` and `good`'s mean score is *strictly*
-   better than `bad`'s per `[judge].direction`.
+Topology is authorable; authority is not. A workflow declares `type = "playbook"` (or omits
+`type`), and an engine or outer orchestrator admits it only when it advertises the matching
+workflow capability. It adds `agent.session.persist` only when the selected backend and harness
+can honor an opaque continuation.
 
-The workspace is restored to pristine on every exit path (pass, fail, or error). A manifest with
-no `[judge.selftest]` isn't an error, `crucible check` warns instead, since the gate hasn't been
-proven to discriminate.
+Ready isolated siblings run concurrently. `evaluate` tasks expect a JSON object on their last
+stdout line: `pass = false` vetoes a result, malformed `pass` fails closed, and paired
+`threshold`/`direction` fields grade numeric `score`. Without a threshold, omitted `pass` means
+success.
 
-### 1.2 Wide-round search (`[search]`, ADR-0010)
+`session = "solver"` binds agent tasks to a durable logical conversation. Tasks sharing a session
+must be dependency-ordered and cannot be isolated; parallel reviewers should stay fresh or use
+distinct sessions. Admission requires `agent.session.persist`. A missing `session` runs a fresh
+turn.
 
-`[search].wide > 0` (or `--wide N` on the CLI, which overrides the manifest) fans out `N`
-independent PROPOSE turns in per-candidate git worktrees under the state dir before the deep
-loop starts, one turn per `approaches` entry biased into its prompt. Each candidate's diff is
-applied (cherry-picked) into the shared main workspace and measured serially there (measurement
-never runs concurrently, only proposal does). The scored set is ranked by `[search].policy` (v1:
-`"top-k"`); the `policy_k` (or `--wide-keep K`) winner(s) seed the deep loop, which then runs as
-normal. Session rows from the wide round carry an additive `phase: "wide"` field (§7) so a
-consumer can tell a wide-round row from a deep-loop row without a wire-shape change.
-
-### 1.3 Scope-authored workflows (`workflow.star`)
-
-A scoped pack may include `workflow.star` beside `crucible.toml`. It is authoring syntax, not a
-runtime interpreter: scope compiles it to the existing `[[workflow.task]]` manifest IR before
-validation and again before freeze. The generated TOML is the runtime authority. This keeps plan
-authorship readable without moving the frozen judge or execution semantics into Starlark.
-
-Topology is authorable; authority is not. A workflow declares `type = "autoresearch"` or
-`type = "custom"`, and an engine or outer orchestrator admits it only when it advertises the
-matching workflow capability. Each `engine` task also requires its own capability. Crucible's loop
-advertises `workflow.autoresearch` plus propose/apply/measure/grade/decide, while its generic plan runner
-does not. It adds `agent.session.persist` only when the selected backend and harness can honor an
-opaque continuation. Serializing an engine task never grants access to the `World` or frozen
-`Judge`.
-
-An autoresearch workflow is checked by semantics rather than reserved task names. Its selected
-result must be a `decide` task sourced from a frozen `measure` or authored `grade`, with `apply`
-and `propose` ancestors.
-Tasks may be inserted anywhere, operations may be renamed, and multiple candidate or measurement
-branches may exist. A custom workflow has no autoresearch-shape requirement; universal DAG,
-source-typing, and operation-capability rules still apply.
-
-The basic autoresearch flow is explicit and editable:
+Sessions can also be declared first-class with `task.Session(...)` (or `session(...)` in editions
+1 and 2) and bound by value:
 
 ```python
-candidate = propose(name = "invent", session = "solver")
-
-critics = [
-    agent(
-        name = "correctness",
-        prompt = prompt_file("prompts/correctness.md"),
-        model = "claude-opus-4-6",
-        effort = "high",
-        isolated = True,
-        depends_on = [candidate],
-    ),
-    agent(
-        name = "novelty",
-        prompt = prompt_file("prompts/novelty.md"),
-        required = False,
-        isolated = True,
-        depends_on = [candidate],
-    ),
-]
-
-synthesize = agent(
-    name = "synthesize",
-    prompt = prompt_file("prompts/synthesize.md"),
-    session = "solver",
-    depends_on = critics,
-    join = "passed",
-)
-smoke = command(name = "smoke", run = "./smoke.sh", depends_on = [synthesize])
-live = apply(name = "deploy-preview", depends_on = [smoke])
-score = measure(name = "benchmark", depends_on = [live])
-decision = decide(name = "keep-if-better", measurement = score)
-
-workflow(
-    type = "autoresearch",
-    tasks = [candidate] + critics + [synthesize, smoke, live, score, decision],
-    result = decision,
-)
-```
-
-`default_autoresearch(extra_tasks)` is the compatibility convenience. It expands to the same
-ordinary propose/apply/measure/decide tasks, attaching unconnected extras after proposal and before
-apply. A missing `workflow.star` retains the historical default loop behavior. The old positional
-`workflow(tasks)` form remains accepted as a splice adapter while packs migrate.
-
-Measurement can remain the historical opaque `measure()` call, or be authored as a visible DAG:
-
-```python
-live = apply(name = "deploy", depends_on = [candidate])
-correctness = evaluate(
-    name = "correctness",
-    run = "./correctness.sh",
-    depends_on = [live],
-    isolated = True,
-)
-latency = evaluate(
-    name = "latency",
-    run = "./latency.sh",
-    depends_on = [correctness],
-    threshold = 12.5,
-    direction = "lower",
-    isolated = True,
-)
-racecheck = evaluate(
-    name = "racecheck",
-    run = "./racecheck.sh",
-    depends_on = [correctness],
-    required = False,
-    isolated = True,
-)
-measurement = grade(
-    name = "grade",
-    evidence = [correctness, latency, racecheck],
-    score = latency,
-)
-decision = decide(name = "choose", measurement = measurement)
-```
-
-Dependencies define measurement rungs; ready isolated siblings run concurrently. `evaluate()`
-expects a JSON object on its last stdout line. `pass = false` vetoes a result, malformed `pass`
-fails closed, and paired `threshold`/`direction` fields grade numeric `score`. Without a threshold,
-omitted `pass` means success. `grade()` selects a passing score evaluator and folds passing
-evidence by default; set `join = "all"` for a strict join. The legacy `measure()` path and default
-workflow are unchanged.
-
-`session = "solver"` binds agent-producing tasks to a durable logical conversation. The checkout
-may roll back after a discarded candidate while the solver session continues forward and retains
-what it learned. Tasks sharing a session must be dependency-ordered and cannot be isolated;
-parallel critics should stay fresh or use distinct sessions. Admission requires
-`agent.session.persist`. A missing `session` preserves the historical fresh-turn behavior.
-
-Sessions can also be declared first-class with `session(...)` and bound by value:
-
-```python
-solver = session(name = "solver", model = "claude-opus-4-6", effort = "high")
-candidate = propose(name = "invent", session = solver)
-refine = agent(name = "refine", prompt = prompt_file("prompts/refine.md"), session = solver,
-               depends_on = [candidate])
+solver = task.Session(name = "solver", model = "claude-opus-4-6", effort = "high")
+draft = task.Agent(name = "draft", prompt = pack.prompt("prompts/draft.md"), session = solver)
+refine = task.Agent(name = "refine", prompt = pack.prompt("prompts/refine.md"), session = solver,
+                    depends_on = [draft])
 ```
 
 Declarations are compile-time only; the generated manifest carries the same per-task `session`,
@@ -334,161 +184,115 @@ Declarations are compile-time only; the generated manifest carries the same per-
 - A declaration's `harness` / `model` / `effort` are defaults that materialize onto every agent
   task bound to it. A bound task may repeat a value but not contradict it: one session is one
   serial conversation under one agent config.
-- A session carrying defaults cannot bind to `propose()`, whose agent config is owned by the
-  manifest's `[agent]`. A default-free declaration binds to it exactly as a string does.
 - Duplicate declarations of one name, and declarations never bound to a task, are compile errors.
-- While a file declares no sessions, bare strings keep the historical pass-through behavior.
-  Once any `session()` exists, every string `session = "x"` must name a declared session
-  (declared before use), so a typo can no longer silently open a second fresh conversation.
+- While a file declares no sessions, bare strings keep pass-through behavior. Once any session
+  declaration exists, every string `session = "x"` must name a declared session (declared before
+  use), so a typo cannot silently open a second fresh conversation.
 
-Tasks may also declare their output contract: `emits = ["score", "pass"]` on `agent()`,
-`command()`, or `evaluate()` names fields the task's JSON output promises to include.
-Compilation rejects a `top_k` dependency, `grade` score source or tiebreak, or thresholded
-`evaluate` whose declared emits omits `score`; at runtime a passing attempt missing a declared
-field becomes a measured failure at the producing task instead of a mystery downstream. An absent `emits`
-declares nothing and changes nothing. A dict, `emits = {"score": "number", "tier": ["high",
-"low"]}`, also promises each field's type; a wrongly typed field fails the producing task the
-same way, and compilation checks the types against `over`, score readers, and output-decided
-routes. A type may also be `schema_file("path")`, a JSON Schema the value must satisfy, and
-`emits_files` takes a dict from path to `schema_file(...)` or `None`. See
+Tasks may also declare their output contract: `emits = ["score", "pass"]` on an agent, command, or
+evaluate task names fields the task's JSON output promises to include. Compilation rejects a
+thresholded `evaluate` whose declared emits omits `score`; at runtime a passing attempt missing a
+declared field becomes a measured failure at the producing task instead of a mystery downstream.
+An absent `emits` declares nothing. A dict, `emits = {"score": "number", "tier": ["high", "low"]}`,
+also promises each field's type; a wrongly typed field fails the producing task the same way, and
+compilation checks the types against `over`, score readers, and output-decided routes. A type may
+also be `pack.schema("path")` (`schema_file("path")` in editions 1 and 2), a JSON Schema the value
+must satisfy, and `emits_files` takes a dict from path to `pack.schema(...)` or `None`. See
 [Work graphs](./work-graphs.md#schema-types).
 
 Compile errors carry `file:line:col` and a did-you-mean suggestion for unknown functions,
-kwargs, variables, and session names. A behavioral change from earlier releases: a task
-constructed in `workflow.star` but omitted from `workflow(tasks = ...)` is now a compile error
-naming the construction site, because a silently dropped task is a silently weakened
-measurement. Delete the assignment or include the task.
+kwargs, variables, and session names. A task constructed in `workflow.star` but omitted from the
+workflow's task list is a compile error naming the construction site. Delete the assignment or
+include the task.
 
 Crucible's private ledger contains only the logical name, an opaque harness cursor, and a
 completed-turn count. It never copies that cursor or Claude's native transcript into
-`session.jsonl`; the existing live harness event policy, including streamed thinking events, is
-unchanged. Claude Code implements native start/resume for both the local and Vertex/OpenShell paths. Because OpenShell sandboxes are
-per-turn-fresh, Crucible saves Claude's native transcript as mode-0600 private engine state and
-restores it at the exact pinned config path in the next sandbox; that file is never included in the
-published run record. The other harnesses have no equivalent continuation store, so they fail closed
-for a persistent binding; none silently degrades the binding to a fresh prompt.
-
-The first turn receives the complete method and goal prompt. A resumed proposer receives only the
-new authoritative delta: current regime, current-best status, and new steering. Its retained
-session already holds the stable instructions and hypotheses, while the current checkout and
-`RESULTS.md` remain authoritative after any world rollback.
-
-A custom orchestrator can admit a graph without a research lifecycle. For example, a creative
-studio fans out three treatments, curates them, and publishes a contact sheet:
-
-```python
-treatments = [
-    agent(name = "surreal", prompt = prompt_file("prompts/surreal.md"), isolated = True),
-    agent(name = "minimal", prompt = prompt_file("prompts/minimal.md"), isolated = True),
-    agent(name = "documentary", prompt = prompt_file("prompts/documentary.md"), isolated = True),
-]
-curate = agent(
-    name = "curate",
-    prompt = prompt_file("prompts/curate.md"),
-    depends_on = treatments,
-    join = "passed",
-)
-publish = command(name = "contact-sheet", run = "./render.sh", depends_on = [curate])
-workflow(type = "custom", tasks = treatments + [curate, publish], result = publish)
-```
-
-That graph requires `workflow.custom`. It does not satisfy the autoresearch shape, although it
-uses agents and commands.
+`session.jsonl`; the live harness event policy, including streamed thinking events, is unchanged.
+Claude Code implements native start/resume for both the local and Vertex/OpenShell paths. Because
+OpenShell sandboxes are per-turn-fresh, Crucible saves Claude's native transcript as mode-0600
+private engine state and restores it at the exact pinned config path in the next sandbox; that
+file is never included in the published run record. The other harnesses have no equivalent
+continuation store, so they fail closed for a persistent binding; none silently degrades the
+binding to a fresh prompt.
 
 This is Starlark over a constructor-only global surface: assignments, strings, numbers, booleans,
 lists, `def`, `if`/`else`, `for`, comprehensions, and calls to the functions below, at the top
-level or inside a `def`. `load()` resolves against the pack directory, or a library it vendors. Task, session, and
-workflow values are opaque and immutable, so they can be referenced directly in `depends_on`,
-`measurement`, and `result` without repeating names, and a library cannot mutate one after
-handing it back.
+level or inside a `def`. `load()` resolves against the pack directory, or a library it vendors.
+Task, session, and workflow values are opaque and immutable, so they can be referenced directly in
+`depends_on` and `result` without repeating names, and a library cannot mutate one after handing
+it back.
 
-The declared lane decides which constructors exist. Which lane each belongs to, and what
-arguments each takes, is the [DSL reference](./dsl-reference.md), generated from the compiler's
-own tables. A playbook does not have the scored lane's constructors in scope at all, so naming
-one is an unknown-name error where it was written, and a did-you-mean never offers one.
+Every constructor and its arguments are listed in the [DSL reference](./dsl-reference.md),
+generated from the compiler's own tables:
 
-- `propose(...)`, `apply(...)`, `measure(...)`, `grade(...)`, and `decide(...)` create
-  capability-owned engine tasks. `decide(measurement = score)` selects its measurement.
-  Scored lanes only.
-- `agent(...)` creates an agent task. `isolated = True` gives it a disposable worktree, ideal for
-  concurrent read-only critics; leave it false for a synthesizer whose edits must survive.
+- `task.Agent(...)` (`agent(...)`) creates an agent task. `isolated = True` gives it a disposable
+  worktree for concurrent read-only work; leave it false when edits must survive.
   `session = "name"` opts into an engine-managed durable conversation.
-- `session(name = ..., harness = ?, model = ?, effort = ?)` declares a durable conversation with
-  optional agent defaults, bindable as the `session =` value on `agent()` and `propose()`.
-- `command(...)` creates a deterministic shell task in the candidate workspace.
-- `evaluate(...)` creates a typed measurement command with optional threshold grading.
-- `top_k(...)` creates a reducer for wider authored graphs. Scored lanes only.
-- `prompt_file(path)` reads a regular UTF-8 file below the pack directory and embeds its contents
-  in the generated manifest. Absolute paths, `..`, symlinks, non-files, and oversized inputs are
-  rejected.
-- `agent(..., repair = N)` and `skill(..., repair = N)` resume the task's conversation up to N
-  times (at most 3) to fix a passing turn whose output breaks its declared fields or files. See
+- `task.Session(name = ..., harness = ?, model = ?, effort = ?)` (`session(...)`) declares a
+  durable conversation with optional agent defaults, bindable as the `session =` value on agent
+  tasks.
+- `task.Command(...)` (`command(...)`) creates a deterministic shell task in the workspace.
+- `task.Evaluate(...)` (`evaluate(...)`) creates a typed measurement command with optional
+  threshold grading.
+- `task.Block(...)` (`block(...)`) groups a subgraph and supports bounded repetition via
+  `loop = task.Loop(...)`.
+- `pack.prompt(path)` (`prompt_file(path)`) reads a regular UTF-8 file below the pack directory
+  and embeds its contents in the generated manifest. Absolute paths, `..`, symlinks, non-files,
+  and oversized inputs are rejected.
+- `repair = N` on `task.Agent` and `task.Skill` resumes the task's conversation up to N times (at
+  most 3) to fix a passing turn whose output breaks its declared fields or files. See
   [Work graphs](./work-graphs.md#repair).
-- `schema_file(path)` reads a JSON Schema (draft 2020-12) below the pack directory, under the same
-  path policy, and embeds its content as a field type in `emits` or a file's schema in
-  `emits_files`. A file that is not a valid 2020-12 schema, or references a remote `$ref`, is
-  rejected.
+- `pack.schema(path)` (`schema_file(path)`) reads a JSON Schema (draft 2020-12) below the pack
+  directory, under the same path policy, and embeds its content as a field type in `emits` or a
+  file's schema in `emits_files`. A file that is not a valid 2020-12 schema, or references a
+  remote `$ref`, is rejected.
 - `load(path, name, ...)` pulls symbols from another `.star` file under the pack, resolved by the
-  same policy as `prompt_file` and refused for absolute paths, `..`, symlinks, non-files, and
+  same policy as `pack.prompt` and refused for absolute paths, `..`, symlinks, non-files, and
   cycles. Loaded modules run before the root against the same globals and the same compile state:
-  their `prompt_file()` and `schema_file()` calls resolve against the pack root and charge the
-  same byte budget, their `session()` declarations precede every root reference, and a task they
-  construct at module level must still appear in `workflow(tasks = ...)`. Re-export is off, so a symbol a library loads is
-  not visible through it.
-- `@name//path` in `load()`, `prompt_file()`, or `schema_file()` names a file in a vendored
+  their `pack.prompt()` and `pack.schema()` calls resolve against the pack root and charge the
+  same byte budget, their session declarations precede every root reference, and a task they
+  construct at module level must still appear in the workflow. Re-export is off, so a symbol a
+  library loads is not visible through it.
+- `@name//path` in `load()`, `pack.prompt()`, or `pack.schema()` names a file in a vendored
   library. `[deps.<name>]` in the manifest gives its `git` URL and the `rev` to follow;
   `crucible deps vendor` writes the library's tree to `deps/<name>/` and pins its `commit` and
   `tree1:` digest in the same table (`--update` resolves `rev` again). Compiling checks each
   vendored directory against its pin and never fetches. A plain path written in a library's
   file resolves against that library, never the pack, and a pack path into `deps/<name>/` is
   refused. The name `crucible` is reserved for `@crucible//`.
-- `workflow(type = ..., tasks = ..., result = ...)` is the explicit final expression. A list of
-  tasks is accepted anywhere a list of task names is, in `tasks` and in `depends_on` alike, so a
-  list never needs wrapping to be passed.
-- `default_autoresearch(extra_tasks)` expands the historical loop into fully visible nodes.
-  Scored lanes only.
+- `workflow.Playbook(tasks = ..., result = ...)` is the final expression. A list of tasks is
+  accepted anywhere a list of task names is, in `tasks` and in `depends_on` alike, so a list
+  never needs wrapping to be passed.
 
-Five kwargs govern how a task runs and what its failure costs. They are independent, and this
-is the whole of it:
+Five kwargs govern how a task runs and what its failure costs. They are independent:
 
 | kwarg | values | what it decides |
 | --- | --- | --- |
 | `required` | `True` (default), `False` | whether this task's failure invalidates the run. An advisory task's failure blocks only its dependents. |
 | `join` | `"all"` (default), `"passed"` | what this task needs of its dependencies. `"all"` needs every one to have passed; `"passed"` runs on whatever survived. |
-| `isolated` | `False` (default), `True` | whether the task gets a disposable worktree. Today this is also what buys concurrency, because non-isolated peers would race on the shared result file. |
+| `isolated` | `False` (default), `True` | whether the task gets a disposable worktree. This is also what buys concurrency, because non-isolated peers would race on the shared result file. |
 | `needs` | `"any"` (default), a capability name | a capability the run must have before this task is dispatched. |
 | `stage` | `"iteration"` (default), `"epilogue"` | whether the task is in the main graph, or runs once after it settles. |
 
-`required = False` and `join = "all"` do not compose: a required task may not depend, through a
-path of `"all"`-join edges, on an advisory one. That graph says a failure is both tolerable and
-disqualifying, and no run of it yields an honest verdict. Validation rejects it before dispatch,
-naming both tasks. `join = "passed"` is the exemption, because it declares up front that the task
-runs on whatever survived.
-
 Agent tasks receive upstream results in their prompt and write one JSON object to
-`PLAN_TASK_RESULT.json`. Required failures discard the candidate; advisory tasks use
-`required = False`. `join = "passed"` waits for all dependencies, then receives their non-empty set
-of successful results. No passing input blocks the task.
+`PLAN_TASK_RESULT.json`. Required failures invalidate the run; advisory tasks use
+`required = False`. `join = "passed"` waits for all dependencies, then receives their non-empty
+set of successful results. No passing input blocks the task.
 
-The two settings must agree: a required task may not depend on an advisory task with
-`join = "all"`, and validation rejects the graph naming both tasks. An advisory task is allowed to
-fail, and a `join = "all"` dependent blocks on that failure, so the `required = False` would buy
-nothing. Consume advisory work through a `join = "passed"` task, which is exempt along with
-everything reachable only through it. The legacy positional `workflow(tasks)` splice has no lever
-for this: its tasks feed the loop's required `apply`, so a spliced sink cannot be advisory.
+`required = False` and `join = "all"` do not compose: a required task may not depend, through a
+path of `"all"`-join edges, on an advisory one. Validation rejects that graph before dispatch,
+naming both tasks. Consume advisory work through a `join = "passed"` task, which is exempt along
+with everything reachable only through it.
 
 For local review, `crucible plan compile-workflow --file workflow.star` prints stable canonical
 JSON. Add `--manifest crucible.toml` to also replace the generated `[workflow]` block. Compilation
 applies source-size, loaded-module, task-count, constructed-task, evaluation-tick, heap, call-depth,
-and prompt- and schema-size ceilings. The compiler exposes no filesystem API except `prompt_file`,
-`schema_file`, and `load`,
-and no process, environment, network, clock, or randomness API.
-Scope validation renders the admitted graph to `WORKFLOW.png` for the scope PR, grouping
-`evaluate` and `grade` as Measurement.
+and prompt- and schema-size ceilings. The compiler exposes no filesystem API except `pack.prompt`,
+`pack.schema`, and `load`, and no process, environment, network, clock, or randomness API.
 
 ---
 
-### 1.9 `[outputs]` and `[capabilities]`: declared writes and disclosed reach
+### 1.2 `[outputs]` and `[capabilities]`: declared writes and disclosed reach
 
 `[outputs]` bounds the run's mediated writes (RFC-0001:C-OUTPUTS). The kind vocabulary is closed
 and engine-defined; a kind outside it is a manifest error.
@@ -559,7 +363,7 @@ scope   = "read + comment on PROJ"
 The rest of the disclosure is read from what the manifest already declares: the resolved egress
 allowlist (each entry labelled `builtin` or `manifest`), every `[agent].env` name, every
 `[[agent.relay]]` destination, a substituted `[agent.broker].bin`, and whether the pack runs
-commands outside the sandbox (workflow `command`/`evaluate` tasks, world and judge hooks). At run
+commands outside the sandbox (workflow `command` and `evaluate` tasks). At run
 start, an agent-visible env value or a relay file the disclosure does not cover is refused, naming
 the grant and what is missing.
 
@@ -574,7 +378,7 @@ extract. Both compute it without executing pack content.
 | Thing | Resolves to |
 | --- | --- |
 | config: `method_prompt`, `goal_file`, `toolbox_dir` | **manifest-relative** |
-| agent workspace (the measured checkout) | `manifest_dir / [workspace].dir` |
+| workspace (the checkout) | `manifest_dir / [workspace].dir` |
 | runtime state (`session.jsonl`, `admissions.jsonl`, `control.json`) | `--state-dir`, default `manifest_dir/state` |
 | `STEER.md` | `--steer`, default `manifest_dir/STEER.md` |
 | `ESCALATION.json` (agent's harness-blocker marker, ADR-0001) | `<workspace>/ESCALATION.json`: written by `escalate`, consumed by the engine post-turn |
@@ -586,160 +390,37 @@ self-describing: drop a `crucible.toml` at its root and run `crucible` inside it
 
 ## 3. The command protocol
 
-Every command (`measure_cmd`, `apply_cmd`, `snapshot_cmd`, `restore_cmd`, `setup_cmd`) is a
+Every command (`setup_cmd`, `command` tasks, and `evaluate` tasks) is a
 **string executed via `sh -c "<cmd>"`**, with:
 
-- **cwd** = the agent workspace (`manifest_dir/[workspace].dir`).
+- **cwd** = the workspace (`manifest_dir/[workspace].dir`).
 - **PATH inherited**, so a command may be a bare installed tool (`bench`) or a workspace-relative
   script (`./measure.sh`).
-- **env**, edition 2 = `PATH`, `HOME`, `LANG`, `TMPDIR`, the run's identity
+- **env**, edition 2+ = `PATH`, `HOME`, `LANG`, `TMPDIR`, the run's identity
   (`CRUCIBLE_RUN_NAME`, `CRUCIBLE_RUN_DISPLAY_NAME`, `CRUCIBLE_UI_BASE_URL`) when the engine has
-  it, the injected variables below, and what the command's table declares in `env`: `[judge].env` for `measure_cmd`, `[world].env` for
-  `apply_cmd`, `snapshot_cmd`, and `restore_cmd`. A declared `NAME` the engine's environment
-  does not set refuses the run; a declared `NAME?` is passed when set and left out when not.
-- **env**, edition 1 = the engine's env plus the injected variables below. `crucible check` and
+  it, the task's injected variables (`CRUCIBLE_INPUTS_FILE`, etc.), and what `[workflow].env`
+  declares. A declared `NAME` the engine's environment does not set refuses the run; a declared
+  `NAME?` is passed when set and left out when not.
+- **env**, edition 1 = the engine's env plus the task's injected variables. `crucible check` and
   run start warn about it, and the capability disclosure states it.
 - `setup_cmd` gets the engine's env in every edition.
-
-### `measure_cmd` (the Judge): REQUIRED
-- **Injected env:** `CRUCIBLE_BASELINE_SCORE`, `CRUCIBLE_BASELINE_TOTAL`, `CRUCIBLE_BEST_SCORE`
-  (absent on the baseline measurement; present thereafter). Values are the engine's current
-  numbers as decimal strings.
-- **stdout:** the engine reads **the last line that starts with `{`** and parses it as:
-  ```json
-  { "valid": true, "score": 12.5, "solved": false, "note": "p99=12.5ms", "detail": { } }
-  ```
-  - `valid` (bool, REQUIRED): false ⇒ unscoreable candidate, always discarded.
-  - `score` (number|null): the fitness. `null`/absent ⇒ treated as invalid.
-  - `tiebreak` (number, optional): secondary fitness for functional gates whose `score` is
-    effectively boolean; on an exact `score` tie, a strictly better `tiebreak` still keeps (§4).
-  - `solved` (bool, optional, default false): the win condition was met (terminates the loop).
-  - `note` (string, optional): one-line human summary.
-  - `detail` (object, optional): free-form; surfaced in the row + session log. The domain
-    stashes anything extra here (e.g. EPP `cache_hit_rate`; the test gate's `total`).
-- **exit code:** nonzero ⇒ the reading is forced `valid:false` regardless of stdout.
-
-### `apply_cmd` (make the candidate live): optional
-- Run after the agent turn, before `measure`, when present. Nonzero exit ⇒ the iteration is
-  treated as an invalid candidate (discard). No stdout contract.
-- **Omit for code/agent-deploys domains** (EPP: the agent deploys via skills during its turn;
-  the counter: the edit *is* the candidate). Present for engine-driven build+push+set-image.
-
-### 3.1 Build mode: how an edit becomes the thing measured
-
-Between "the agent edited a file" and "`measure_cmd` read a score" sits a step whose shape you must
-choose when you design a pack. It differs **per component**, it is the dominant term in
-per-iteration wall-clock, and picking it wrong fails silently. Full rationale in
-[ADR-0016](./adr/ADR-0016.md).
-
-| Mode | When it applies | What `apply_cmd` does | Cost |
-| --- | --- | --- | --- |
-| **no artifact** | the gate compiles + runs the workspace in place | nothing (omit `apply_cmd`) | seconds |
-| **no rebuild** | the agent changes *config* of a live rig | push the config, wait for rollout | a rollout |
-| **derive-layer** | the changed sources are **interpreted** (Python) | append them onto a pinned base as a real OCI layer | ~8s |
-| **image** | the changed sources are **compiled** (Go, Rust, C++) | a real container build; the compile happens here | minutes |
-
-Rules that are easy to get wrong, and that `crucible check` should catch before you spend a turn:
-
-- **`derive-layer` requires that the base image and the push target share a registry.** The layer
-  mounts server-side only when they match; across registries the same operation streams every base
-  blob (8 seconds becomes 20+ minutes) and nothing warns you.
-- **`derive-layer` cannot carry compiled sources.** Appending a `.go` file to an image changes
-  nothing that runs. The loop measures the base image forever and reports every candidate as a
-  no-op, the failure mode ADR-0007 exists to catch.
-- **A compile failure must be distinguishable from a bad score.** In `image` mode the build is the
-  loop's fastest feedback signal: a compile error is returned to the agent as a *free retry* with no
-  candidate spent. An `apply_cmd` that collapses "did not compile" into "scored badly" throws that
-  away.
-- **A Containerfile on the measured path belongs to the judge.** If the
-  build recipe lives in the agent's workspace, it must be a `frozen = true` inject (§1), re-copied
-  before every scored measure. Otherwise the agent can edit the recipe that builds the artifact it
-  is scored on (vendor a prebuilt binary, neuter the compile), which is the ADR-0001 trust line,
-  broken.
-
-### `snapshot_cmd` / `restore_cmd` (domain reversibility): optional, must come as a pair
-- `snapshot_cmd`: **stdout last line = one opaque token** (any non-empty string; base64 it if
-  it contains newlines). Nonzero exit ⇒ snapshot failed (engine aborts the keep).
-- `restore_cmd`: receives the token in env **`CRUCIBLE_TOKEN`**. Rolls external state back to
-  that token. Nonzero exit ⇒ restore failed (engine surfaces it). (Env, not argv, so a
-  multi-line base64 payload round-trips without shell-quoting.)
-- The engine treats the token as **opaque** and never parses it. (§5 explains how the engine
-  frames its own git ref alongside this token.)
 
 ### `setup_cmd` (prepare the workspace): optional
 - **The one cwd exception:** runs with **cwd = manifest dir** (the workspace does not exist
   yet, it's what setup creates). Every other command runs with cwd = workspace.
 - Default when omitted: engine does `git clone [repo] <workspace> && git checkout [ref]`; with
-  no `[repo]` (a playbook), it creates `<workspace>` empty. Either way the injects land next
+  no `[repo]`, it creates `<workspace>` empty. Either way the injects land next
   and the engine `git init`s the workspace and commits the result as the baseline when setup
   left no repo behind, so a `setup_cmd` only has to produce the tree, never the commit. A
   `setup_cmd` that commits before returning freezes a baseline without the injects.
 
 ---
 
-## 4. The decide rule (universal, no per-domain code)
+## 4. Agent transport (`AgentSource`)
 
-Given a `Reading { valid, score, solved, note, detail }`, the current `best_score`, and the
-manifest `direction`:
-
-```
-keep   = valid && score.is_some() && (better(score, best_score, direction)
-                                      || (score == best_score && tiebreak_better)
-                                      || solved)
-solved = reading.solved
-better(s, b, lower)  = s < b
-better(s, b, higher) = s > b
-```
-
-`tiebreak_better` applies only when the reading carries a `tiebreak`: it is
-`better(tiebreak, best_tiebreak, tiebreak_direction)`, where `tiebreak_direction` is
-`[judge].tiebreak_direction` (optional, defaults to `direction`) and a best with no recorded
-tiebreak counts as the worst value. A reading without a `tiebreak` ties exactly as before:
-discard.
-
-- **`solved` implies `keep`.** The engine keeps a candidate that the measure command declares
-  `solved`, and ends the loop, *even if its score is not strictly better than the best*. This
-  rule is necessary for a domain whose win has an equal score. For example, the EPP test gate
-  wins with a passing suite (0 failures, equal to the 0 of the baseline) and a new regression
-  test. Without `|| solved`, the engine would discard that win, and the loop would not finish.
-  `solved` does not make an invalid reading valid.
-- The **first valid reading** sets the baseline (`best_score`, and `baseline_total` =
-  `detail.total` if present) and is always kept.
-- The loop terminates when a kept iteration is `solved`, or budget/iterations exhausted, or
-  stop/escalate.
-- **No domain Rust decides anything.** A win condition more complex than "better score" (e.g.
-  EPP's "green AND a new regression test") is computed *inside the measure command*, which
-  reads `CRUCIBLE_BASELINE_TOTAL` and emits `solved`.
-
----
-
-## 5. World = reversibility (engine never names git)
-
-`World::Snapshot = String`, opaque to the engine (`run_loop` only round-trips it back to
-`restore`).
-
-- **GitWorld** (default): `snapshot()` = stage+commit the workspace, return the commit SHA;
-  `restore(sha)` = `git reset --hard <sha>` + `git clean` (excluding `.claude/`, `RESULTS.md`).
-  The kept-commit chain **is** the memory. Works for any git repo, zero domain code.
-- **CommandWorld** (any `[world]` command given): always owns git memory as above, **and**
-  layers the domain commands. The snapshot token it stores is the composite
-  `"<git-sha>\t<domain-token>"`:
-  - keep: commit (git half) → run `snapshot_cmd`, capture its token (domain half) → join.
-  - discard: split → `git reset --hard <sha>` + clean → run `restore_cmd` with
-    `CRUCIBLE_TOKEN=<domain-token>`.
-  - The engine exposes `last_commit_sha()` (the git half) for `kept_shas`/publish; the domain
-    half is never inspected.
-
-The engine's loop body calls **only** `world.snapshot()` / `world.restore(&snap)`. It contains
-no `git`/`vcs::` calls and no `kubectl`.
-
----
-
-## 6. Agent transport (`AgentSource`)
-
-The engine renders a prompt (`method_prompt` with `{{GOAL}}`/`{{STATUS}}`/`{{STEER}}` filled),
-hands it + the workspace to an agent that edits the workspace, and never hands it the Judge
-(ADR-0001). Backends, selected by `[agent].backend`:
+The engine renders a prompt (`method_prompt` with `{{GOAL}}`/`{{STATUS}}`/`{{STEER}}` filled) and
+hands it with the workspace to an agent that edits the workspace (ADR-0001). Backends, selected by
+`[agent].backend`:
 
 - **`local`**: direct `claude --output-format stream-json` with `[agent].env`
   (real Claude/Vertex turn).
@@ -751,35 +432,29 @@ hands it + the workspace to an agent that edits the workspace, and never hands i
   the engine refuses the table on any other backend. The deployment's `[cluster.gpu_sandbox]`
   (node selector, tolerations, runtime class) is added to every GPU sandbox, and a selector key it
   sets keeps its value over the pack's.
-- **`command`**: run `[agent].agent_cmd` via `sh -c` in the workspace as the proposal. A
-  *deterministic* proposer with no cost (no LLM). It is a real transport. With it, the
-  minimal example is a fast, deterministic e2e test (for example, `agent_cmd = "./bump.nu"`
-  increments a counter). Use it to test the loop and protocol of the engine without token
-  cost.
+- **`command`**: run `[agent].agent_cmd` via `sh -c` in the workspace. A *deterministic* stand-in
+  with no LLM cost. Use it to test a playbook end to end without token cost.
 
-### One vs two execution environments (the only backend fact a domain must know)
+### One vs two execution environments (the only backend fact a pack must know)
 
-**The engine and its `measure`/`apply`/`snapshot`/`restore`/`setup` commands always run where
+**The engine and its `setup_cmd`, `command`, and `evaluate` tasks always run where
 `crucible` runs.** Only the *agent turn* is sandboxed under `openshell`. So:
 
 - **`local` / `command`**: one environment. Agent and engine share the host PATH + filesystem;
   the agent edits the workspace in place. Provide one toolbox on PATH. Nothing else.
-- **`openshell`**: two environments. (1) the engine/loop-image PATH runs the contract commands;
-  (2) a **separate sandbox image** runs the agent's skills. The OpenShell driver uploads the
-  workspace into the sandbox and syncs edits back, so anything the agent needs to reach the
-  outside (kubeconfig, tokens) must be **relayed via `[[agent.relay]]` or provided in
-  `[agent].env`** (the sandbox is network/fs-isolated). A domain therefore ships *two*
-  tool surfaces under openshell: contract commands on the loop PATH, agent skills baked into
-  `sandbox_image`.
+- **`openshell`**: two environments. (1) the engine/runner-image PATH runs `setup_cmd`, `command`,
+  and `evaluate` tasks; (2) a **separate sandbox image** runs the agent's skills. The OpenShell
+  driver uploads the workspace into the sandbox and syncs edits back, so anything the agent needs
+  to reach the outside (kubeconfig, tokens) must be **relayed via `[[agent.relay]]` or provided in
+  `[agent].env`** (the sandbox is network/fs-isolated). A pack therefore ships *two* tool surfaces
+  under openshell: host commands on the runner PATH, agent skills baked into `sandbox_image`.
 
 The manifest `[agent]` block (`backend`, `sandbox_image`, `env`, `relay`, `openshell`) *selects and
 configures* the backend. A change between `local` and `openshell` is a configuration change.
 It needs no code change. The manifest cannot *build* the sandbox image or supply credentials.
-The domain must do this for a sandbox. Reversibility commands (`snapshot`/`restore`) run in
-the engine environment, so they reach the live system directly with every backend. Only the
-agent runs in the sandbox.
+The pack must do this for a sandbox. Only the agent runs in the sandbox.
 
-### 6.1 Sandbox egress (`[agent.openshell]`)
+### 4.1 Sandbox egress (`[agent.openshell]`)
 
 The sandbox is deny-by-default. Two lists open it back up, and a flag decides whether they
 extend the engine's built-ins or replace them:
@@ -800,8 +475,8 @@ binaries included. This is the only way to subtract a default, and it is require
 
 - **Air-gapped or private-registry runs**, where the public internet is not reachable (or not
   permitted) and the agent must talk to an in-cluster model endpoint and registry instead.
-- **Contamination control.** An agent scored on an upstream issue can, with the default
-  allowlist, read the upstream *fix* for that issue on `github.com`. A measurement that must
+- **Contamination control.** An agent evaluated on an upstream issue can, with the default
+  allowlist, read the upstream *fix* for that issue on `github.com`. An evaluation that must
   not be polluted by the open web has to drop that endpoint, and dropping it means opting out.
 
 The broker endpoint is **auto-appended** by the engine when `[agent.broker].enabled` is true
@@ -810,12 +485,12 @@ override, or derived from the active compute driver's hostname), then derives th
 `host:port:full` entry from that URL's authority. When no explicit port is present, the scheme
 default applies (`http` = 80, `https` = 443). Both values come from the same resolved URL, so
 the allowlist entry and the address that the sandbox contacts are always the same. The engine
-appends the broker endpoint for every value of `inherit_defaults`, because the domain enabled
-the broker. A domain cannot remove it as it removes a built-in. A configuration without a
+appends the broker endpoint for every value of `inherit_defaults`, because the pack enabled
+the broker. A pack cannot remove it as it removes a built-in. A configuration without a
 broker and with both lists empty is a valid total air-gap: no host resolves, and no binary can
 open a socket.
 
-### 6.2 MCP token file (`MCP_TOKENS_FILE`)
+### 4.2 MCP token file (`MCP_TOKENS_FILE`)
 
 An `[mcp]` server authenticates sandboxes against the file `MCP_TOKENS_FILE` names. The engine
 replaces it by rename on every grant and revoke; the server re-reads it on every request. One line
@@ -826,29 +501,20 @@ per sandbox, fields separated by whitespace:
 ```
 
 `<token>` is the bearer the sandbox's requests carry, `<sandbox>` the gateway's name for the
-sandbox, and `<workdir>` the absolute path its agent runs in (`/sandbox/workspace` for a loop
-turn, `/sandbox/task-<sha256>` for an isolated plan task). A two-field `<token> <sandbox>` line
-parses with the workdir unknown. A request whose bearer is in no line gets 401.
+sandbox, and `<workdir>` the absolute path its agent runs in (`/sandbox/workspace` for a shared
+workspace turn, `/sandbox/task-<sha256>` for an isolated plan task). A two-field `<token> <sandbox>`
+line parses with the workdir unknown. A request whose bearer is in no line gets 401.
 
 ---
 
-## 7. Session wire format (compatibility)
+## 5. Session wire format (compatibility)
 
-The NDJSON session log (`state/session.jsonl`) keeps its existing event kinds
-(`start`/`phase`/`row`/`budget`/`summary`/`finished`) and **field names unchanged**. In
-particular the objective label is still written under the JSON key **`gate`** (now carrying a
-free-text label like `"score"`/`"bench"`, not the deleted enum). This keeps `--resume`, the
-remote viewer, and already-published S3 runs loading. Do **not** rename the wire key.
+The NDJSON session log (`state/session.jsonl`) keeps its compatibility event kinds
+(`start`/`phase`/`budget`/`summary`/`finished`) and field names unchanged, plus the plan and
+lifecycle events below.
 
-A `row` event's wire record (`RowWire`) carries an additive, optional `phase` field
-(`"wide"` for a wide-round candidate row, absent for a deep-loop row). It's `skip_serializing_if
-= "Option::is_none"`, so a deep-only run's wire bytes are unchanged from before wide rounds
-existed.
-
-A `phase` event's `phase` is one of `starting`/`preflight`/`baseline`/`wide`/`iteration`/
-`paused`/`parked`/`distressed`/`escalated`/`epilogue`/`finished`, the same token the control
-bridge's `status` reply carries, emitted once each time the loop's `(phase, iter)` pair changes.
-The three tokens logs carried before contract 1.3.0 are a subset, so old logs still decode.
+A `phase` event's `phase` is one of `starting`/`paused`/`parked`/`distressed`/`escalated`/
+`epilogue`/`finished`, matching the control bridge's `status` reply.
 
 A `task_result` event whose `status` is `blocked` carries an additive `blocked` object:
 `{ reason, task? }` with `reason` one of `required_task_failed`/`budget_ceiling`/
@@ -912,8 +578,8 @@ or `{path, schema}` when the declaration gave a schema. A field typed by a schem
 `{label, round, of, cost_usd, notes}` per repair turn an agent task took, omitted when there were
 none; their cost is already part of `cost_usd`.
 
-A `task_result` event carries an additive `agent` object (contract 1.13.0) on an `agent` task and
-on the loop's candidate turn, omitted on every task that runs no agent: `harness`, `model` and
+A `task_result` event carries an additive `agent` object (contract 1.13.0) on an `agent` task,
+omitted on every task that runs no agent: `harness`, `model` and
 `effort`, as the executor resolved them for the attempts it made. The task's own knobs have
 already been applied over the CLI flags and the manifest's `[agent]` defaults, so a task that
 pinned its own model reports that model rather than the run's, and `model` is what the harness
@@ -1001,7 +667,7 @@ Additive event kinds beyond the compat set include:
   stopped early, or a ceiling left it undispatched. An orchestrator copies this object into the
   `entry` of the record later runs of the series receive.
 - **`shutdown`**: `{ outcome, reason }`, emitted **exactly once**, as the **last** line of every
-  run (after `finished`/`summary`). `outcome` is one of `finished`/`solved`/`budget`/`stopped`/
+  run (after `finished`/`summary`). `outcome` is one of `finished`/`complete`/`budget`/`stopped`/
   `escalated`/`stalled`/`error`. Session-log consumers key a run's terminal state off this line; a
   dead stream with **no** `shutdown` line means the pod likely died mid-run, not a clean exit.
   `--resume` depends on this invariant: a resumed run classifies the log
@@ -1009,58 +675,41 @@ Additive event kinds beyond the compat set include:
   resumed (appended) log, only the **trailing** `shutdown` counts; one followed by more events
   belongs to an earlier process.
 - **`agent_session`**: `{ session, action, turn }`, emitted before a persistent agent turn so a
-  viewer can draw continuation lanes and distinguish `started` from `resumed`. It deliberately
+  viewer can draw continuation chains and distinguish `started` from `resumed`. It deliberately
   contains neither the provider cursor nor native transcript content.
-- **`approval_wait`**: `{ handle, trace_id, mode }`, emitted when the loop reads the agent's
-  pending-provisioning marker. `mode` is `block` (the loop parks idle) or `continue` (it keeps
-  iterating in the frozen regime). Bracket invariant: every `approval_wait` is closed by an
-  `approval_resolved` **except** on stop-while-parked and process death, so a dangling wait in
-  the log tail means the run ended with the approval outstanding, and a resume re-parks a
-  block-mode one and re-registers the approval key so an operator `approve` still resolves it.
-- **`approval_resolved`**: `{ outcome, reason }` with `outcome` one of `granted`/`denied`/
-  `timeout`. A grant is emitted at the iteration-head rescope drain (the single re-baseline
-  site); a stop deliberately emits nothing (a stop doesn't resolve the ask).
 - **`recovery`**: `{ class, iter, detail }`, emitted once per `--resume` right after the resume
   note: how the resumed process classified its predecessor's end. `class` is one of
-  `clean_exit`/`died_in_baseline`/`died_in_wide_round`/`died_mid_turn`/`died_deciding`/
-  `died_in_plan_task`/`died_awaiting_approval`/`died_between_iterations`; `iter` is the
-  iteration the interruption touched (0 when not iteration-scoped); `detail` is a human-readable
-  evidence summary. Purely a record: the loop acts on the in-process classification, never by
-  re-reading this line.
+  `clean_exit`/`died_mid_turn`/`died_in_plan_task`/`died_awaiting_approval`; `detail` is a
+  human-readable evidence summary. Purely a record: the engine acts on the in-process
+  classification, never by re-reading this line.
 
-**`RunIdentity`** (`crucible/src/identity.rs`) is the comparability key: two runs' scores are
-comparable only if it matches. It's a hash-of-hashes (`v1:<hex>`) over, per component (one
-unnamed entry for a single-domain run, one per `[[component]]` for a composite): `repo`
-(`[repo].url`/`path`) and the workspace's pristine base commit SHA; plus, once per run: the
-frozen manifest text's hash, a hash over every `[[workspace.inject]]`'s source content plus
-destination path, `[judge].measure_cmd`, and `[judge].direction`. It's computed once at run
-setup and doesn't change within a run (a re-scope moves the loop's own `Segment` fingerprint,
-a different hash over goal/objective/regime; the two are deliberately independent).
+**`RunIdentity`** (`crucible/src/identity.rs`) is a hash-of-hashes (`v1:<hex>`) over `[repo]`
+(`url`/`path`), the workspace's pristine base commit SHA, the frozen manifest text's hash, and a
+hash over every `[[workspace.inject]]`'s source content plus destination path. It is computed once
+at run setup and does not change within a run.
 
 ---
 
-## 7.1 Admission ledger (`state/admissions.jsonl`) and the control-bridge `id`
+## 5.1 Admission ledger (`state/admissions.jsonl`) and the control-bridge `id`
 
-Every external input into a run (steer, approve, deny, rescope, set-budget, pause, resume,
+Every external input into a run (steer, approve, deny, set-budget, pause, resume,
 stop, abort) is recorded in a second NDJSON file, `state/admissions.jsonl`, before it takes
 effect. Same envelope shape as the session log (`{"v":1,"kind":…}`, blank/torn lines skipped),
 two kinds:
 
 - **`admitted`**: `{ key, seq, ts, input, …payload }`. `input` is the command token, and the
-  payload fields are at the same level (`{"input":"rescope","regime":"c=48"}`).
+  payload fields are at the same level.
 - **`settled`**: `{ key, outcome, ts, note }` with `outcome` one of `applied`/`superseded`/
   `rejected`.
 
 Contract, per idempotency key: exactly one `admitted`, then at most one `settled`, and the
 **first** terminal outcome wins. A key with no `settled` line is an input the run still owes;
-`--resume` re-arms exactly those (an un-delivered steer, a granted-but-undrained re-scope, the
-live budget cap, the pause level) and closes out the ones a resume overrides (stop/abort become
-`superseded`, as do approvals that died before their grant was recorded).
+`--resume` re-arms exactly those (an un-delivered steer, the live budget cap, the pause level)
+and closes out the ones a resume overrides (stop/abort become `superseded`, as do approvals that
+died before their grant was recorded).
 
 **Precedence:** `admissions.jsonl` is authoritative for what an operator asked for; the session
-log is authoritative for what the loop was waiting on. Where they disagree about an outstanding
-approval, the ledger wins: a re-scope recorded under the key derived from the ask suppresses the
-session log's re-park.
+log is authoritative for what the run was waiting on.
 
 Control-bridge commands gain an optional **`id`** (string, non-empty, ≤256 bytes) on every
 mutating object-form command:
@@ -1073,75 +722,53 @@ Redelivering the same `id` with the same payload converges on the original admis
 (`{"ok":true,"cmd":"steer","key":"…","dup":true}`, plus `"outcome"` when it already settled)
 rather than acting twice; the same `id` with a *different* payload is refused
 (`{"ok":false,…,"error":"idempotency conflict: …"}`) and nothing is written. Omitting `id` is
-exactly the old behavior: the server generates a key and every delivery is a fresh input, so
+the original behavior: the server generates a key and every delivery is a fresh input, so
 old clients and old servers interoperate unchanged. A `stop`/`abort` whose record cannot be
 written still stops the run and says so with `"unrecorded":true`; every other command fails
 closed (no effect) if its admission can't be recorded.
 
-Two consequences worth knowing: the bridge no longer writes `STEER.md` (a `steer` command goes
-straight into the ledger, and the loop's drain reads both the ledger and whatever the file
-channel accumulated), and "applied" for a steer means *delivered into a turn's prompt*, not
-heeded, and not that its iteration was kept.
+Two consequences worth knowing: the bridge does not write `STEER.md` (a `steer` command goes
+straight into the ledger, and the engine reads both the ledger and whatever the file channel
+accumulated), and "applied" for a steer means *delivered into a turn's prompt*, not heeded.
 
 ---
 
-## 8. What a domain author writes (the whole surface)
+## 6. What a pack author writes (the whole surface)
 
 1. a `crucible.toml`,
-2. a `measure` command emitting `{valid, score, solved?}` (any language),
-3. optionally `apply`/`snapshot`/`restore` commands,
-4. a method prompt + goal,
-5. agent creds in `[agent].env`.
+2. a `workflow.star` task graph,
+3. any scripts, prompts, or frozen injects the tasks run,
+4. agent credentials in `[agent].env` (when using an LLM backend).
 
-Everything else (loop, budget, keep/discard, all reporters + remote viewer, steer/stop/resume,
-session log, escalation, git memory) is the engine's, for free. The litmus test
-(`examples/counter/`) exercises items 1, 2, 4 with GitWorld and the `command` backend, no Rust.
+Everything else (task scheduling, budget ceilings, git commits, reporters, steer/stop/resume,
+session log, escalation) is the engine's. The litmus example (`examples/counter/`) exercises a
+looping playbook on the `command` backend with no Rust and no model cost.
 
 ---
 
-## 9. CLI surface (non-normative pointer)
+## 7. CLI surface (non-normative pointer)
 
 The manifest/protocol above is the contract; these subcommands are mechanical consumers of it,
 noted here tersely so this doc stays the map of what's authoritative:
 
-- **`crucible init [--dir <path>]`**: scaffolds an Edition 3 `crucible.toml` + a measure stub that
-  always reports the same score. Refuses to overwrite existing files.
+- **`crucible init [--dir <path>]`**: scaffolds an edition 3 `crucible.toml` (`[repo] path = "."`,
+  `[agent]`, `[workflow] file = "workflow.star"`) and a starter `workflow.star` with one agent
+  task and one evaluate task. Refuses to overwrite existing files.
 - **`crucible check --manifest <path>`**: validates a manifest with no agent turn (parses it,
-  unknown keys are a parse error, resolves every referenced file, runs `measure_cmd` once to
-  prove the measure contract, runs `[judge.selftest]` if declared (§1.1), and warns if the gate
-  is reachable by the agent's own edits: a `measure_cmd` token pointing inside the workspace with
-  no matching frozen inject). Exit nonzero with findings on failure; warnings never fail it.
-- **`crucible scope --pack <dir> [--issue owner/repo#N | --goal-file <f>] [--force] [--json]`**
-  (ADR-0012): pipeline over a hand-written domain pack. **resolve** the goal (from `--issue`,
-  fetched natively from the GitHub REST API (honors `GITHUB_TOKEN`/`GH_TOKEN` and
-  `GITHUB_API_URL`), or `--goal-file`, or the pack's own `[agent].goal`/`goal_file`),
-  then **validate** (`crucible check`, as a library call), then **freeze** (writes `SCOPE.md` in
-  the pack dir with the goal, the check outcome, and the pack's `RunIdentity` digest). Stops at
-  the first failing stage. `S2` (propose)/`S3` (preflight)/`S4` (approval) are listed in
-  `SCOPE.md` as pending, see [ADR-0012](./adr/ADR-0012.md). A `--goal-file`'s text is
-  goal framing under the same de-prescription rules as a `--issue`'s title/body: the problem for
-  the pack-designing agent to solve, never a solution. §8's `_controls`/self-test strip at
-  freeze applies identically regardless of which arm sourced the goal.
-- **`crucible ps [--namespace <ns>] [--json]`**: lists loop pods across the cluster, selecting on
-  the `app.kubernetes.io/managed-by=crucible` label every rendered loop pod carries. `ITER` ships
-  as `-` (reserved, see `crucible/src/cli/ps.rs`'s module doc for why it isn't wired up yet).
-- **`crucible deploy render|apply --manifest <path> --profile <path> [--iterations N]
-  [--max-cost USD] [--no-pin] [--pack [--pack-configmap-name <name>]] [--pr-repo <owner/repo>]
-  [--clusters <path>] [--harness <h>] [--model <m>] [--playbook --max-time <dur> [--param
-  NAME=VALUE]…]`**: renders (or renders-then-applies) the loop pod + a cross-namespace RoleBinding
-  from the manifest + a deploy profile, image tags resolved to `@sha256:…` digests. Works for a
-  composite manifest **or** a plain single-domain one (the latter needs its own `[deploy]` block
-  naming the build/deploy target, a single domain is a degenerate composite of one).
-  `--playbook` renders the second mode: the pod runs `crucible plan run` over the manifest's
-  `[workflow]` under the given ceilings and parameters instead of the agent loop. It is an
-  explicit flag, never inferred from the manifest, and it conflicts with the loop-only knobs
-  (`--iterations`, `--controller`, `--pr-repo`, `--harness`, `--model`). It requires a positive
-  `--max-cost` and `--max-time`, and needs neither a `[deploy]` block nor
-  `[agent].sandbox_image` (both describe a deployment a playbook never performs). `--pack` is
-  orthogonal: it controls delivery, `--playbook` controls the command, and a
-  controller-dispatched playbook passes both.
+  unknown keys are a parse error, resolves referenced files, and compiles the workflow for the
+  base manifest and every variant). Exit nonzero with findings on failure; warnings never fail it.
+- **`crucible ps [--namespace <ns>] [--json]`**: lists run pods across the cluster, selecting on
+  the `app.kubernetes.io/managed-by=crucible` label every rendered pod carries. `ITER` ships
+  as `-` (reserved, see `crucible/src/cli/ps.rs`'s module doc).
+- **`crucible deploy render|apply --manifest <path> --profile <path> [--max-cost USD] [--no-pin]
+  [--pack [--pack-configmap-name <name>]] [--clusters <path>] [--playbook --max-time <dur>
+  [--param NAME=VALUE]…]`**: renders (or renders-then-applies) the runner pod + a cross-namespace
+  RoleBinding from the manifest + a deploy profile, image tags resolved to `@sha256:…` digests.
+  `--playbook` runs `crucible plan run` over the manifest's `[workflow]` under the given ceilings
+  and parameters. It requires a positive `--max-cost` and `--max-time`, and needs neither a
+  `[deploy]` block nor `[agent].sandbox_image`. `--pack` controls delivery, `--playbook`
+  controls the command, and a controller-dispatched playbook passes both.
 - **`crucible watch-pr --pr <url> [--pr <url> ...] (--control-addr <host:port> | --reseed <path>)
   [--once] [--poll-secs N] [--bot-user <login>] [--allow-user <login> ...]`**: watches one or
-  more draft PRs' review comments (`--pr` repeatable: a kept composite candidate opens one linked
-  PR per component fork) and either steers a live run over its control bridge or appends to a
-  reseed file the next run's first turn reads. `--once` fetches and exits instead of polling.
+  more draft PRs' review comments and either steers a live run over its control bridge or appends
+  to a reseed file the next run's first turn reads. `--once` fetches and exits instead of polling.

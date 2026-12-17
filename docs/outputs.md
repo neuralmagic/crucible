@@ -123,9 +123,8 @@ The orchestrator also has two obligations:
 - **No staged or preview mode.** You cannot do a dry run of the writes of a pack to see what
   it would post.
 - **Pack code on the trusted side has the reach of the executor.** Workflow `command` and
-  `evaluate` tasks and world and judge hooks run on the loop pod with its credentials,
-  outside the sandbox and outside all bounds. The disclosure states this. It does not limit
-  it.
+  `evaluate` tasks run on the loop pod with its credentials, outside the sandbox and outside all
+  bounds. The disclosure states this. It does not limit it.
 - **The rig kubeconfig has full access.** A pack that relays a namespace-`edit` kubeconfig
   into the sandbox grants every write that the role allows, and does not use the typed broker
   tools. The disclosure lists it, but it has no bound.
@@ -145,8 +144,6 @@ The orchestrator also has two obligations:
   - The `tracker-comment` engine default reads `$CRUCIBLE_ITEM`. An orchestrator exports it
     for runs that a tracker item parameterizes. A run without it gets a default that rejects
     writes.
-  - The disclosure of a composite names its own credentials and relays, but it does not
-    include the egress or broker reach of its components.
   - An `[agent].env` name without a matching capability declaration causes a
     `crucible check` warning, not an error.
 - **The local backend does not change.** `backend = "local"` runs the harness on the host

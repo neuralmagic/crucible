@@ -85,11 +85,11 @@ Dropped at the `crucible/v0.1.2` pin, relative to the previous `crucible/grpc-ba
 
 ## Changes in v0.1.2 that Crucible adapted to
 
-- Every public request has a `workspace_scope`. `crucible_broker::workspace::scoped` sets the
+- Every public request has a `workspace_scope`. `crucible::openshell::workspace::scoped` sets the
   `default` workspace on each request. A test that scans the source fails on any request
   without it.
 - Provider profiles are import-only. The gateway has no compiled profiles. Crucible ships the
-  `google-cloud`, `aws-s3`, and `crucible-broker` profiles from
+  `google-cloud` and `aws-s3` profiles from
   `crucible/src/openshell/provider.rs` and imports them before it creates providers.
 - `gateway.toml` uses schema version 2 (singular `compute_driver`). The kubernetes driver runs
   the supervisor as a separate pod, so `grpc_endpoint` is the IP of the loop pod (with a

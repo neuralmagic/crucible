@@ -76,7 +76,7 @@ block.
 
 For a more creative loop, put a non-isolated `synthesize` agent after the parallel reviewers. It
 receives their JSON results, edits the shared candidate, and writes its own result; a deterministic
-smoke command then gates the expensive measurement node. See contract §1.3 for that recipe.
+smoke command then gates the expensive measurement node.
 
 ## Task semantics used here
 
@@ -118,7 +118,6 @@ Two reviewers concurrently: 25.5s wall, against 36s for a single review.
 
 ## Limits
 
-- Isolated plan tasks discard workspace edits. Carrying edits out of an isolated task is
-  the wide tournament's path, not this one.
+- Isolated plan tasks discard workspace edits.
 - `plan run` reports cost per task but no token counts (`TaskResult.metric`/`secs` are unset).
 - `harness` and `model` are per-task.

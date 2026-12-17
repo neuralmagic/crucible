@@ -1,9 +1,7 @@
 # playbook
 
-The litmus domain for one-shot, measurement-free workflows: a graph that runs once, keeps no
-score, and either reaches a valid verdict or does not. The manifest declares
-`[workflow] type = "playbook"` and carries no `[judge]`, which is the whole of what the lane
-asks of an author.
+A litmus playbook: a graph that runs once and either reaches a valid verdict or does not.
+The manifest declares `[workflow] type = "playbook"`.
 
 ```text
                                   ┌─> audit-headings  (isolated) ─┐
@@ -12,7 +10,7 @@ asks of an author.
     └────── session "scribe" ──────┘
 ```
 
-Nothing here is proposed, applied, measured, or decided. `draft` writes release notes from an
+`draft` writes release notes from an
 inbox, `shape` refuses to let a miscounted draft reach the second turn, `polish` titles the
 file in the *same* agent conversation, three auditors read the result in private clones, and
 `roundup` folds whoever reported. The deterministic `command` backend (`role.sh`) stands in
@@ -60,7 +58,7 @@ ledger, so `polish` reports `continued: false`. Isolation and durable sessions n
 
 | File | Purpose |
 | --- | --- |
-| `crucible.toml` | judge-free manifest, `command` backend via `role.sh`, no cost |
+| `crucible.toml` | manifest, `command` backend via `role.sh`, no cost |
 | `plan.toml` | the runnable graph, task for task the same as `workflow.star` |
 | `workflow.star` | the same graph in the authoring syntax, fan-out built by a `def` and a `for` |
 | `expected-workflow.json` | canonical compiler golden |
@@ -99,7 +97,7 @@ ledger, so `polish` reports `continued: false`. Isolation and durable sessions n
 
 ## Why it runs on the plan runner
 
-The manifest is the playbook: `[workflow] type = "playbook"`, no `[judge]`, task tables generated
+The manifest is the playbook: `[workflow] type = "playbook"`, task tables generated
 from `workflow.star`. What it still lacks is the engine-side launch path, so `plan.toml` remains
 the executable form and `plan run` is what executes it. A test compiles `workflow.star`, checks
 it against the golden, and asserts its tasks equal `plan.toml`'s, so the two forms cannot drift.
@@ -108,7 +106,7 @@ it against the golden, and asserts its tasks equal `plan.toml`'s, so the two for
 
 - The executor takes a run-wide wall-clock ceiling, but there is no per-task deadline and no
   token count; `cost_usd` is all it otherwise accounts.
-- A run's verdict is every required task passing and the graph completing, which is already
-  what the lane requires. Early completion, epilogue tasks, and the shutdown outcome have
-  nowhere to land until the engine-side launch path exists.
+- A run's verdict is every required task passing and the graph completing. Early completion,
+  epilogue tasks, and the shutdown outcome have nowhere to land until the engine-side launch path
+  exists.
 - The stand-in auditors are regex-grade. They demonstrate the graph, not review quality.

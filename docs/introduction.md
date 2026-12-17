@@ -44,14 +44,18 @@ starts.
   </div>
 </div>
 
-## Two lanes
+## Playbooks
 
-The same engine runs two kinds of workflow.
+Every workflow is a playbook.
 
 <div class="cru-grid">
   <a class="cru-card" href="./playbooks.html">
     <p class="cru-card-title">Playbooks <span class="arrow">→</span></p>
-    <p>Run the graph once and ship the result, with a verdict that tells if every required task passed. The engine decides branches, review rounds, and fan-out at run time, and each has a limit.</p>
+    <p>Run a declared task graph and ship the result, with a verdict that tells if every required task passed. The engine decides branches, review rounds, loops, and fan-out at run time, and each has a limit.</p>
+  </a>
+  <a class="cru-card" href="./autoresearch.html">
+    <p class="cru-card-title">Autoresearch loops <span class="arrow">→</span></p>
+    <p>Build propose, evaluate, and keep-or-discard optimization loops from ordinary playbook tasks and a looping block.</p>
   </a>
 </div>
 
@@ -106,7 +110,7 @@ the question. The engine records a low-confidence answer as `uncertain`, and the
 task takes it.
 
 <figure class="cru-figure">
-  <img src="./img/controller-run.png" alt="A playbook run in the crucible control plane: the admitted task graph with a fanned-out build and measure, one failed instance, and the judge that kept the winner.">
+  <img src="./img/controller-run.png" alt="A playbook run in the crucible control plane: the admitted task graph with a fanned-out build and measure, one failed instance, and the evaluator that picked the winner.">
   <figcaption>A playbook run in the control plane: a fanned-out build and measure, one failed instance, an advisory profile, and each task's cost.</figcaption>
 </figure>
 
@@ -142,5 +146,4 @@ task takes it.
 | `crucible/` | The engine: the Starlark compiler, the plan executor, agent backends, and `crucible deploy`. |
 | `crucible-controller/` | The control plane: a Postgres ledger, the reconciling daemon, the HTTP API, and the embedded UI. |
 | `crux/` | The CLI and MCP tools over the controller API. |
-| `crucible-broker/` | The broker. The host keeps the credentials, and the sandboxed agent sends requests over MCP. |
 | `forge/` | Image builds, registry, and deployment support. |

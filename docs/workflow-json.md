@@ -56,12 +56,11 @@ crucible plan run --manifest crucible.toml --max-cost 1 --max-time 5m
 
 Import replaces the manifest's workflow graph while preserving its declared workflow
 environment and MCP servers. The generated TOML is the runtime authority. Reimport after
-editing the JSON. A pack that still carries `workflow.star` can have its graph regenerated
-from that source during scope; use one authoring source for the pack.
+editing the JSON. Use one authoring source for the pack.
 
 Alternatively, pass `--file workflow.json --manifest crucible.toml` to run that graph
-against an existing playbook manifest. The supplied graph must satisfy the manifest's
-declarations, including its named sandboxes. A manifest in another lane cannot host it.
+against an existing manifest. The supplied graph must satisfy the manifest's
+declarations, including its named sandboxes.
 
 The JSON cannot declare workflow-wide cost or time ceilings, environment access, MCP
 servers, or another source file. These belong to the launcher or manifest. Its `params`
@@ -196,7 +195,7 @@ existing schema restrictions.
 
 Saved execution plans with `version` and `budget` are a separate, existing format.
 `plan show` and `plan explain` still read them. Prefer workflow JSON for authoring a
-playbook: it identifies the lane and leaves run ceilings to the launcher.
+playbook: it declares the workflow graph and leaves run ceilings to the launcher.
 
 ## Measuring agent quality
 

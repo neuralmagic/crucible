@@ -12,6 +12,7 @@
 - [Workflow DSL reference](./dsl-reference.md)
 - [Work graphs](./work-graphs.md)
 - [Plan execution states](./plan-states.md)
+- [Autoresearch with playbooks](./autoresearch.md)
 - [Example: build, run, measure, iterate](./examples/optimize-loop.md)
 
 # The control plane
@@ -28,7 +29,6 @@
 - [Implementation contract](./crucible-contract.md)
 - [Bounded outputs](./outputs.md)
 - [Conversation content logs](./conversation-content-logs.md)
-- [Hand-rolled codegen pipelines](./hand-rolled-pipelines.md)
 - [The codex harness](./codex-harness.md)
 - [The opencode and pi harnesses](./opencode-pi-harnesses.md)
 - [Agent tool plugins](./tool-plugins.md)
