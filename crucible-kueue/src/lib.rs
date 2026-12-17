@@ -27,6 +27,7 @@ pub mod server;
 pub mod skill;
 pub mod status;
 pub mod task;
+pub mod telemetry_sweep;
 pub mod tls;
 pub mod tunnel;
 
@@ -157,6 +158,15 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         ));
         uploads.merge(downloads)
     });
+    if let Some(m) = metrics.clone() {
+        tokio::spawn(telemetry_sweep::sweep_loop(
+            client.clone(),
+            kueue,
+            namespaces.clone(),
+            cfg.labels.clone(),
+            m,
+        ));
+    }
     let mcp_metrics = metrics.clone();
     let app = mcp_router(
         move || {

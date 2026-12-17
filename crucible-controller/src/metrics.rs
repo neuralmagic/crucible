@@ -90,6 +90,17 @@ impl Metrics {
     pub fn new() -> Result<Self> {
         let registry = Registry::new();
 
+        let build_info = IntGaugeVec::new(
+            Opts::new(
+                "crucible_build_info",
+                "Build version and git commit of this controller binary.",
+            ),
+            &["version", "commit"],
+        )?;
+        build_info
+            .with_label_values(&[env!("CARGO_PKG_VERSION"), env!("CRUCIBLE_GIT_SHA")])
+            .set(1);
+
         let runs_total = IntCounterVec::new(
             Opts::new(
                 "crucible_runs_total",
@@ -249,6 +260,7 @@ impl Metrics {
             "How far past due the most overdue enabled schedule is; 0 when none are.",
         )?;
 
+        registry.register(Box::new(build_info))?;
         registry.register(Box::new(runs_total.clone()))?;
         registry.register(Box::new(run_duration_seconds.clone()))?;
         registry.register(Box::new(turns_total.clone()))?;

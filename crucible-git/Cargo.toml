@@ -21,6 +21,10 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 openssl = "0.10"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+prometheus = { version = "0.14", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "stream"] }
 rmcp = { workspace = true, features = ["server", "macros", "transport-streamable-http-server"] }
@@ -31,5 +35,6 @@ tokio = { workspace = true, features = ["signal", "fs", "sync", "io-util"] }
 tokio-openssl = "0.6"
 tower = "0.5"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-opentelemetry = "0.34"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
 url.workspace = true
