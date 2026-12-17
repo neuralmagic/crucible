@@ -14,7 +14,7 @@ path = "src/main.rs"
 required-features = ["publish"]
 
 [features]
-default = ["publish"]
+default = ["publish", "graph-png"]
 # S3 run publishing, and with it the AWS SDK. The library surface a controller links (renders,
 # manifests, plans, flow) needs none of it, and the SDK carries its own hyper/rustls generation,
 # so a linked consumer turns this off.
@@ -22,6 +22,10 @@ publish = ["dep:aws-sdk-s3", "crucible-crypto/aws"]
 # `deploy kueue` grants the server and its callers what crucible-kueue's `environments` feature
 # needs: LLMWorkloadEnvironments, and cluster-wide reads of the queues in their backing namespaces.
 kueue-environments = ["crucible-kueue/environments"]
+# `crucible plan show --render` and the live graph pane's image: mermaid -> PNG, fully offline
+# (vendored dagre layout + resvg raster; see third_party/NOTICE). Only the engine binary draws
+# graphs, so a linked consumer turns this off.
+graph-png = ["dep:xai-grok-mermaid"]
 
 [dependencies]
 anyhow.workspace = true
@@ -86,9 +90,7 @@ tempfile = "3"
 base64 = "0.23"
 # Review templates for human-decided routes, the same engine report templates use.
 minijinja = { version = "3", features = ["serde"] }
-# `crucible plan show --render`: mermaid -> PNG, fully offline (vendored dagre layout +
-# resvg raster; see third_party/NOTICE).
-xai-grok-mermaid = { path = "../third_party/xai-grok-mermaid" }
+xai-grok-mermaid = { path = "../third_party/xai-grok-mermaid", optional = true }
 # Read terminal cell and pixel geometry for graph previews.
 rustix = { version = "1", features = ["termios"] }
 # Scope-turn transcript delivery: the preserved session NDJSON is gzipped before it rides a pod-log

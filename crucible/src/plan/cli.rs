@@ -11,18 +11,12 @@ use crate::plan::cli::text::render;
 use crate::plan::exec::Substrate;
 use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::{TaskKind, TaskName, ValidPlan};
+use crate::plan::raster::{self, Layout, Scale};
 pub(crate) use crate::plan::run::{Ceilings, NoValidVerdict, Rerun, load, parse_params};
 use crucible::crucible::Direction;
 use crucible_contract::session::TaskStatus;
-use xai_grok_mermaid::{MermaidTheme, RenderLimits, RenderParams, default_engine, render_checked};
 
 mod text;
-
-#[derive(Debug, thiserror::Error)]
-#[error("mermaid render failed: {detail}")]
-struct MermaidRenderFailed {
-    detail: String,
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{} has {count} pending migration(s); rerun with --write to apply", .path.display())]
@@ -479,30 +473,22 @@ pub fn explain(path: &Path, caps: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-/// Label size the preview layout asks for, in SVG px; the render scale derives from it.
-const PREVIEW_FONT_PX: f32 = 12.0;
-
 /// Roughly how much of a cell's height a terminal glyph occupies.
 const GLYPH_FRACTION_OF_CELL: f32 = 0.8;
 
 /// Render the plan's mermaid to PNG (offline, vendored engine) and display it inline when
 /// the terminal speaks an image protocol; otherwise write `<plan>.png` next to the file.
 fn show_rendered(path: &Path, plan: &ValidPlan, caps: &BTreeSet<String>) -> Result<()> {
-    const THEME: MermaidTheme = MermaidTheme::Dark;
     let inline = crate::plan::term_img::detect().zip(crate::plan::term_img::geometry());
 
     // Match diagram text to terminal glyphs; let deep graphs scroll.
-    let params = match inline {
-        Some((_, geo)) => RenderParams {
-            theme: THEME,
-            target_width_px: 0,
-            scale: (geo.cell_height_px * GLYPH_FRACTION_OF_CELL / PREVIEW_FONT_PX).clamp(1.0, 4.0),
-            max_height_px: 0,
-            ..RenderParams::default()
-        },
-        None => RenderParams::for_os_viewer(THEME, 1600, 0),
+    let scale = match inline {
+        Some((_, geo)) => Scale::Factor(
+            (geo.cell_height_px * GLYPH_FRACTION_OF_CELL / raster::FONT_PX).clamp(1.0, 4.0),
+        ),
+        None => Scale::Viewer,
     };
-    let diagram = render_png(plan, caps, &params)?;
+    let diagram = render_png(plan, caps, scale)?;
 
     match inline {
         Some((proto, geo)) => {
@@ -528,38 +514,15 @@ fn show_rendered(path: &Path, plan: &ValidPlan, caps: &BTreeSet<String>) -> Resu
 }
 
 /// Rasterize with per-node styles supported by the vendored engine.
-fn render_png(
-    plan: &ValidPlan,
-    caps: &BTreeSet<String>,
-    params: &RenderParams,
-) -> Result<xai_grok_mermaid::RenderedDiagram> {
-    // Compact layout used only for raster previews; the font size must stay the one the
-    // render scale is derived from.
-    let src = format!(
-        "---
-config:
-  fontSize: {PREVIEW_FONT_PX}
-  flowchart:
-    nodeSpacing: 30
-    rankSpacing: 30
-    padding: 8
-    wrappingWidth: 180
----
-{}",
-        render_mermaid_styled(plan, caps, Styling::PerNode, Metadata::Preview)
-    );
-    render_checked(
-        default_engine().as_ref(),
-        &src,
-        params,
-        &RenderLimits::default(),
+fn render_png(plan: &ValidPlan, caps: &BTreeSet<String>, scale: Scale) -> Result<raster::Diagram> {
+    raster::render(
+        &render_mermaid_styled(plan, caps, Styling::PerNode, Metadata::Preview),
+        Layout {
+            spacing: 30,
+            wrap_px: 180,
+        },
+        scale,
     )
-    .map_err(|e| {
-        MermaidRenderFailed {
-            detail: e.to_string(),
-        }
-        .into()
-    })
 }
 
 #[cfg(test)]
@@ -569,8 +532,7 @@ pub fn render_png_to(
     caps: &BTreeSet<String>,
     output: &Path,
 ) -> Result<(u32, u32)> {
-    let params = RenderParams::for_os_viewer(MermaidTheme::Dark, 1600, 0);
-    let diagram = render_png(plan, caps, &params)?;
+    let diagram = render_png(plan, caps, Scale::Viewer)?;
     std::fs::write(output, &diagram.png)
         .with_context(|| format!("writing workflow graph {}", output.display()))?;
     Ok((diagram.width_px, diagram.height_px))
@@ -718,21 +680,13 @@ fn render_live_graph_frame(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-        let src = format!(
-            "---\nconfig:\n  fontSize: {PREVIEW_FONT_PX}\n  flowchart:\n    nodeSpacing: 26\n    rankSpacing: 26\n    padding: 8\n    wrappingWidth: 160\n---\n{styled_body}\n"
-        );
-        let params = RenderParams {
-            theme: MermaidTheme::Dark,
-            target_width_px: 0,
-            scale: 1.5,
-            max_height_px: 0,
-            ..RenderParams::default()
-        };
-        if let Ok(diagram) = render_checked(
-            default_engine().as_ref(),
-            &src,
-            &params,
-            &RenderLimits::default(),
+        if let Ok(diagram) = raster::render(
+            &styled_body,
+            Layout {
+                spacing: 26,
+                wrap_px: 160,
+            },
+            Scale::Factor(1.5),
         ) {
             let fit_cols = viewport.fit_cols(diagram.width_px, diagram.height_px, header_rows);
             match mux {
@@ -1524,6 +1478,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "graph-png")]
     fn measurement_fanout_is_grouped_and_renders_to_png() {
         let src = r#"
             version = 1

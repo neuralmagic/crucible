@@ -55,6 +55,7 @@ mod plan {
     pub mod desk;
     pub mod events;
     pub mod harness;
+    pub mod raster;
     pub mod task_tokens;
     pub mod transcript;
     pub mod turn_log;
