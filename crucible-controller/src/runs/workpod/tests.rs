@@ -409,13 +409,13 @@ fn stamp_run_pod_sets_name_workkind_runid_and_managed_meta() {
     );
     let ann = pod.metadata.annotations.as_ref().unwrap();
     assert_eq!(
-        ann.get(crate::daemon::ISSUE_KEY_ANNOTATION)
+        ann.get(crate::runs::workpod::ISSUE_KEY_ANNOTATION)
             .map(String::as_str),
         Some("owner/repo#7"),
         "the exact issue key round-trips"
     );
     assert_eq!(
-        ann.get(crate::daemon::RUN_ID_ANNOTATION)
+        ann.get(crate::runs::workpod::RUN_ID_ANNOTATION)
             .map(String::as_str),
         Some("owner_repo_7-42"),
         "the run id round-trips so the completion edge maps back"
@@ -827,7 +827,7 @@ async fn dispatch_run_creates_and_stamps_both_docs_and_owner_refs_the_cm(
     );
     let anns = cm.metadata.annotations.as_ref().expect("cm annotations");
     assert_eq!(
-        anns.get(crate::daemon::ISSUE_KEY_ANNOTATION)
+        anns.get(crate::runs::workpod::ISSUE_KEY_ANNOTATION)
             .map(String::as_str),
         Some("owner/repo#7")
     );

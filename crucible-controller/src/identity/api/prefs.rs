@@ -4,8 +4,9 @@
 //! are opaque to the server, and the size cap is the `DefaultBodyLimit` layer on the routes,
 //! applied before the JSON is buffered or parsed.
 
-use crate::api::state::{ApiError, ApiResult, ApiState, Json};
+use crate::api::state::ApiState;
 use crate::identity::session::BoundSession;
+use crate::response::{ApiError, ApiResult, Json};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

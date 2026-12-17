@@ -377,7 +377,7 @@ pub fn stamp_run_pod(
         .annotations
         .get_or_insert_with(Default::default)
         .insert(
-            crate::daemon::RUN_ID_ANNOTATION.to_string(),
+            crate::runs::workpod::RUN_ID_ANNOTATION.to_string(),
             run_id.to_string(),
         );
     set_container_env(pod, crucible_contract::ENV_RUN_NAME, run_id);

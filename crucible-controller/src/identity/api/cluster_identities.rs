@@ -2,12 +2,14 @@
 //! link, relink, and unlink it. A rule cluster's name is read off the person's SSO login and
 //! cannot be changed here; a link cluster's name is only ever that cluster's own answer.
 
-use crate::api::dto::{bad_request, conflict, not_found, unavailable};
-use crate::api::state::{ApiError, ApiResult, ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::identity::auth::{AuthPath, Subject};
 use crate::identity::cluster_identity::{self, Person, Resolution, Source};
 use crate::identity::cluster_link::{Callback, LinkFlowError};
 use crate::identity::kube_links::{self, LinkError, LinkSource};
+use crate::response::{
+    ApiError, ApiResult, ErrorBody, Json, bad_request, conflict, not_found, unavailable,
+};
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -25,13 +27,13 @@ pub struct LinkBody {
 }
 
 pub(crate) fn no_subject() -> Response {
-    crate::api::dto::forbidden(
+    crate::response::forbidden(
         "this credential names no issuer subject, so it has no user row to link",
     )
 }
 
 pub(crate) fn not_from_a_key() -> Response {
-    crate::api::dto::forbidden(
+    crate::response::forbidden(
         "api keys cannot change their owner's kubernetes username; sign in to link one",
     )
 }
@@ -391,7 +393,7 @@ pub(crate) async fn unlink(
 }
 
 fn browser_only() -> Response {
-    crate::api::dto::forbidden("linking through a cluster's sign-in needs a browser session")
+    crate::response::forbidden("linking through a cluster's sign-in needs a browser session")
 }
 
 #[utoipa::path(

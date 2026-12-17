@@ -6,10 +6,11 @@
 //! `Resolver::Route` routes act on a resource the handler looks up (an owner, a run tree); the
 //! handler decides once ownership lands on that type, and until then keeps its guard.
 
-use crate::api::state::{ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::authz::Caller;
 use crate::authz::action::{Action, ResourceType, Verb};
 use crate::authz::decision::Resource;
+use crate::response::{ErrorBody, Json};
 use axum::extract::{FromRequestParts, MatchedPath, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
@@ -1051,7 +1052,7 @@ pub async fn enforce(State(state): State<ApiState>, req: Request, next: Next) ->
 
 #[cfg(test)]
 mod tests {
-    use crate::authz::bindings::*;
+    use crate::authz::api::bindings::*;
     use std::collections::BTreeSet;
 
     #[test]

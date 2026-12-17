@@ -10,7 +10,7 @@ pub(crate) fn run_routes(db: crate::client::Db) -> axum::Router {
         .route("/api/runs/{run_id}/queue", axum::routing::get(get_queue))
         .layer(axum::middleware::from_fn_with_state(
             db.clone(),
-            crate::decisions::require_run_token,
+            crate::decisions::api::require_run_token,
         ))
         .with_state(db)
 }
@@ -24,7 +24,7 @@ async fn get_queue(
     if !grant.may_write_run(&run_id) {
         return (
             axum::http::StatusCode::FORBIDDEN,
-            axum::Json(crate::api::state::ErrorBody::new(
+            axum::Json(crate::response::ErrorBody::new(
                 "this pod token reads only its own run's time queued",
             )),
         )
@@ -39,6 +39,6 @@ async fn get_queue(
             })
             .into_response()
         }
-        Err(e) => crate::api::state::ApiError::from(e).into_response(),
+        Err(e) => crate::response::ApiError::from(e).into_response(),
     }
 }

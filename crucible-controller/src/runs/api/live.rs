@@ -23,7 +23,8 @@
 //! is thread-per-accept); when the SSE client disconnects, the relay task observes the dropped
 //! receiver and drops the TCP connection promptly, so no dial leaks to a pod.
 
-use crate::api::state::{ApiError, ApiState, ErrorBody};
+use crate::api::state::ApiState;
+use crate::response::{ApiError, ErrorBody};
 use anyhow::{Context, Result};
 use axum::Json;
 use axum::http::StatusCode;
@@ -1921,10 +1922,10 @@ mod tests {
     #[test]
     fn a_local_session_streams_only_complete_lines_numbered_from_one() {
         assert_eq!(
-            crate::runs::live::complete_lines("{\"a\":1}\n\n{\"b\":2}\n{\"c\""),
+            crate::runs::api::live::complete_lines("{\"a\":1}\n\n{\"b\":2}\n{\"c\""),
             [(1, "{\"a\":1}"), (3, "{\"b\":2}")]
         );
-        assert!(crate::runs::live::complete_lines("{\"partial\"").is_empty());
-        assert!(crate::runs::live::complete_lines("").is_empty());
+        assert!(crate::runs::api::live::complete_lines("{\"partial\"").is_empty());
+        assert!(crate::runs::api::live::complete_lines("").is_empty());
     }
 }

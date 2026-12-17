@@ -35,7 +35,7 @@ pub async fn cancel_runs(
     .fetch_all(db.pool())
     .await?;
     let note = format!("cancelled by {}", actor.unwrap_or("an operator"));
-    match crate::calls::api::cancel_for_launch(db, cfg, key).await {
+    match crate::calls::cancel::cancel_for_launch(db, cfg, key).await {
         Ok(0) => {}
         Ok(calls) => {
             tracing::info!(issue_key = %key, calls, "cancel: cancelled the launch's open calls")

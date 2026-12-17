@@ -1,6 +1,13 @@
 //! The call routes: a run dispatches, polls, and cancels its calls with its pod token; anyone who
 //! may read a run lists its calls with their progress.
 
+pub(crate) mod access;
+mod launch;
+pub(crate) mod locking;
+pub(crate) mod reader;
+
+use crate::calls::cancel::{cancel_one, stop_target};
+use crate::calls::refresh::DISPATCH_LOST_AFTER;
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
@@ -16,9 +23,10 @@ use crucible_contract::calls::{
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::api::state::{ApiError, ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::calls::store::Claimed;
 use crate::calls::{Backends, CallCtx, CallError, CallRecord, DispatchSpec, Outcome};
+use crate::response::{ApiError, ErrorBody, Json};
 use crate::runs::pod_token::Grant;
 
 pub(crate) fn run_routes(state: ApiState) -> Router {
@@ -36,7 +44,7 @@ pub(crate) fn run_routes(state: ApiState) -> Router {
         .route(PARAM_FILE_PATH, get(crate::api::param_files::serve))
         .layer(axum::middleware::from_fn_with_state(
             db,
-            crate::decisions::require_run_token,
+            crate::decisions::api::require_run_token,
         ))
         .with_state(state)
 }
@@ -66,7 +74,7 @@ pub(crate) fn ctx(state: &ApiState) -> CallCtx {
 
 pub(crate) fn backends(state: &ApiState) -> Backends {
     Backends::with_playbook(
-        crate::calls::playbook::PlaybookBackend::new(Some(state.clone())),
+        crate::calls::playbook::PlaybookBackend::new(Some(std::sync::Arc::new(state.clone()))),
         std::sync::Arc::clone(&state.call_backends),
     )
 }
@@ -425,8 +433,6 @@ async fn calling_again(
     )))
 }
 
-pub(crate) const DISPATCH_LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
 async fn held(pool: &PgPool, record: &CallRecord) -> Result<DispatchResponse, NotDispatched> {
     if record.handle.is_some() {
         return answered(record);
@@ -467,14 +473,6 @@ fn ordinal(n: u32) -> String {
         4 => "fourth".to_string(),
         n => format!("{n}th"),
     }
-}
-
-pub(crate) async fn reread(ctx: &CallCtx, record: CallRecord) -> anyhow::Result<CallRecord> {
-    Ok(
-        crate::calls::store::get(ctx.db.pool(), &record.parent_run, &record.id.0)
-            .await?
-            .unwrap_or(record),
-    )
 }
 
 pub(crate) fn state_of(record: CallRecord) -> Option<CallState> {
@@ -549,83 +547,6 @@ async fn cancel(
     }
 }
 
-pub(crate) async fn stop_target(
-    backends: &Backends,
-    ctx: &CallCtx,
-    record: &CallRecord,
-) -> anyhow::Result<()> {
-    if record.handle.is_none() {
-        return Ok(());
-    }
-    let stopped = match backends.get(record.kind) {
-        Ok(backend) => backend.cancel(ctx, record).await,
-        Err(e) => Err(e),
-    };
-    match stopped {
-        Ok(()) => Ok(()),
-        Err(CallError::Internal(e)) => {
-            tracing::warn!(call = %record.id, error = %format!("{e:#}"), "stopping a call's target run failed; the refresh loop asks again");
-            crate::calls::store::owe_cancel(ctx.db.pool(), &record.id, true).await
-        }
-        Err(e) => {
-            tracing::warn!(call = %record.id, error = %e.note(), "a call's target run cannot be stopped");
-            Ok(())
-        }
-    }
-}
-
-pub(crate) async fn cancel_one(
-    backends: &Backends,
-    ctx: &CallCtx,
-    record: CallRecord,
-    note: &str,
-) -> anyhow::Result<CallRecord> {
-    if record.status.ended() {
-        return Ok(record);
-    }
-    stop_target(backends, ctx, &record).await?;
-    crate::calls::store::settle(
-        ctx.db.pool(),
-        &record.id,
-        &Outcome::cancelled(note),
-        &record.progress,
-    )
-    .await?;
-    reread(ctx, record).await
-}
-
-pub(crate) async fn cancel_for_launch(
-    db: &crate::client::Db,
-    cfg: &crate::config::ControllerCfg,
-    key: &str,
-) -> anyhow::Result<usize> {
-    let backends = Backends::following(cfg);
-    let ctx = CallCtx::following(db.clone(), cfg)?;
-    let open = crate::calls::store::open_for_launch(db.pool(), key).await?;
-    let count = open.len();
-    let mut failed = Vec::new();
-    for record in open {
-        let id = record.id.clone();
-        if let Err(e) = cancel_one(&backends, &ctx, record, "cancelled with its calling run").await
-        {
-            tracing::warn!(call = %id, error = %format!("{e:#}"), "cancelling a call with its launch failed");
-            failed.push(format!("{id}: {e:#}"));
-        }
-    }
-    match failed.is_empty() {
-        true => Ok(count),
-        false => Err(CancelsFailed { count, failed }.into()),
-    }
-}
-
-/// Some of a launch's calls could not be cancelled; the rest were.
-#[derive(Debug, thiserror::Error)]
-#[error("cancelling {} of {count} calls failed: {}", failed.len(), failed.join("; "))]
-pub(crate) struct CancelsFailed {
-    count: usize,
-    failed: Vec<String>,
-}
-
 async fn result_file(
     Extension(grant): Extension<Grant>,
     State(state): State<ApiState>,
@@ -697,7 +618,7 @@ async fn input_file(
 impl Backends {
     pub(crate) fn new(state: &crate::api::state::ApiState) -> Self {
         Backends::with_playbook(
-            crate::calls::playbook::PlaybookBackend::new(Some(state.clone())),
+            crate::calls::playbook::PlaybookBackend::new(Some(std::sync::Arc::new(state.clone()))),
             std::sync::Arc::new(crate::calls::ExternalBackends::for_state(state)),
         )
     }
@@ -735,6 +656,7 @@ impl crate::calls::ExternalBackends {
 mod tests {
     use crate::api::state::ApiState;
     use crate::calls::api::*;
+
     use crate::client::Db;
     use axum::body::Body;
     use axum::http::Request;
@@ -892,10 +814,10 @@ mod tests {
         .await;
         let wren = caller(pool, "wren").await;
         let mut caller = files(CALLER_MANIFEST, CALLER_WORKFLOW);
-        crate::calls::locking::into_files(
+        crate::calls::api::locking::into_files(
             &Backends::new(state),
             &ctx(state),
-            &crate::calls::locking::Locking {
+            &crate::calls::api::locking::Locking {
                 state,
                 caller: &wren,
                 draft_pack: true,
@@ -1247,7 +1169,7 @@ mod tests {
             "the cancelled call's target launch is cancelled"
         );
 
-        let listed = crate::calls::reader::call_progress(
+        let listed = crate::calls::api::reader::call_progress(
             State(state.clone()),
             caller(&pool, "wren").await,
             Path("caller-run".to_string()),
@@ -1283,7 +1205,7 @@ mod tests {
         let state = state(pool.clone());
         let backends = Backends::new(&state);
         let wren = caller(&pool, "wren").await;
-        let locking = |draft_pack| crate::calls::locking::Locking {
+        let locking = |draft_pack| crate::calls::api::locking::Locking {
             state: &state,
             caller: &wren,
             draft_pack,
@@ -1296,7 +1218,7 @@ mod tests {
         })
         .expect("declared");
         let refused =
-            crate::calls::locking::write(&backends, &ctx(&state), &missing, &locking(true))
+            crate::calls::api::locking::write(&backends, &ctx(&state), &missing, &locking(true))
                 .await
                 .expect_err("unresolvable");
         assert!(refused.starts_with("call target gone"), "{refused}");
@@ -1308,14 +1230,16 @@ mod tests {
                 .or_else(|| (path == "workflow.star").then(|| "load(\"@crucible//calls\", \"playbook\")\ntarget = playbook(\"draft:target\")\n".to_string()))
         })
         .expect("declared");
-        let refused = crate::calls::locking::write(&backends, &ctx(&state), &head, &locking(false))
-            .await
-            .expect_err("a registered pack may not pin a draft head");
+        let refused =
+            crate::calls::api::locking::write(&backends, &ctx(&state), &head, &locking(false))
+                .await
+                .expect_err("a registered pack may not pin a draft head");
         assert!(refused.contains("only a draft pack"), "{refused}");
-        let lock = crate::calls::locking::write(&backends, &ctx(&state), &head, &locking(true))
-            .await
-            .expect("a draft pack may")
-            .expect("declared calls lock");
+        let lock =
+            crate::calls::api::locking::write(&backends, &ctx(&state), &head, &locking(true))
+                .await
+                .expect("a draft pack may")
+                .expect("declared calls lock");
         let locked = &lock.calls[&alias()];
         assert_eq!(
             locked.pin,
@@ -1339,7 +1263,7 @@ mod tests {
         })
         .expect("declared");
         let refused =
-            crate::calls::locking::write(&backends, &ctx(&state), &github, &locking(true))
+            crate::calls::api::locking::write(&backends, &ctx(&state), &github, &locking(true))
                 .await
                 .expect_err("no token source");
         assert!(
@@ -1760,11 +1684,11 @@ mod tests {
             _ => None,
         })
         .expect("declared");
-        crate::calls::locking::write(
+        crate::calls::api::locking::write(
             backends,
             &ctx(state),
             &declared,
-            &crate::calls::locking::Locking {
+            &crate::calls::api::locking::Locking {
                 state,
                 caller: who,
                 draft_pack: true,
@@ -1812,10 +1736,10 @@ mod tests {
                 calling("loop-a")
             ),
         );
-        crate::calls::locking::into_files(
+        crate::calls::api::locking::into_files(
             &backends,
             &ctx(&state),
-            &crate::calls::locking::Locking {
+            &crate::calls::api::locking::Locking {
                 state: &state,
                 caller: wren,
                 draft_pack: true,

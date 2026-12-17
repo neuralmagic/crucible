@@ -73,12 +73,15 @@ fn pod_annotation<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
 #[async_trait::async_trait]
 impl PodDispatcher for FakePodDispatcher {
     async fn create(&self, _cluster: &str, _namespace: &str, mut pod: Pod) -> Result<Pod> {
-        let run_id = pod_annotation(&pod, crucible_controller::daemon::RUN_ID_ANNOTATION)
+        let run_id = pod_annotation(&pod, crucible_controller::runs::workpod::RUN_ID_ANNOTATION)
             .expect("stamped run-id annotation")
             .to_string();
-        let issue_key = pod_annotation(&pod, crucible_controller::daemon::ISSUE_KEY_ANNOTATION)
-            .expect("stamped issue-key annotation")
-            .to_string();
+        let issue_key = pod_annotation(
+            &pod,
+            crucible_controller::runs::workpod::ISSUE_KEY_ANNOTATION,
+        )
+        .expect("stamped issue-key annotation")
+        .to_string();
         if !self.held {
             crucible_controller::runs::blob_store::put_run_session(
                 &crucible_controller::runs::blob_store::BlobStore::new(self.pool.clone()),

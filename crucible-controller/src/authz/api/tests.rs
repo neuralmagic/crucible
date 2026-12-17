@@ -1567,7 +1567,7 @@ async fn signed_in(pool: &PgPool, sub: &str, login: &str, groups: &[&str]) {
 async fn a_view_as_snapshot_is_the_targets_last_stamped_sign_in(pool: PgPool) {
     signed_in(&pool, "sub-reed", "reed", &["neuralmagic:nm_mlr"]).await;
 
-    let view = crate::authz::impersonation::snapshot(&pool, "root", "  Reed ")
+    let view = crate::authz::api::impersonation::snapshot(&pool, "root", "  Reed ")
         .await
         .expect("a signed-in user");
     assert_eq!(view.login, "reed");
@@ -1576,11 +1576,11 @@ async fn a_view_as_snapshot_is_the_targets_last_stamped_sign_in(pool: PgPool) {
     assert!(view.groups_at.is_some());
     assert_eq!(view.by, "root");
 
-    let refused = crate::authz::impersonation::snapshot(&pool, "root", "ghost")
+    let refused = crate::authz::api::impersonation::snapshot(&pool, "root", "ghost")
         .await
         .expect_err("never signed in");
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
-    let refused = crate::authz::impersonation::snapshot(&pool, "root", "root")
+    let refused = crate::authz::api::impersonation::snapshot(&pool, "root", "root")
         .await
         .expect_err("own login");
     assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);

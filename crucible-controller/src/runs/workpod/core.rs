@@ -95,7 +95,7 @@ pub(crate) fn apply_managed_meta(pod: &mut Pod, issue_key: &str, owner: Option<O
         .labels
         .get_or_insert_with(Default::default)
         .insert(
-            crate::daemon::ISSUE_KEY_LABEL.to_string(),
+            crate::runs::workpod::ISSUE_KEY_LABEL.to_string(),
             crate::runs::engine::issue_key_label_value(issue_key),
         );
 }
@@ -110,10 +110,10 @@ pub(crate) fn stamp_managed_meta(
     meta.annotations
         .get_or_insert_with(Default::default)
         .insert(
-            crate::daemon::ISSUE_KEY_ANNOTATION.to_string(),
+            crate::runs::workpod::ISSUE_KEY_ANNOTATION.to_string(),
             issue_key.to_string(),
         );
-    if let Some((k, v)) = crate::daemon::MANAGED_BY_SELECTOR.split_once('=') {
+    if let Some((k, v)) = crucible_contract::MANAGED_BY_SELECTOR.split_once('=') {
         meta.labels
             .get_or_insert_with(Default::default)
             .insert(k.to_string(), v.to_string());

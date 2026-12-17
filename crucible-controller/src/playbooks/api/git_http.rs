@@ -4,12 +4,13 @@
 //! human/dev guard, enforces draft `Read` / `Write` ownership via `authz::owner::decide_row`, and
 //! delegates the Git Smart HTTP wire protocol to `draft_git` (`git --stateless-rpc`).
 
-use crate::api::state::{ApiError, ApiState};
+use crate::api::state::ApiState;
 use crate::authz::Caller;
 use crate::authz::action::{ResourceType, Verb};
 use crate::identity::auth::{HumanOrKeyGuard, KeyGuard, require_api_key, require_auth_or_api_key};
 use crate::playbooks::draft_git;
 use crate::playbooks::drafts::{DraftError, MAX_DRAFT_SAVE_BYTES};
+use crate::response::ApiError;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};

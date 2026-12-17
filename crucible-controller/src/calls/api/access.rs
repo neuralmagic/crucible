@@ -106,7 +106,7 @@ pub(crate) async fn may_read_target(
 
 #[cfg(test)]
 mod tests {
-    use crate::calls::access::*;
+    use crate::calls::api::access::*;
     use crucible_contract::calls::{NodeDetail, NodeLink, NodeStatus, ProgressEdge};
 
     #[test]

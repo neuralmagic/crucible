@@ -1,11 +1,10 @@
 //! The MCP clients a person has approved through people OAuth, and signing one or all of them out.
 
 use crate::agent_auth::people::clients::ClientId;
-use crate::api::dto::bad_request;
-use crate::api::dto::not_found;
-use crate::api::state::{ApiResult, ApiState, ErrorBody, Json};
+use crate::api::state::ApiState;
 use crate::identity::api::cluster_identities::{no_subject, not_from_a_key};
 use crate::identity::auth::{AuthPath, Subject};
+use crate::response::{ApiResult, ErrorBody, Json, bad_request, not_found};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};

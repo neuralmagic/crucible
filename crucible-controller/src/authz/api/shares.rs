@@ -4,16 +4,18 @@
 
 #![allow(clippy::disallowed_macros)]
 
-use crate::api::dto::*;
 use crate::api::state::*;
 use crate::authz::Caller;
 use crate::authz::action::{Action, Verb};
+use crate::authz::api::transfer::{
+    MODEL_PROVIDERS, Owned, PACK_IMPORTS, PLAYBOOK_DRAFTS, PLAYBOOKS,
+};
 use crate::authz::decision::{Resource, ShareRole};
 use crate::authz::granted::{attach, confers, expired};
 use crate::authz::model::Principal;
 use crate::authz::owner::may;
 use crate::authz::store::{self, AuditEvent, ShareRow};
-use crate::authz::transfer::{MODEL_PROVIDERS, Owned, PACK_IMPORTS, PLAYBOOK_DRAFTS, PLAYBOOKS};
+use crate::response::{ApiError, ErrorBody, Json, not_found, unprocessable};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -63,7 +65,7 @@ async fn resource_of(
     owned: Owned,
     id: &str,
 ) -> Result<Resource, Response> {
-    let owner = crate::authz::transfer::owner_of(state.db.pool(), owned, id)
+    let owner = crate::authz::api::transfer::owner_of(state.db.pool(), owned, id)
         .await
         .map_err(|e| ApiError::from(e).into_response())?
         .ok_or_else(|| not_found(format!("no {} {id:?}", owned.rtype.as_str())))?;

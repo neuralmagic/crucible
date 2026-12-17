@@ -1,5 +1,7 @@
-use crate::api::dto::*;
 use crate::dto::dto;
+use crate::response::{
+    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, invalid_fields, not_found,
+};
 
 use crate::api::state::*;
 
@@ -158,8 +160,8 @@ pub struct TrackersDto {
 
 const PREVIEW_SAMPLE: usize = 25;
 
-fn field_error(field: &str, message: impl Into<String>) -> crate::playbooks::registry::FieldError {
-    crate::playbooks::registry::FieldError {
+fn field_error(field: &str, message: impl Into<String>) -> crate::response::FieldError {
+    crate::response::FieldError {
         field: field.to_string(),
         message: message.into(),
     }
@@ -201,7 +203,7 @@ fn check_since(since: Option<&str>) -> Result<Option<String>, Response> {
 fn schema_without_key(
     schema: &serde_json::Value,
     key_param: &str,
-) -> Result<serde_json::Value, crate::playbooks::registry::FieldError> {
+) -> Result<serde_json::Value, crate::response::FieldError> {
     let declared = schema
         .pointer(&format!("/properties/{key_param}"))
         .and_then(|p| p.get("type"))

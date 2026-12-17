@@ -53,6 +53,17 @@ pub(crate) async fn issue_dispatch_cluster(
     Ok(cfg.dispatch_cluster.clone())
 }
 
+/// The label the launch path sets on every loop pod it renders, mapping a pod back to
+/// the issue key that spawned it. Recorded here as the source of truth for the launch path to
+/// consume.
+pub(crate) const ISSUE_KEY_LABEL: &str = "crucible.dev/issue-key";
+/// The exact issue key (`owner/repo#N`, verbatim) — annotation because label values can't hold
+/// `/` or `#`. The launch path stamps both; the watch reads this one.
+pub const ISSUE_KEY_ANNOTATION: &str = "crucible.dev/issue-key";
+/// The controller-minted run id a loop-run pod carries (`crate::runs::workpod::stamp_run_pod` stamps it),
+/// mapping the pod back to its `runs` row + stored session. Distinct from the work-pod name.
+pub const RUN_ID_ANNOTATION: &str = "crucible.dev/run-id";
+
 pub(crate) use core::*;
 pub(crate) use markers::*;
 pub(crate) use run::run_inputs;

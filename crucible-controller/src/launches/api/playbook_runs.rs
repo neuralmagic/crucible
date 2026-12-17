@@ -1,5 +1,7 @@
-use crate::api::dto::*;
 use crate::dto::dto;
+use crate::response::{
+    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, invalid_fields, not_found,
+};
 
 use crate::api::state::*;
 
@@ -586,14 +588,14 @@ pub(crate) async fn create_one_shot(
     let fire_at = match crate::launches::one_shots::normalize_fire_at(&body.fire_at) {
         Ok(t) => t,
         Err(message) => {
-            return invalid_fields(vec![crate::playbooks::registry::FieldError {
+            return invalid_fields(vec![crate::response::FieldError {
                 field: "fire_at".to_string(),
                 message,
             }]);
         }
     };
     if fire_at <= crate::clock::now_rfc3339() {
-        return invalid_fields(vec![crate::playbooks::registry::FieldError {
+        return invalid_fields(vec![crate::response::FieldError {
             field: "fire_at".to_string(),
             message: format!("fire_at {fire_at} is in the past; launch it now instead"),
         }]);

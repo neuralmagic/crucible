@@ -42,6 +42,7 @@ pub mod metrics;
 pub mod model;
 mod oidc_mirror;
 pub mod playbooks;
+pub mod response;
 pub mod runs;
 pub mod secrets;
 pub mod signing;
@@ -114,7 +115,7 @@ pub(crate) fn human_router(
         scratch_dir: state.scratch_dir.clone(),
         guard: both.clone(),
     });
-    let decisions = decisions::run_routes(state.db.clone());
+    let decisions = decisions::api::run_routes(state.db.clone());
     let queue = runs::queue::api::run_routes(state.db.clone());
     let calls = calls::api::run_routes(state.clone());
     let draft_git = playbooks::api::git_http::router(state.clone(), both.clone());

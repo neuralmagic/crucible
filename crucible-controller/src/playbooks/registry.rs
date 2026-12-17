@@ -16,6 +16,7 @@
 
 use crate::playbooks::pack_trees::PACK_COLS;
 use crate::playbooks::packs::{Deliverable, MaterializedPack};
+use crate::response::FieldError;
 use anyhow::{Context, Result};
 use crucible::manifest::launch::{CHOICES_REFRESH, is_refresh};
 use crucible::manifest::variant::VariantName;
@@ -1323,15 +1324,6 @@ pub async fn rederive_stale(pool: &PgPool) -> Result<usize> {
 }
 
 // --- launch-time validation ---------------------------------------------------
-
-/// One rejected param value, addressed by the form field the launcher typed it into. The launch
-/// endpoint answers 422 with a list of these; the SPA form pins them to their inputs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
-pub struct FieldError {
-    /// The param name, or empty when the schema rejected the object as a whole.
-    pub field: String,
-    pub message: String,
-}
 
 /// Validate a launcher's values against a pack's stored params schema. The schema is the pack's
 /// declaration, extracted at registration; this is the enforcement the SPA form is only a

@@ -329,7 +329,7 @@ pub fn preflight_pack(
 /// that satisfies everything), more preferred predicates first within that.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct RankedImage {
-    pub image: crate::images::api::CatalogImageDto,
+    pub image: crate::images::model::CatalogImageDto,
     /// Predicates the image provides beyond what the pack requires.
     pub surplus: usize,
     /// `[agent.prefers]` predicates the image satisfies.
@@ -341,7 +341,7 @@ pub struct RankedImage {
 /// One image the requirements exclude, with the predicates that excluded it.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct ExcludedImage {
-    pub image: crate::images::api::CatalogImageDto,
+    pub image: crate::images::model::CatalogImageDto,
     pub unsatisfied: Vec<Unsatisfied>,
 }
 
@@ -351,7 +351,7 @@ pub struct ExcludedImage {
 pub struct RankedCatalog {
     pub compatible: Vec<RankedImage>,
     pub excluded: Vec<ExcludedImage>,
-    pub unverified: Vec<crate::images::api::CatalogImageDto>,
+    pub unverified: Vec<crate::images::model::CatalogImageDto>,
 }
 
 const PROMOTED_TAG: &str = "latest";

@@ -1,5 +1,9 @@
 use crate::api::dto::*;
 use crate::dto::dto;
+use crate::response::{
+    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, forbidden, invalid_fields,
+    not_found, unavailable, unprocessable,
+};
 
 use crate::api::state::*;
 
@@ -1173,10 +1177,10 @@ pub(crate) async fn save_playbook_draft(
     };
     let mut files = body.files;
     let backends = crate::calls::api::backends(&state);
-    if let Err(refusal) = crate::calls::locking::into_files(
+    if let Err(refusal) = crate::calls::api::locking::into_files(
         &backends,
         &crate::calls::api::ctx(&state),
-        &crate::calls::locking::Locking {
+        &crate::calls::api::locking::Locking {
             state: &state,
             caller: &caller,
             draft_pack: true,
@@ -1601,7 +1605,7 @@ pub(crate) async fn launch_playbook_draft(
     }
     let version = latest.version;
     let Some(head) = DraftHead::compiled(draft, latest) else {
-        return invalid_fields(vec![crate::playbooks::registry::FieldError {
+        return invalid_fields(vec![crate::response::FieldError {
             field: String::new(),
             message: format!(
                 "version {version} of draft {id} did not compile, so there is no form to launch it with"
@@ -1700,7 +1704,7 @@ pub(crate) async fn launch_playbook_draft(
                 Ok(Some(extraction)) => extraction,
                 Ok(None) => return not_found(format!("no draft {id:?}")),
                 Err(crate::playbooks::drafts::DraftError::Invalid(message)) => {
-                    return invalid_fields(vec![crate::playbooks::registry::FieldError {
+                    return invalid_fields(vec![crate::response::FieldError {
                         field: String::new(),
                         message,
                     }]);
@@ -1713,7 +1717,7 @@ pub(crate) async fn launch_playbook_draft(
                 Ok(Some(extraction)) => extraction,
                 Ok(None) => return not_found(format!("no draft {id:?}")),
                 Err(crate::playbooks::drafts::DraftError::Invalid(message)) => {
-                    return invalid_fields(vec![crate::playbooks::registry::FieldError {
+                    return invalid_fields(vec![crate::response::FieldError {
                         field: String::new(),
                         message,
                     }]);

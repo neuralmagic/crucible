@@ -10,6 +10,8 @@ use crate::client::Db;
 use crate::daemon::queue::{BoxFuture, DueSource, Pass, WorkQueue};
 use crucible_contract::calls::{CallStatus, NodeStatus};
 
+pub(crate) const DISPATCH_LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 const PASS_LIMIT: i64 = 64;
 const POLL_CONCURRENCY: usize = 8;
 const MAX_CANCEL_ATTEMPTS: u32 = 12;
@@ -67,7 +69,7 @@ pub(crate) async fn refresh_due(
 
     let stamp = crate::clock::stamp(now);
     let cutoff = now.checked_sub(jiff::SignedDuration::try_from(
-        crate::calls::api::DISPATCH_LOST_AFTER,
+        crate::calls::refresh::DISPATCH_LOST_AFTER,
     )?)?;
     if let Err(e) = crate::calls::store::settle_stale_claims(
         ctx.db.pool(),
@@ -82,7 +84,7 @@ pub(crate) async fn refresh_due(
         Ok(orphans) => {
             for orphan in orphans {
                 let id = orphan.id.clone();
-                if let Err(e) = crate::calls::api::cancel_one(
+                if let Err(e) = crate::calls::cancel::cancel_one(
                     backends,
                     ctx,
                     orphan,
@@ -202,7 +204,7 @@ pub(crate) async fn refresh(
                 &record.progress,
             )
             .await?;
-            return crate::calls::api::reread(ctx, record).await;
+            return crate::calls::cancel::reread(ctx, record).await;
         }
     };
     match backend.poll(ctx, &record).await {
@@ -255,7 +257,7 @@ pub(crate) async fn refresh(
             crate::calls::store::poll_at(pool, &record.id, &crate::clock::stamp(next)).await?;
         }
         Err(refused) => {
-            crate::calls::api::stop_target(backends, ctx, &record).await?;
+            crate::calls::cancel::stop_target(backends, ctx, &record).await?;
             crate::calls::store::settle(
                 pool,
                 &record.id,
@@ -265,7 +267,7 @@ pub(crate) async fn refresh(
             .await?;
         }
     }
-    crate::calls::api::reread(ctx, record).await
+    crate::calls::cancel::reread(ctx, record).await
 }
 
 #[cfg(test)]
@@ -574,7 +576,7 @@ mod tests {
         run(&pool, "caller", "playbook:caller:1", "running").await;
         let in_flight = claim(&pool, "caller", 1, &playbook()).await;
         assert_eq!(
-            crate::calls::api::cancel_for_launch(&db, &cfg, "playbook:caller:1")
+            crate::calls::cancel::cancel_for_launch(&db, &cfg, "playbook:caller:1")
                 .await
                 .expect("cancel"),
             1,

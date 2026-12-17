@@ -30,7 +30,7 @@ async fn metrics_handler(
         )
             .into_response(),
         Err(e) => {
-            crate::api::state::ApiError::Internal(e.context("gathering metrics")).into_response()
+            crate::response::ApiError::Internal(e.context("gathering metrics")).into_response()
         }
     }
 }

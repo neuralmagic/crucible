@@ -8,17 +8,15 @@
 //!   refresh loop (every few seconds) ──▶ TargetBackend::poll / cancel ──▶ row
 //! ```
 
-pub(crate) mod access;
 pub(crate) mod api;
+pub(crate) mod cancel;
 pub(crate) mod compile;
 pub(crate) mod credential;
 mod github;
 mod gitlab;
 pub(crate) mod lock;
-pub(crate) mod locking;
 mod playbook;
 mod progress;
-pub(crate) mod reader;
 pub(crate) mod refresh;
 pub(crate) mod store;
 pub(crate) mod tekton;

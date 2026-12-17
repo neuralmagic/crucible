@@ -6,23 +6,17 @@
 
 pub mod action;
 pub(crate) mod api;
-pub mod bindings;
 pub mod bootstrap;
 pub mod decision;
-pub mod explain;
 pub mod firing;
 pub mod granted;
 pub mod guard;
-pub mod impersonation;
 pub mod model;
 pub mod owner;
 pub mod policy;
 pub mod resolve;
-pub mod shares;
 pub mod store;
-pub mod transfer;
 
-use crate::api::state::ApiState;
 use crate::authz::action::Action;
 use crate::authz::decision::Subject;
 use crate::authz::model::{Membership, Principal, Principals, TeamRole, TeamSlug};
@@ -64,7 +58,7 @@ pub enum ActAsRefusal {
 
 impl IntoResponse for ActAsRefusal {
     fn into_response(self) -> Response {
-        let mut response = crate::api::state::ApiError::Forbidden(self.to_string()).into_response();
+        let mut response = crate::response::ApiError::Forbidden(self.to_string()).into_response();
         response.headers_mut().insert(
             ACT_AS_HEADER,
             axum::http::HeaderValue::from_static("refused"),
@@ -222,13 +216,17 @@ impl Caller {
     }
 }
 
-impl FromRequestParts<ApiState> for Caller {
+/// What the policy decisions and the caller extractors read from the served app's state.
+pub trait AuthzState: Send + Sync {
+    fn db(&self) -> &crate::client::Db;
+    fn policy(&self) -> &crate::authz::policy::ActivePolicy;
+    fn roles(&self) -> &crate::identity::auth::Roles;
+}
+
+impl<S: AuthzState> FromRequestParts<S> for Caller {
     type Rejection = Response;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &ApiState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         if let Some(caller) = parts.extensions.get::<Caller>() {
             return Ok(caller.clone());
         }
@@ -237,14 +235,14 @@ impl FromRequestParts<ApiState> for Caller {
         let Ok(groups) = crate::identity::auth::Groups::from_request_parts(parts, state).await;
         let Ok(path) = AuthPath::from_request_parts(parts, state).await;
         let caller = resolve_caller(
-            state.db.pool(),
-            &state.roles,
+            state.db().pool(),
+            state.roles(),
             identity.as_deref(),
             &groups.0,
             path,
         )
         .await
-        .map_err(|e| crate::api::state::ApiError::from(e).into_response())?;
+        .map_err(|e| crate::response::ApiError::from(e).into_response())?;
         let asked = parts
             .headers
             .get(ACT_AS_HEADER)

@@ -1,5 +1,7 @@
-use crate::api::dto::*;
 use crate::dto::dto;
+use crate::response::{
+    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, conflict, invalid_fields, not_found,
+};
 
 use crate::api::state::*;
 
@@ -242,7 +244,7 @@ async fn authorize_schedule(
         })
         .transpose()
         .map_err(|(field, message)| {
-            invalid_fields(vec![crate::playbooks::registry::FieldError {
+            invalid_fields(vec![crate::response::FieldError {
                 field: field.to_string(),
                 message,
             }])
@@ -259,12 +261,10 @@ async fn authorize_schedule(
         ),
         "draft_head" => LaunchPack::Draft(draft_head(state, &body.playbook).await?),
         _ => {
-            return Err(invalid_fields(vec![
-                crate::playbooks::registry::FieldError {
-                    field: "target_kind".to_string(),
-                    message: "must be adopted or draft_head".to_string(),
-                },
-            ]));
+            return Err(invalid_fields(vec![crate::response::FieldError {
+                field: "target_kind".to_string(),
+                message: "must be adopted or draft_head".to_string(),
+            }]));
         }
     };
     let authorized = admit(
@@ -288,12 +288,10 @@ async fn draft_head(state: &ApiState, id: &str) -> Result<DraftHead, Response> {
         .as_ref()
         .is_some_and(|store| store.effective().allow_draft_head_schedules);
     if !allowed {
-        return Err(invalid_fields(vec![
-            crate::playbooks::registry::FieldError {
-                field: "target_kind".to_string(),
-                message: "draft-head schedules are disabled by administrator policy".to_string(),
-            },
-        ]));
+        return Err(invalid_fields(vec![crate::response::FieldError {
+            field: "target_kind".to_string(),
+            message: "draft-head schedules are disabled by administrator policy".to_string(),
+        }]));
     }
     let draft = match crate::playbooks::drafts::get(state.db.pool(), id).await {
         Ok(Some(d)) if d.retired_at.is_none() => d,
@@ -308,7 +306,7 @@ async fn draft_head(state: &ApiState, id: &str) -> Result<DraftHead, Response> {
     };
     let version = latest.version;
     DraftHead::compiled(draft, latest).ok_or_else(|| {
-        invalid_fields(vec![crate::playbooks::registry::FieldError {
+        invalid_fields(vec![crate::response::FieldError {
             field: "playbook".to_string(),
             message: format!("draft version {version} did not compile"),
         }])
@@ -845,7 +843,7 @@ pub(crate) async fn test_fire_schedule(
         return conflict("draft-head schedules are disabled by administrator policy");
     }
     let refused = |message: String| {
-        invalid_fields(vec![crate::playbooks::registry::FieldError {
+        invalid_fields(vec![crate::response::FieldError {
             field: "cursor".to_string(),
             message,
         }])

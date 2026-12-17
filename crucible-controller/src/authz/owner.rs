@@ -1,12 +1,13 @@
 //! Owner selection on a creation surface (RFC-0003 C-OWNERSHIP) and the decision a handler takes
 //! on a resource it resolved.
 
-use crate::api::state::{ApiError, ApiResult, ApiState};
+use crate::authz::AuthzState;
 use crate::authz::Caller;
 use crate::authz::action::{Action, ResourceType, Verb};
 use crate::authz::decision::{Decision, Resource};
 use crate::authz::model::Principal;
 use crate::authz::store;
+use crate::response::{ApiError, ApiResult};
 use axum::response::{IntoResponse, Response};
 
 /// Why a requested owner was refused.
@@ -115,7 +116,7 @@ impl IntoResponse for Denied {
 /// mutation is written to the audit trail before it is answered, and a trail that cannot be
 /// written fails the request (RFC-0003 C-AUDIT).
 pub async fn decide(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     action: Action,
     resource: &Resource,
@@ -123,7 +124,7 @@ pub async fn decide(
     let now = jiff::Timestamp::now().as_second();
     let decision = match caller.subject() {
         Some(subject) => state
-            .policy
+            .policy()
             .current()
             .authorize(&subject, action, resource, now),
         None => Decision {
@@ -139,7 +140,7 @@ pub async fn decide(
         let event = caller.audit_event(action, resource.id.clone(), false, decision.reason());
         let now = crate::clock::now_rfc3339();
         let written = async {
-            let mut conn = state.db.pool().acquire().await?;
+            let mut conn = state.db().pool().acquire().await?;
             store::audit(&mut conn, &event, &now).await
         }
         .await;
@@ -156,7 +157,7 @@ pub async fn decide(
 
 /// `create` on a root resource, decided against the intended owner.
 pub async fn decide_create(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     rtype: ResourceType,
     owner: &Principal,
@@ -177,7 +178,7 @@ pub async fn decide_create(
 /// The owner a creation asks for, resolved against the principals the caller acts as and decided
 /// as `create` on `rtype` against that owner.
 pub async fn owner_for_create(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     asked: Option<&str>,
     rtype: ResourceType,
@@ -214,13 +215,13 @@ impl IntoResponse for Refused {
 /// caller without `read` gets the not-found answer whatever the verb; one with `read` gets the
 /// structured denial when `verb` is refused.
 pub async fn decide_on(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     resource: &Resource,
     verb: Verb,
 ) -> Result<Decision, Refused> {
     let shared =
-        crate::authz::granted::attach(state.db.pool(), &caller.principals, resource.clone())
+        crate::authz::granted::attach(state.db().pool(), &caller.principals, resource.clone())
             .await
             .map_err(|e| Refused::Denied(Denied::Unrecorded(e)))?;
     let resource = &shared;
@@ -259,12 +260,17 @@ pub async fn decide_on(
 
 /// The decision on `verb` without its audit row: what a list or an eligible-set derivation asks
 /// per item. A refusal that answers a request goes through [`decide`] instead.
-pub fn may(state: &ApiState, caller: &Caller, verb: Verb, resource: &Resource) -> bool {
+pub fn may(state: &impl AuthzState, caller: &Caller, verb: Verb, resource: &Resource) -> bool {
     decision(state, caller, verb, resource).allowed
 }
 
 /// The active policy set's decision on `verb`, with the rules that made it, and no audit row.
-pub fn decision(state: &ApiState, caller: &Caller, verb: Verb, resource: &Resource) -> Decision {
+pub fn decision(
+    state: &impl AuthzState,
+    caller: &Caller,
+    verb: Verb,
+    resource: &Resource,
+) -> Decision {
     let Some(subject) = caller.subject() else {
         return Decision::denied("no-principal");
     };
@@ -274,14 +280,14 @@ pub fn decision(state: &ApiState, caller: &Caller, verb: Verb, resource: &Resour
     };
     let now = jiff::Timestamp::now().as_second();
     state
-        .policy
+        .policy()
         .current()
         .authorize(&subject, action, resource, now)
 }
 
 /// The verbs `caller` may perform on `resource`, in vocabulary order, without audit rows: what a
 /// page enables its controls from. `resource` carries the share the caller holds on it.
-pub fn actions(state: &ApiState, caller: &Caller, resource: &Resource) -> Vec<Verb> {
+pub fn actions(state: &impl AuthzState, caller: &Caller, resource: &Resource) -> Vec<Verb> {
     resource
         .rtype
         .verbs()
@@ -292,18 +298,18 @@ pub fn actions(state: &ApiState, caller: &Caller, resource: &Resource) -> Vec<Ve
 
 /// [`actions`] on one resource, with the caller's share on it looked up first.
 pub async fn actions_on(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     resource: Resource,
 ) -> anyhow::Result<Vec<Verb>> {
     let resource =
-        crate::authz::granted::attach(state.db.pool(), &caller.principals, resource).await?;
+        crate::authz::granted::attach(state.db().pool(), &caller.principals, resource).await?;
     Ok(actions(state, caller, &resource))
 }
 
 /// The rows `caller` may read, each with the verbs they may perform on it.
 pub async fn readable_with_actions<T>(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     rtype: ResourceType,
     rows: Vec<T>,
@@ -330,7 +336,7 @@ pub async fn readable_with_actions<T>(
 /// `rows` narrowed to the ones the caller may read, in their order (RFC-0003 C-READ-SCOPING),
 /// shares included. A withheld row is not audited and the withheld count is not reported anywhere.
 pub async fn readable<T>(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     rtype: ResourceType,
     rows: Vec<T>,
@@ -345,14 +351,15 @@ pub async fn readable<T>(
 }
 
 async fn decided<T>(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     rtype: ResourceType,
     rows: Vec<T>,
     resource: impl Fn(&T) -> Resource,
     verbs: &[Verb],
 ) -> anyhow::Result<(Vec<T>, Vec<Vec<bool>>)> {
-    let mut held = crate::authz::granted::held(state.db.pool(), &caller.principals, rtype).await?;
+    let mut held =
+        crate::authz::granted::held(state.db().pool(), &caller.principals, rtype).await?;
     let resources: Vec<Resource> = rows
         .iter()
         .map(|row| {
@@ -367,7 +374,7 @@ async fn decided<T>(
     };
     let now = jiff::Timestamp::now().as_second();
     let allowed = state
-        .policy
+        .policy()
         .current()
         .authorize_all(&subject, &resources, verbs, now)
         .into_iter()
@@ -379,7 +386,7 @@ async fn decided<T>(
 /// The row a handler looked up by `id`, decided for `verb` against its owner. A missing row and a
 /// row the caller may not read are the same not-found answer.
 pub async fn decide_row<T>(
-    state: &ApiState,
+    state: &impl AuthzState,
     caller: &Caller,
     rtype: ResourceType,
     id: &str,

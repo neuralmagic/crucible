@@ -2,7 +2,12 @@
 //! the audit trail. Every mutation is decided here against the caller's resolved memberships and
 //! audited in the same transaction as its write.
 
-use crate::api::dto::*;
+pub mod bindings;
+pub mod explain;
+pub mod impersonation;
+pub mod shares;
+pub mod transfer;
+
 use crate::api::state::*;
 use crate::authz::action::{Action, ResourceType, Verb};
 use crate::authz::bootstrap::members_json;
@@ -14,6 +19,9 @@ use crate::authz::policy::{self, Engine, SCHEMA_VERSION};
 use crate::authz::store::{self, AuditEvent, MemberRow, OwnedResource, StoreError, TeamRow};
 use crate::authz::{Caller, resolve};
 use crate::dto::dto;
+use crate::response::{
+    ApiError, ApiResult, ErrorBody, Json, conflict, forbidden, not_found, unprocessable,
+};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
