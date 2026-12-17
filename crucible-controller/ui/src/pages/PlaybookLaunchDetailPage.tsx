@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { $api } from '../api/client';
 import { formatError } from '../api/errors';
@@ -43,7 +43,10 @@ import { formatCost } from './runReport';
 import { RerunSection } from './RerunSection';
 import { LaunchWallTime } from './LaunchWallTime';
 import { RunLinks } from './RunLinks';
-import { RunTaskGraph } from './RunTaskGraph';
+
+const RunTaskGraph = lazy(() =>
+  import('./RunTaskGraph').then((module) => ({ default: module.RunTaskGraph })),
+);
 
 type LaunchDetail = components['schemas']['PlaybookLaunchDetailDto'];
 
@@ -182,7 +185,11 @@ function LaunchView({ detail }: { detail: LaunchDetail }) {
 
       <ParamsSection launch={launch} />
 
-      {runId !== null && <RunTaskGraph runId={runId} engineBounds />}
+      {runId !== null && (
+        <Suspense fallback={<LoadingBlock label="Loading task graph" />}>
+          <RunTaskGraph runId={runId} engineBounds />
+        </Suspense>
+      )}
 
       {runId !== null && detail.runs[0]?.status !== 'running' && (
         <RerunSection detail={detail} runId={runId} />

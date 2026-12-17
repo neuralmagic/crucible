@@ -252,7 +252,7 @@ function CostSection({ runId, runCost }: { runId: string; runCost: number | null
   const query = $api.useQuery(
     'get',
     '/api/runs/{run_id}/graph',
-    { params: { path: { run_id: runId } } },
+    { params: { path: { run_id: runId }, query: { include_outputs: false } } },
     { retry: 2 },
   );
   const graph: RunGraph | undefined = query.data;
@@ -501,7 +501,7 @@ function FilesPanel({
   const graph = $api.useQuery(
     'get',
     '/api/runs/{run_id}/graph',
-    { params: { path: { run_id: runId } } },
+    { params: { path: { run_id: runId }, query: { include_outputs: false } } },
     { retry: 2 },
   );
   // A file captured from a task that did not pass is evidence of the failure, and must not read

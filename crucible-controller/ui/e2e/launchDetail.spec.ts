@@ -82,7 +82,7 @@ test.describe('the launch header', () => {
     const results = graph.results.map((r, i) =>
       typeof r === 'object' && r !== null && !Array.isArray(r) ? { ...r, links: i === 0 ? links : [] } : r,
     );
-    await page.route('**/api/runs/RUN-0412/graph', (route: Route) => route.fulfill({ json: { ...graph, results } }));
+    await page.route(/\/api\/runs\/RUN-0412\/graph(?:\?.*)?$/, (route: Route) => route.fulfill({ json: { ...graph, results } }));
     await ready(page, LAUNCH);
 
     const header = page.getByTestId('run-links');

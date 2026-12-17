@@ -606,7 +606,7 @@ test('a nested block keeps each execution output and selects its child without m
     .trim().split('\n').map(parseSessionLine);
   const plan = events.find((event) => event.kind === 'plan_admitted');
   if (plan?.kind !== 'plan_admitted') throw new Error('block fixture must admit a plan');
-  await page.route('**/api/runs/RUN-0412/graph', (route) => route.fulfill({ json: {
+  await page.route(/\/api\/runs\/RUN-0412\/graph(?:\?.*)?$/, (route) => route.fulfill({ json: {
     plan_version: plan.plan_version,
     tasks: plan.tasks.filter((task) => !task.parent),
     nested: plan.tasks.filter((task) => task.parent),

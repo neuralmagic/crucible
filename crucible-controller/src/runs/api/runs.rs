@@ -206,6 +206,29 @@ pub(crate) async fn get_agent_clusters(State(state): State<ApiState>) -> Respons
     Json(clusters).into_response()
 }
 
+/// Query for the run graph: whether to carry each result's emitted output.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct GraphQuery {
+    /// Omitted means full, so a client that predates the summary request keeps its data.
+    include_outputs: Option<bool>,
+}
+
+fn graph_results(
+    results: Vec<crate::runs::model::TaskResult>,
+    include_outputs: bool,
+) -> Vec<TaskResultDto> {
+    results
+        .into_iter()
+        .map(|result| {
+            let mut dto = TaskResultDto::from(result);
+            if !include_outputs {
+                dto.output = None;
+            }
+            dto
+        })
+        .collect()
+}
+
 /// `GET /api/runs/{run_id}/graph` — the run's newest admitted work graph plus every task attempt
 /// folded against it. A 404 covers both an unknown run and a run that never admitted a plan (every
 /// run logged before the work-graph executor existed), which is what lets the SPA hide the panel
@@ -214,7 +237,8 @@ pub(crate) async fn get_agent_clusters(State(state): State<ApiState>) -> Respons
     get,
     path = "/api/runs/{run_id}/graph",
     params(
-        ("run_id" = String, Path, description = "Run identifier")
+        ("run_id" = String, Path, description = "Run identifier"),
+        ("include_outputs" = Option<bool>, Query, description = "Carry each result's emitted output (default true)")
     ),
     responses(
         (status = 200, description = "The admitted task graph and each task's per-iteration results", body = RunGraphDto),
@@ -224,6 +248,7 @@ pub(crate) async fn get_agent_clusters(State(state): State<ApiState>) -> Respons
 pub(crate) async fn get_run_graph(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
+    Query(q): Query<GraphQuery>,
 ) -> ApiResult<Response> {
     let (plan, results, (issue_key, _)) = tokio::try_join!(
         crate::runs::task_results::latest_run_plan(state.db.pool(), &run_id),
@@ -309,7 +334,7 @@ pub(crate) async fn get_run_graph(
         nested,
         shapes,
         loop_stops: loop_stops(session.as_deref()),
-        results: results.into_iter().map(TaskResultDto::from).collect(),
+        results: graph_results(results, q.include_outputs.unwrap_or(true)),
         outputs,
         fanout,
         decisions,
@@ -948,5 +973,26 @@ mod tests {
     fn a_run_with_no_session_reports_no_widths() {
         let tasks = [task("triage", "scan.issues")];
         assert!(mapped_widths(None, &tasks).is_empty());
+    }
+
+    #[test]
+    fn a_graph_summary_drops_the_task_outputs_and_the_full_graph_keeps_them() {
+        let result = crate::runs::model::TaskResult {
+            iter: 0,
+            task: "measure".into(),
+            status: "pass".into(),
+            note: String::new(),
+            cost_usd: None,
+            secs: None,
+            blocked: None,
+            links: Vec::new(),
+            agent: None,
+            repairs: Vec::new(),
+            output: Some(serde_json::json!({"score": 6})),
+        };
+        let full = graph_results(vec![result.clone()], true);
+        let summary = graph_results(vec![result], false);
+        assert_eq!(full[0].output, Some(serde_json::json!({"score": 6})));
+        assert_eq!(summary[0].output, None);
     }
 }

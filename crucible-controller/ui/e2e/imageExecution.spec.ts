@@ -42,12 +42,12 @@ for (const source of ['recorded', 'live']) {
   test(`${source} run graph retains image metadata and keeps its viewport when selected`, async ({ page }) => {
     await stubApi(page);
     if (source === 'recorded') {
-      await page.route('**/api/runs/RUN-0412/graph', (route) => route.fulfill({ json: {
+      await page.route(/\/api\/runs\/RUN-0412\/graph(?:\?.*)?$/, (route) => route.fulfill({ json: {
         plan_version: 1, tasks: [task], results: [{ task: 'build', iter: 0, status: 'fail', note: 'container execution is unsupported', links: [], repairs: [] }],
         outputs: [], fanout: [], decisions: [],
       } }));
     } else {
-      await page.route('**/api/runs/RUN-0412/graph', (route) => route.fulfill({ status: 404, json: { error: 'not ingested yet' } }));
+      await page.route(/\/api\/runs\/RUN-0412\/graph(?:\?.*)?$/, (route) => route.fulfill({ status: 404, json: { error: 'not ingested yet' } }));
       await page.route('**/api/runs/RUN-0412/live', (route) => route.fulfill({ contentType: 'text/event-stream', body:
         `event: session\ndata: ${JSON.stringify({ kind: 'plan_admitted', plan_version: 1, tasks: [task] })}\n\nevent: end\ndata: run-not-running\n\n`,
       }));

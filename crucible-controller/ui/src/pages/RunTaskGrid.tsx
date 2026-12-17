@@ -343,7 +343,7 @@ export function RunTaskGrid({ runId }: { runId: string }) {
   const query = $api.useQuery(
     'get',
     '/api/runs/{run_id}/graph',
-    { params: { path: { run_id: runId } } },
+    { params: { path: { run_id: runId }, query: { include_outputs: false } } },
     // A transient 5xx (a pod mid-rollout) must not blank the section for the session.
     { retry: 2 }
   );

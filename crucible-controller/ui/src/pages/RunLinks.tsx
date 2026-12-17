@@ -8,7 +8,7 @@ export function RunLinks({ runId }: { runId: string }) {
   const query = $api.useQuery(
     'get',
     '/api/runs/{run_id}/graph',
-    { params: { path: { run_id: runId } } },
+    { params: { path: { run_id: runId }, query: { include_outputs: false } } },
     { retry: 2 },
   );
   const graph: RunGraph | undefined = query.data;

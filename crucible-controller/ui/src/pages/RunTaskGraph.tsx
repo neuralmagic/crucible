@@ -31,7 +31,7 @@ export function RunTaskGraph({
   const query = $api.useQuery(
     'get',
     '/api/runs/{run_id}/graph',
-    { params: { path: { run_id: runId } } },
+    { params: { path: { run_id: runId }, query: { include_outputs: false } } },
     { retry: 2 },
   );
   const detail = $api.useQuery('get', '/api/runs/{run_id}', {
@@ -152,7 +152,7 @@ export function RunTaskGraph({
             links={view.links}
             decisions={view.decisions}
           />
-          <ExecutionComparison key={scope ?? 'all'} results={compared} />
+          <ExecutionComparison key={scope ?? 'all'} results={compared} runId={runId} />
         </SectionBody>
       </Section>
       {engineBounds && <EngineDefaults bounds={view.engineDefaults} />}
@@ -160,13 +160,24 @@ export function RunTaskGraph({
   );
 }
 
-function ExecutionComparison({ results }: { results: RunGraph['results'] }) {
+function ExecutionComparison({ results, runId }: { results: RunGraph['results']; runId: string }) {
   const [page, setPage] = useState(0);
+  const [open, setOpen] = useState(false);
+  const full = $api.useQuery(
+    'get',
+    '/api/runs/{run_id}/graph',
+    { params: { path: { run_id: runId }, query: { include_outputs: true } } },
+    { enabled: open },
+  );
+  const outputs = useMemo(
+    () => new Map((full.data?.results ?? []).map((result) => [`${result.task}:${result.iter}`, result.output])),
+    [full.data],
+  );
   const size = 50;
   const last = Math.max(0, Math.ceil(results.length / size) - 1);
   const current = Math.min(page, last);
   return (
-    <details className="mt-3">
+    <details className="mt-3" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary className="cursor-pointer text-data">Compare executions ({results.length})</summary>
       <div className="max-h-96 overflow-auto">
         <table className="w-full text-left font-mono text-data">
@@ -178,7 +189,7 @@ function ExecutionComparison({ results }: { results: RunGraph['results'] }) {
                 <td>{result.status}</td>
                 <td>{typeof result.secs !== 'number' ? '—' : `${result.secs.toFixed(2)}s`}</td>
                 <td>{typeof result.cost_usd !== 'number' ? '—' : `$${result.cost_usd.toFixed(4)}`}</td>
-                <td><pre className="max-w-lg overflow-auto whitespace-pre-wrap">{JSON.stringify(result.output)}</pre></td>
+                <td><pre className="max-w-lg overflow-auto whitespace-pre-wrap">{open && full.data === undefined ? 'loading…' : JSON.stringify(outputs.get(`${result.task}:${result.iter}`))}</pre></td>
               </tr>
             ))}
           </tbody>
