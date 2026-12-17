@@ -258,9 +258,9 @@ fn gh_open_draft_pr(
 }
 
 /// Encode an issue key into a Kubernetes label *value* (alphanumeric plus `-_.`, ≤63 chars, must
-/// start/end alphanumeric) for [`crate::daemon::ISSUE_KEY_LABEL`]: every other char (`/`, `#`, …)
+/// start/end alphanumeric) for [`crate::runs::workpod::ISSUE_KEY_LABEL`]: every other char (`/`, `#`, …)
 /// becomes `-`. `owner/repo#42` → `owner-repo-42`. Deliberately lossy — a human-readable hint
-/// only. The key the watch reads back rides [`crate::daemon::ISSUE_KEY_ANNOTATION`] verbatim
+/// only. The key the watch reads back rides [`crate::runs::workpod::ISSUE_KEY_ANNOTATION`] verbatim
 /// (annotation values are unrestricted, so it round-trips exactly).
 pub(crate) fn issue_key_label_value(key: &str) -> String {
     let mut v: String = key

@@ -2,6 +2,12 @@
 //! the audit trail. Every mutation is decided here against the caller's resolved memberships and
 //! audited in the same transaction as its write.
 
+pub mod bindings;
+pub mod explain;
+pub mod impersonation;
+pub mod shares;
+pub mod transfer;
+
 use crate::api::state::*;
 use crate::authz::action::{Action, ResourceType, Verb};
 use crate::authz::bootstrap::members_json;

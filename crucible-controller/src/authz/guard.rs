@@ -2,8 +2,7 @@
 //! caller's platform team memberships, so a member added through the teams API holds it exactly
 //! like one named in `CONTROLLER_ADMINS` or `CONTROLLER_OPERATORS`.
 
-use crate::api::state::ApiState;
-use crate::authz::Caller;
+use crate::authz::{AuthzState, Caller};
 use crate::identity::auth::Role;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -26,13 +25,10 @@ fn forbidden(caller: &Caller, needs: &str) -> Response {
 /// Admits an owner of the platform administrators team; 403 with a JSON body otherwise.
 pub struct AdminGuard;
 
-impl FromRequestParts<ApiState> for AdminGuard {
+impl<S: AuthzState> FromRequestParts<S> for AdminGuard {
     type Rejection = Response;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &ApiState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let caller = Caller::from_request_parts(parts, state).await?;
         match caller.role() {
             Role::Admin => Ok(AdminGuard),
@@ -44,13 +40,10 @@ impl FromRequestParts<ApiState> for AdminGuard {
 /// Admits a platform operator or administrator; 403 with a JSON body otherwise.
 pub struct OperatorGuard;
 
-impl FromRequestParts<ApiState> for OperatorGuard {
+impl<S: AuthzState> FromRequestParts<S> for OperatorGuard {
     type Rejection = Response;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &ApiState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let caller = Caller::from_request_parts(parts, state).await?;
         match is_operator(&caller) {
             true => Ok(OperatorGuard),

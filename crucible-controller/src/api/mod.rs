@@ -2,8 +2,8 @@
 //! (`crate::issues::api`, `crate::runs::api`, ...); this module mounts them and generates the spec
 //! served at `GET /api/openapi.json`.
 //!
-//! Every matched route, GET included, passes through [`crate::authz::bindings::enforce`], which
-//! looks the method and route template up in [`crate::authz::bindings::BINDINGS`] and answers 403
+//! Every matched route, GET included, passes through [`crate::authz::api::bindings::enforce`], which
+//! looks the method and route template up in [`crate::authz::api::bindings::BINDINGS`] and answers 403
 //! when there is no entry. A `Resolver::Route` binding passes through once found (the handler
 //! decides on the resource it resolves); a `Resolver::Platform` binding takes a policy decision in
 //! the middleware.
@@ -55,9 +55,9 @@ pub(crate) mod tests;
         crate::runs::api::cluster_view::list_clusters,
         crate::runs::api::cluster_view::list_dispatch_targets,
         crate::runs::api::runs::get_run,
-        crate::calls::reader::call_progress,
-        crate::calls::reader::node_log,
-        crate::calls::reader::write_lock,
+        crate::calls::api::reader::call_progress,
+        crate::calls::api::reader::node_log,
+        crate::calls::api::reader::write_lock,
         crate::identity::api::forge::list_forge_accounts,
         crate::identity::api::forge::list_forge_apps,
         crate::identity::api::forge::put_forge_account,
@@ -178,16 +178,16 @@ pub(crate) mod tests;
         crate::secrets::api::get_secret,
         crate::secrets::api::delete_secret,
         crate::secrets::api::rotate_secret,
-        crate::decisions::list_decisions,
-        crate::decisions::get_decision,
-        crate::decisions::answer_decision,
+        crate::decisions::api::list_decisions,
+        crate::decisions::api::get_decision,
+        crate::decisions::api::answer_decision,
         crate::secrets::api::transfer_secret,
         crate::secrets::api::bind_secret,
         crate::secrets::api::unbind_secret,
         crate::secrets::api::list_secret_audit,
-        crate::authz::impersonation::start,
-        crate::authz::impersonation::stop,
-        crate::authz::explain::explain,
+        crate::authz::api::impersonation::start,
+        crate::authz::api::impersonation::stop,
+        crate::authz::api::explain::explain,
         crate::authz::api::list_teams,
         crate::authz::api::create_team,
         crate::authz::api::get_team,
@@ -201,22 +201,22 @@ pub(crate) mod tests;
         crate::authz::api::create_policy_set,
         crate::authz::api::get_policy_set,
         crate::authz::api::activate_policy_set,
-        crate::authz::transfer::transfer_playbook,
-        crate::authz::transfer::transfer_playbook_draft,
-        crate::authz::transfer::transfer_pack_import,
-        crate::authz::transfer::transfer_provider,
-        crate::authz::shares::list_playbook_shares,
-        crate::authz::shares::grant_playbook_share,
-        crate::authz::shares::revoke_playbook_share,
-        crate::authz::shares::list_playbook_draft_shares,
-        crate::authz::shares::grant_playbook_draft_share,
-        crate::authz::shares::revoke_playbook_draft_share,
-        crate::authz::shares::list_pack_import_shares,
-        crate::authz::shares::grant_pack_import_share,
-        crate::authz::shares::revoke_pack_import_share,
-        crate::authz::shares::list_provider_shares,
-        crate::authz::shares::grant_provider_share,
-        crate::authz::shares::revoke_provider_share,
+        crate::authz::api::transfer::transfer_playbook,
+        crate::authz::api::transfer::transfer_playbook_draft,
+        crate::authz::api::transfer::transfer_pack_import,
+        crate::authz::api::transfer::transfer_provider,
+        crate::authz::api::shares::list_playbook_shares,
+        crate::authz::api::shares::grant_playbook_share,
+        crate::authz::api::shares::revoke_playbook_share,
+        crate::authz::api::shares::list_playbook_draft_shares,
+        crate::authz::api::shares::grant_playbook_draft_share,
+        crate::authz::api::shares::revoke_playbook_draft_share,
+        crate::authz::api::shares::list_pack_import_shares,
+        crate::authz::api::shares::grant_pack_import_share,
+        crate::authz::api::shares::revoke_pack_import_share,
+        crate::authz::api::shares::list_provider_shares,
+        crate::authz::api::shares::grant_provider_share,
+        crate::authz::api::shares::revoke_provider_share,
     ),
     components(schemas(
         crate::identity::api::forge::ForgeTokenBody,
@@ -241,7 +241,7 @@ pub(crate) mod tests;
         dto::RunChildDto,
         crate::runs::api::runs::RunRowDto,
         crate::images::api::CatalogDto,
-        crate::images::api::CatalogImageDto,
+        crate::images::model::CatalogImageDto,
         crate::images::api::CatalogRepositoryDto,
         crucible_capability::CapabilityDoc,
         crucible_capability::Unsatisfied,
@@ -415,8 +415,8 @@ pub(crate) mod tests;
         crate::secrets::ScopeKind,
         crate::secrets::ProjectionKind,
         crate::secrets::AuditAction,
-        crate::authz::impersonation::StartImpersonationBody,
-        crate::authz::explain::ExplanationDto,
+        crate::authz::api::impersonation::StartImpersonationBody,
+        crate::authz::api::explain::ExplanationDto,
         crate::identity::session::Impersonation,
         crate::authz::api::TeamDto,
         crate::authz::api::MemberDto,
@@ -440,10 +440,10 @@ pub(crate) mod tests;
         crate::authz::action::ResourceType,
         crate::authz::action::Verb,
         crate::authz::decision::DenialBody,
-        crate::authz::transfer::TransferBody,
-        crate::authz::transfer::TransferDto,
-        crate::authz::shares::ShareBody,
-        crate::authz::shares::ShareDto,
+        crate::authz::api::transfer::TransferBody,
+        crate::authz::api::transfer::TransferDto,
+        crate::authz::api::shares::ShareBody,
+        crate::authz::api::shares::ShareDto,
         crate::authz::decision::ShareRole,
         crate::authz::decision::Decision,
     ))
@@ -467,10 +467,10 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(system::version))
         .routes(routes!(system::whoami))
         .routes(routes!(
-            crate::authz::impersonation::start,
-            crate::authz::impersonation::stop
+            crate::authz::api::impersonation::start,
+            crate::authz::api::impersonation::stop
         ))
-        .routes(routes!(crate::authz::explain::explain))
+        .routes(routes!(crate::authz::api::explain::explain))
         .routes(routes!(
             crate::identity::api::keys::list_keys,
             crate::identity::api::keys::mint_key
@@ -696,9 +696,9 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(crate::secrets::api::bind_secret))
         .routes(routes!(crate::secrets::api::unbind_secret))
         .routes(routes!(crate::secrets::api::list_secret_audit))
-        .routes(routes!(crate::decisions::list_decisions))
-        .routes(routes!(crate::decisions::get_decision))
-        .routes(routes!(crate::decisions::answer_decision))
+        .routes(routes!(crate::decisions::api::list_decisions))
+        .routes(routes!(crate::decisions::api::get_decision))
+        .routes(routes!(crate::decisions::api::answer_decision))
         .routes(routes!(
             crate::authz::api::list_teams,
             crate::authz::api::create_team
@@ -718,29 +718,33 @@ pub fn router(state: ApiState) -> Router {
         ))
         .routes(routes!(crate::authz::api::get_policy_set))
         .routes(routes!(crate::authz::api::activate_policy_set))
-        .routes(routes!(crate::authz::transfer::transfer_playbook))
-        .routes(routes!(crate::authz::transfer::transfer_playbook_draft))
-        .routes(routes!(crate::authz::transfer::transfer_pack_import))
-        .routes(routes!(crate::authz::transfer::transfer_provider))
-        .routes(routes!(crate::authz::shares::list_playbook_shares))
+        .routes(routes!(crate::authz::api::transfer::transfer_playbook))
         .routes(routes!(
-            crate::authz::shares::grant_playbook_share,
-            crate::authz::shares::revoke_playbook_share
+            crate::authz::api::transfer::transfer_playbook_draft
         ))
-        .routes(routes!(crate::authz::shares::list_playbook_draft_shares))
+        .routes(routes!(crate::authz::api::transfer::transfer_pack_import))
+        .routes(routes!(crate::authz::api::transfer::transfer_provider))
+        .routes(routes!(crate::authz::api::shares::list_playbook_shares))
         .routes(routes!(
-            crate::authz::shares::grant_playbook_draft_share,
-            crate::authz::shares::revoke_playbook_draft_share
+            crate::authz::api::shares::grant_playbook_share,
+            crate::authz::api::shares::revoke_playbook_share
         ))
-        .routes(routes!(crate::authz::shares::list_pack_import_shares))
         .routes(routes!(
-            crate::authz::shares::grant_pack_import_share,
-            crate::authz::shares::revoke_pack_import_share
+            crate::authz::api::shares::list_playbook_draft_shares
         ))
-        .routes(routes!(crate::authz::shares::list_provider_shares))
         .routes(routes!(
-            crate::authz::shares::grant_provider_share,
-            crate::authz::shares::revoke_provider_share
+            crate::authz::api::shares::grant_playbook_draft_share,
+            crate::authz::api::shares::revoke_playbook_draft_share
+        ))
+        .routes(routes!(crate::authz::api::shares::list_pack_import_shares))
+        .routes(routes!(
+            crate::authz::api::shares::grant_pack_import_share,
+            crate::authz::api::shares::revoke_pack_import_share
+        ))
+        .routes(routes!(crate::authz::api::shares::list_provider_shares))
+        .routes(routes!(
+            crate::authz::api::shares::grant_provider_share,
+            crate::authz::api::shares::revoke_provider_share
         ));
     let router = match state.identities {
         true => agent_auth::identity_routes(router),
@@ -797,11 +801,11 @@ pub fn router(state: ApiState) -> Router {
         )
         .route(
             crucible_contract::calls::CALL_PROGRESS_PATH,
-            get(crate::calls::reader::call_progress),
+            get(crate::calls::api::reader::call_progress),
         )
         .route(
             crucible_contract::calls::CALL_NODE_LOG_PATH,
-            get(crate::calls::reader::node_log),
+            get(crate::calls::api::reader::node_log),
         )
         .route(
             crate::identity::api::forge::FORGE_ACCOUNTS_PATH,
@@ -817,8 +821,8 @@ pub fn router(state: ApiState) -> Router {
                 .delete(crate::identity::api::forge::delete_forge_account),
         )
         .route(
-            crate::calls::reader::LOCK_ROUTE,
-            axum::routing::post(crate::calls::reader::write_lock),
+            crate::calls::api::reader::LOCK_ROUTE,
+            axum::routing::post(crate::calls::api::reader::write_lock),
         )
         .route(
             crate::launches::param_files::UPLOAD_ROUTE,
@@ -828,7 +832,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/openapi.json", get(move || async { Json(api) }))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::authz::bindings::enforce,
+            crate::authz::api::bindings::enforce,
         ))
         .layer(axum::middleware::from_fn(conditional::conditional_get))
         .layer(axum::middleware::from_fn(trace_requests))

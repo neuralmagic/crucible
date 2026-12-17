@@ -1052,7 +1052,7 @@ pub async fn enforce(State(state): State<ApiState>, req: Request, next: Next) ->
 
 #[cfg(test)]
 mod tests {
-    use crate::authz::bindings::*;
+    use crate::authz::api::bindings::*;
     use std::collections::BTreeSet;
 
     #[test]

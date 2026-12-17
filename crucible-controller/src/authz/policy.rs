@@ -1330,7 +1330,7 @@ mod tests {
     /// marked unbound when no route decides it.
     fn access_matrix(engine: &Engine) -> String {
         let cases = cases();
-        let bound: std::collections::BTreeSet<Action> = crate::authz::bindings::bindings()
+        let bound: std::collections::BTreeSet<Action> = crate::authz::api::bindings::bindings()
             .map(|b| b.action)
             .collect();
         let mut out = String::from(

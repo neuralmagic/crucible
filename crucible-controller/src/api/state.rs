@@ -381,6 +381,20 @@ impl ApiState {
     }
 }
 
+impl crate::authz::AuthzState for ApiState {
+    fn db(&self) -> &Db {
+        &self.db
+    }
+
+    fn policy(&self) -> &crate::authz::policy::ActivePolicy {
+        &self.policy
+    }
+
+    fn roles(&self) -> &crate::identity::auth::Roles {
+        &self.roles
+    }
+}
+
 impl axum::extract::FromRef<ApiState> for crate::identity::auth::Roles {
     fn from_ref(state: &ApiState) -> Self {
         state.roles.clone()

@@ -42,7 +42,7 @@ fn no_run(run: &str) -> Response {
 
 #[allow(clippy::result_large_err)]
 async fn readable_run(state: &ApiState, caller: &Caller, run: &str) -> Result<(), Response> {
-    match crate::calls::access::may_read_run(state, caller, run).await {
+    match crate::calls::api::access::may_read_run(state, caller, run).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(no_run(run)),
         Err(e) => Err(ApiError::from(e).into_response()),
@@ -57,14 +57,14 @@ async fn as_seen(
     let Some(target) = record
         .handle
         .as_ref()
-        .and_then(|h| crate::calls::access::guarded_run(record.kind, h))
+        .and_then(|h| crate::calls::api::access::guarded_run(record.kind, h))
     else {
         return Ok(record);
     };
-    if crate::calls::access::may_read_run(state, caller, target).await? {
+    if crate::calls::api::access::may_read_run(state, caller, target).await? {
         return Ok(record);
     }
-    record.progress = crate::calls::access::labels_only(&record.progress);
+    record.progress = crate::calls::api::access::labels_only(&record.progress);
     record.link = None;
     Ok(record)
 }
@@ -156,8 +156,8 @@ pub(crate) async fn node_log(
             format!("run {run} has no call {call}"),
         );
     };
-    if let Some(target) = crate::calls::access::guarded_run(record.kind, handle) {
-        match crate::calls::access::may_read_run(&state, &caller, target).await {
+    if let Some(target) = crate::calls::api::access::guarded_run(record.kind, handle) {
+        match crate::calls::api::access::may_read_run(&state, &caller, target).await {
             Ok(true) => {}
             Ok(false) => {
                 return refuse(
@@ -224,14 +224,14 @@ pub(crate) async fn write_lock(
         Ok(calls) => calls,
         Err(note) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, note),
     };
-    let locking = crate::calls::locking::Locking {
+    let locking = crate::calls::api::locking::Locking {
         state: &state,
         caller: &caller,
         draft_pack: body.draft,
         draft: body.draft_id.as_deref(),
     };
     let backends = crate::calls::api::backends(&state);
-    match crate::calls::locking::write(&backends, &ctx(&state), &calls, &locking).await {
+    match crate::calls::api::locking::write(&backends, &ctx(&state), &calls, &locking).await {
         Ok(lock) => match lock.map(|l| l.render()).transpose() {
             Ok(lock) => axum::Json(LockAnswer { lock }).into_response(),
             Err(e) => ApiError::from(anyhow::Error::from(e)).into_response(),
@@ -249,7 +249,7 @@ mod tests {
     use axum::http::StatusCode;
 
     use crate::calls::CallError;
-    use crate::calls::reader::unread;
+    use crate::calls::api::reader::unread;
 
     async fn body(response: axum::response::Response) -> serde_json::Value {
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)

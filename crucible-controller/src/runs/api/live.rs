@@ -1922,10 +1922,10 @@ mod tests {
     #[test]
     fn a_local_session_streams_only_complete_lines_numbered_from_one() {
         assert_eq!(
-            crate::runs::live::complete_lines("{\"a\":1}\n\n{\"b\":2}\n{\"c\""),
+            crate::runs::api::live::complete_lines("{\"a\":1}\n\n{\"b\":2}\n{\"c\""),
             [(1, "{\"a\":1}"), (3, "{\"b\":2}")]
         );
-        assert!(crate::runs::live::complete_lines("{\"partial\"").is_empty());
-        assert!(crate::runs::live::complete_lines("").is_empty());
+        assert!(crate::runs::api::live::complete_lines("{\"partial\"").is_empty());
+        assert!(crate::runs::api::live::complete_lines("").is_empty());
     }
 }

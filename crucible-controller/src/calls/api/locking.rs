@@ -51,7 +51,7 @@ pub(crate) async fn write(
     for (alias, target) in calls {
         if let CallTarget::Playbook { playbook } = target {
             let readable =
-                crate::calls::access::may_read_target(locking.state, locking.caller, playbook)
+                crate::calls::api::access::may_read_target(locking.state, locking.caller, playbook)
                     .await
                     .map_err(|e| format!("call target {alias}: {e:#}"))?;
             if !readable {

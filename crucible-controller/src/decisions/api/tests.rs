@@ -305,7 +305,7 @@ async fn a_run_ending_withdraws_its_open_requests_and_revokes_its_pod_token(pool
 }
 
 fn runs(pool: &PgPool) -> axum::Router {
-    crate::decisions::run_routes(Db::new(pool.clone()))
+    crate::decisions::api::run_routes(Db::new(pool.clone()))
 }
 
 #[sqlx::test(migrator = "crate::MIGRATOR")]

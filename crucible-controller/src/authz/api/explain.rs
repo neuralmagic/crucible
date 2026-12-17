@@ -5,8 +5,10 @@
 use crate::api::state::ApiState;
 use crate::authz::action::{Action, ResourceType};
 use crate::authz::api::TeamMembershipDto;
+use crate::authz::api::transfer::{
+    MODEL_PROVIDERS, Owned, PACK_IMPORTS, PLAYBOOK_DRAFTS, PLAYBOOKS,
+};
 use crate::authz::decision::Resource;
-use crate::authz::transfer::{MODEL_PROVIDERS, Owned, PACK_IMPORTS, PLAYBOOK_DRAFTS, PLAYBOOKS};
 use crate::identity::auth::AuthPath;
 use crate::response::{ApiError, ApiResult, ErrorBody};
 use axum::Json;
@@ -89,7 +91,7 @@ pub(crate) async fn explain(
         .filter(|id| !id.is_empty());
     let resource = match (owned(action.resource), id) {
         (Some(table), Some(id)) => {
-            let owner = crate::authz::transfer::owner_of(pool, table, id)
+            let owner = crate::authz::api::transfer::owner_of(pool, table, id)
                 .await?
                 .ok_or_else(|| {
                     ApiError::NotFound(format!("no {} {id:?}", action.resource.as_str()))

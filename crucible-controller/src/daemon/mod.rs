@@ -22,6 +22,7 @@ use crate::daemon::queue::{
     BoxFuture, DiscoverySource, DueSource, IssueKey, ParkFn, Pass, QueueConfig, ReconcileFn,
     WorkQueue,
 };
+use crate::runs::workpod::ISSUE_KEY_ANNOTATION;
 use anyhow::{Context, Result};
 use k8s_openapi::api::core::v1::Pod;
 use std::pin::Pin;
@@ -58,17 +59,6 @@ pub struct Wiring {
     /// instead of waiting out the cadence.
     reenqueue_all: NonTerminalFn,
 }
-
-/// The label the launch path sets on every loop pod it renders, mapping a pod back to
-/// the issue key that spawned it. Recorded here as the source of truth for the launch path to
-/// consume.
-pub(crate) const ISSUE_KEY_LABEL: &str = "crucible.dev/issue-key";
-/// The exact issue key (`owner/repo#N`, verbatim) — annotation because label values can't hold
-/// `/` or `#`. The launch path stamps both; the watch reads this one.
-pub const ISSUE_KEY_ANNOTATION: &str = "crucible.dev/issue-key";
-/// The controller-minted run id a loop-run pod carries (`crate::runs::workpod::stamp_run_pod` stamps it),
-/// mapping the pod back to its `runs` row + stored session. Distinct from the work-pod name.
-pub const RUN_ID_ANNOTATION: &str = "crucible.dev/run-id";
 
 /// The selector every rendered loop pod carries. The shared `key=value` literal lives in
 /// `crucible-contract` (the `crucible` binary renders pods with it, this daemon watches on it).
@@ -849,7 +839,8 @@ fn stagger_offset(interval: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::daemon::*;
+    use crate::runs::workpod::ISSUE_KEY_LABEL;
     use k8s_openapi::api::core::v1::PodStatus;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use std::collections::BTreeMap;

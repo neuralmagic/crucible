@@ -512,13 +512,13 @@ pub(crate) async fn live_run(
     let resume = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<crate::runs::live::StreamCursor>().ok())
+        .and_then(|s| s.parse::<crate::runs::api::live::StreamCursor>().ok())
         .or_else(|| {
             q.from_seq
-                .map(crate::runs::live::StreamCursor::from_session)
+                .map(crate::runs::api::live::StreamCursor::from_session)
         })
         .unwrap_or_default();
-    crate::runs::live::live_response(&state, &run_id, resume).await
+    crate::runs::api::live::live_response(&state, &run_id, resume).await
 }
 
 #[utoipa::path(
@@ -542,7 +542,7 @@ pub(crate) async fn rex_tunnel_run(
     caller: crate::authz::Caller,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
-    crate::runs::rex::rex_tunnel_response(&state, &caller, &headers, &run_id, ws).await
+    crate::runs::api::rex::rex_tunnel_response(&state, &caller, &headers, &run_id, ws).await
 }
 
 #[utoipa::path(
@@ -566,7 +566,7 @@ pub(crate) async fn attach_run(
     caller: crate::authz::Caller,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
-    crate::runs::rex::tmux_attach_response(&state, &caller, &headers, &run_id, ws).await
+    crate::runs::api::rex::tmux_attach_response(&state, &caller, &headers, &run_id, ws).await
 }
 
 /// `GET /api/runs` — the runs leaderboard: filter by `status`/`repo`/`dispatch_target`, sort by

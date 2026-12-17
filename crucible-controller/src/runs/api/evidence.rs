@@ -322,7 +322,7 @@ async fn pod_run_log(
 async fn live_pod_log(state: &ApiState, run: &crate::runs::model::Run) -> Option<String> {
     let pod = run.pod.as_deref()?;
     let api =
-        crate::runs::live::spoke_pod_api(&state.clusters, &run.location, &state.pod_namespace)
+        crate::runs::api::live::spoke_pod_api(&state.clusters, &run.location, &state.pod_namespace)
             .await
             .ok()?;
     match api.logs(pod, &kube::api::LogParams::default()).await {

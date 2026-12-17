@@ -1,40 +1,13 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use crucible_capability::CapabilityDoc;
 use serde::Serialize;
 use utoipa::ToSchema;
 
 use crate::api::state::ApiState;
 use crate::dto::dto;
-use crate::images::model::{CatalogImage, RepositoryStatus};
+use crate::images::model::{CatalogImageDto, RepositoryStatus};
 use crate::response::{ApiResult, ErrorBody, Json};
-
-dto! {
-    /// One catalogued sandbox image: a digest in a watched repository.
-    #[derive(Clone, PartialEq)]
-    pub struct CatalogImageDto: From<i: CatalogImage> {
-        /// The repository's last path segment.
-        pub name: String = i.name().to_string(),
-        /// The image carries a capability document the controller could read.
-        pub verified: bool = i.capabilities.is_some(),
-        /// Repository reference without tag or digest.
-        pub repository: String,
-        pub digest: String,
-        /// Channel tags currently pointing at this digest.
-        pub tags: Vec<String>,
-        pub arches: Vec<String>,
-        /// The image config's `created` timestamp, when present.
-        pub created_at: Option<String>,
-        /// The capability document off the image config; absent on an unverified image.
-        pub capabilities: Option<CapabilityDoc>,
-        /// sha256 of the capability label as stamped.
-        pub capability_digest: Option<String>,
-        pub intro_digest: Option<String>,
-        pub first_seen: String,
-        pub last_seen: String,
-    }
-}
 
 dto! {
     /// A watched repository's last poll.

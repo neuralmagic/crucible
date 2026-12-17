@@ -10,7 +10,7 @@ pub(crate) fn run_routes(db: crate::client::Db) -> axum::Router {
         .route("/api/runs/{run_id}/queue", axum::routing::get(get_queue))
         .layer(axum::middleware::from_fn_with_state(
             db.clone(),
-            crate::decisions::require_run_token,
+            crate::decisions::api::require_run_token,
         ))
         .with_state(db)
 }
