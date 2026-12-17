@@ -1,11 +1,11 @@
 //! Session-log events a plan run emits: the admitted graph and each terminal task result.
 
-#[cfg(any(test, feature = "autoresearch"))]
+#[cfg(test)]
 pub(crate) use crucible::plan::admitted::plan_admitted as plan_admitted_event;
 
 /// One terminal task result on the wire, carrying the engine's current trace context and the
 /// agent `args` resolves for the task; None reports no agent.
-#[cfg(any(test, feature = "autoresearch"))]
+#[cfg(test)]
 pub(crate) fn task_result_event(
     plan_version: u32,
     iter: u32,

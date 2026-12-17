@@ -152,7 +152,6 @@ pub(in crate::live) fn identity(whoami: crux::dto::Whoami) -> Identity {
         user,
         role: whoami.role,
         owners,
-        autoresearch: whoami.entitlements.iter().any(|e| e == "autoresearch"),
     }
 }
 

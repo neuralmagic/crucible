@@ -3,57 +3,41 @@
 //! repo is config, not Rust. Unknown keys are rejected (typo protection).
 
 mod backend;
-mod broker;
 mod capability;
 mod deploy;
 mod dispatch;
 pub mod edition;
 mod git_ref;
-mod judge;
 pub mod launch;
 pub mod mcp;
-mod measure;
 mod openshell;
 pub mod outputs;
 mod overrides;
-mod preflight;
 mod registry;
 mod relay;
 mod resources;
-mod search;
 mod secret;
-mod selftest;
 mod tool_plugins;
 pub mod variant;
-mod wiring;
-mod world;
 
-use crate::plan::workflow::{WorkflowCfg, WorkflowType};
+use crate::plan::workflow::WorkflowCfg;
 pub use backend::{AgentBackend, UnknownBackend};
-pub use broker::{BrokerCfg, broker_endpoint_from_url, broker_port, resolve_broker_url};
 pub use capability::{CapabilitiesCfg, CredentialContext};
 pub use deploy::DeployCfg;
 pub use dispatch::{ClusterName, ClusterNameError, DispatchCfg};
 pub use git_ref::{GitRef, GitRefError, RepoOverridesCfg};
-pub use judge::JudgeCfg;
 pub use mcp::{McpCfg, McpLog};
-pub use measure::MeasureCfg;
 pub use openshell::OpenshellCfg;
 pub use outputs::OutputsCfg;
 pub use overrides::AgentOverridesCfg;
-pub use preflight::{MODE_PLACEHOLDER, PreflightCfg};
 pub use registry::{
     BuilditPushCfg, KueuePullCfg, PullSecretCfg, RegistryError, Repository, RepositoryError,
 };
 pub use relay::RelayFile;
 pub use resources::{Quantity, QuantityError, SandboxResources};
-pub use search::SearchCfg;
 pub use secret::{SecretDecl, SecretError, SecretKind};
-pub use selftest::SelftestCfg;
 pub use tool_plugins::{DEFAULT_REPEAT_LIMIT, ToolPluginSpec, default_chain};
-pub use world::WorldCfg;
 
-use crate::crucible::Direction;
 use crate::knobs::{Harness, ReasoningEffort};
 use crate::manifest::edition::Edition;
 use crate::manifest::variant::{VariantName, Variants};
@@ -96,10 +80,6 @@ pub enum ManifestError {
          the checked-out ref would supply its own manifest"
     )]
     RefWithManifestInWorkspace { workspace: String },
-    #[error(
-        "[agent.broker].bin is required when the broker is enabled (the domain's broker binary)"
-    )]
-    BrokerBinRequired,
     #[error("[agent.sandbox] name {name:?} must be 1..=64 characters of [a-z0-9_-]")]
     SandboxName { name: String },
     #[error("[agent.sandbox.{name}] needs a non-empty image")]
@@ -119,25 +99,10 @@ pub enum ManifestError {
     #[error("task {task:?} runs in sandbox {name:?}, which no [agent.sandbox.{name}] declares")]
     UnknownSandbox { task: String, name: String },
     #[error(
-        "{table}.env needs `edition = 2` at the top of the manifest; an edition-1 pack's host \
+        "[workflow].env needs `edition = 2` at the top of the manifest; an edition-1 pack's host \
          commands inherit the engine's whole environment"
     )]
-    EnvNeedsEdition { table: &'static str },
-    #[error("manifest has no [judge] (task mode)")]
-    NoJudge,
-    #[error("{table} requires a [judge]: a task manifest has no scores to rank, grade, or seed")]
-    TaskLaneRejects { table: &'static str },
-    #[error("[judge].objective = \"task\" is reserved as the task lane's wire discriminator")]
-    TaskObjectiveReserved,
-    #[error("[workflow] type = \"playbook\" runs once and scores nothing; remove [judge]")]
-    PlaybookNeedsNoJudge,
-    #[error(
-        "[workflow].file compiled a {compiled:?} workflow but the manifest declares {declared:?}"
-    )]
-    WorkflowTypeMismatch {
-        declared: WorkflowType,
-        compiled: WorkflowType,
-    },
+    EnvNeedsEdition,
     #[error(
         "a choices refresh takes no parameters, but {} supplied",
         names.join(", ")
@@ -145,10 +110,6 @@ pub enum ManifestError {
     RefreshWithParams { names: Vec<String> },
     #[error("a choices refresh needs a compiled workflow source, and this manifest has none")]
     RefreshWithoutSource,
-    #[error("a composite needs at least two [[component]] entries")]
-    CompositeTooSmall,
-    #[error("duplicate component domain `{domain}`")]
-    DuplicateComponent { domain: String },
     #[error(
         "[workspace].carry_forward entry `{entry}` must be a non-empty workspace-relative path with no `.` or `..` component"
     )]
@@ -315,25 +276,15 @@ pub struct Manifest {
     #[serde(default)]
     pub workspace: Workspace,
     pub agent: AgentCfg,
-    /// The frozen objective. Absent = the task lane: no baseline, no scoring, every completed
-    /// turn is kept and snapshotted (see [`crate::task_judge::TaskJudge`]).
-    #[serde(default)]
-    pub judge: Option<JudgeCfg>,
-    #[serde(default)]
-    pub world: WorldCfg,
     /// Build/deploy targets for the deploy renderer. Optional, a config-tuning domain that never
     /// rebuilds an image leaves it unset.
     #[serde(default)]
     pub deploy: Option<DeployCfg>,
-    /// Wide-round search config. Optional, most domains run pure-deep.
-    #[serde(default)]
-    pub search: Option<SearchCfg>,
     /// Authored iteration graph; absent uses the default workflow.
     #[serde(default)]
     pub workflow: Option<WorkflowCfg>,
     /// Publish-on-keep target for a single-repo run. Optional, a run with no `[publish]` (or no
-    /// `pr_repo` in it) records to S3 but opens no draft PR. Composite runs carry their forks
-    /// per-component in `[[component]].pr_repo` instead, so this is the single-repo analogue.
+    /// `pr_repo` in it) records to S3 but opens no draft PR.
     #[serde(default)]
     pub publish: Option<PublishCfg>,
     /// Declarative image builds: named `[build.<name>]` targets. Absent (or empty) means today's
@@ -341,15 +292,6 @@ pub struct Manifest {
     /// additive; a config-tuning domain never touches it.
     #[serde(default)]
     pub build: BTreeMap<String, forge::spec::BuildSpec>,
-    /// The codegen tool contract for a GPU-measured code domain, projected into the loop pod's
-    /// broker-child env by the deploy renderer. Optional, only code domains that build + measure a
-    /// candidate on a GPU declare it; a config-tuning or live-deployment domain leaves it unset.
-    #[serde(default)]
-    pub measure: Option<MeasureCfg>,
-    /// The zero-agent-cost rung ladder run against the unmodified baseline tree before iteration 1.
-    /// Absent = no preflight (the run starts straight at the baseline).
-    #[serde(default)]
-    pub preflight: Option<PreflightCfg>,
     /// The secrets this pack needs, by name. Declaring one does not grant it: the registry binds
     /// the name per scope, and a launch it cannot bind is refused before a pod exists.
     #[serde(default, rename = "secret")]
@@ -418,8 +360,7 @@ fn default_jira_scopes() -> Vec<JiraScope> {
 }
 
 /// A single-repo run's publish-on-keep config: the fork the kept commits are pushed to as a draft PR.
-/// The composite analogue is `[[component]].pr_repo`; this is the single-domain manifest's version, so
-/// a scoped single-repo pack (or a hand-written domain) can name its own fork instead of relying on a
+/// A scoped single-repo pack (or a hand-written domain) can name its own fork instead of relying on a
 /// `--pr-repo` flag. When set it takes precedence over any `--pr-repo` the caller passes (see
 /// `run`'s `run_from_manifest`).
 #[derive(Deserialize, Clone, Default)]
@@ -804,9 +745,6 @@ pub struct AgentCfg {
     /// GPUs, CPU and memory for the `openshell` backend's sandbox.
     #[serde(default)]
     pub resources: SandboxResources,
-    /// The loop-pod provisioning broker. Off unless a domain opts in.
-    #[serde(default)]
-    pub broker: BrokerCfg,
     /// The `[mcp]` servers turns without a named sandbox reach. Empty reaches none.
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -827,8 +765,8 @@ pub struct AgentCfg {
 pub const MODEL_API_KEY_ENVS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 
 /// One `[agent.sandbox.<name>]`: the image a task's sandbox starts from, the declared env secrets
-/// and `[[agent.relay]]` files passed in (every other one is withheld), whether it reaches the
-/// broker, and egress endpoints added to `[agent.openshell]`'s.
+/// and `[[agent.relay]]` files passed in (every other one is withheld), and egress endpoints added
+/// to `[agent.openshell]`'s.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxProfile {
@@ -839,9 +777,6 @@ pub struct SandboxProfile {
     /// `[[agent.relay]]` destinations. Empty relays no file in.
     #[serde(default)]
     pub relays: Vec<String>,
-    /// Whether the turn reaches the `[agent.broker]`.
-    #[serde(default)]
-    pub broker: bool,
     /// The `[mcp]` servers the turn reaches. Empty reaches none.
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -957,101 +892,36 @@ pub enum CodexAuthMode {
     Chatgpt,
 }
 
-/// Cross-field checks shared by [`Manifest::validate`] and [`CompositeManifest::validate`]: the
-/// broker-bin requirement plus the three sub-validators. Callers add their own shape-specific
-/// checks (composite component count/uniqueness) around this.
-struct CommonCfg<'a> {
-    edition: Edition,
-    world: &'a WorldCfg,
-    workspace: &'a Workspace,
-    agent: &'a AgentCfg,
-    judge: Option<&'a JudgeCfg>,
-    search: &'a Option<SearchCfg>,
-    workflow: &'a Option<WorkflowCfg>,
-    build: &'a BTreeMap<String, forge::spec::BuildSpec>,
-    preflight: &'a Option<PreflightCfg>,
-    measure: &'a Option<MeasureCfg>,
-    secrets: &'a [SecretDecl],
-    outputs: &'a OutputsCfg,
-    capabilities: &'a CapabilitiesCfg,
-    mcp: &'a BTreeMap<String, McpCfg>,
-}
-
-fn validate_common(c: CommonCfg<'_>) -> Result<()> {
-    if c.agent.broker.enabled && c.agent.broker.bin.is_empty() {
-        return Err(ManifestError::BrokerBinRequired.into());
-    }
-    validate_edition(&c)?;
+fn validate_common(c: &Manifest, workflow: &Option<WorkflowCfg>) -> Result<()> {
+    validate_edition(c, workflow)?;
     validate_carry_forward(&c.workspace.carry_forward)?;
     validate_artifacts(&c.workspace.artifact)?;
     validate_codex_api_key(c.agent.codex.api_key.as_deref())?;
     overrides::validate(&c.agent.overrides)?;
-    validate_sandboxes(c.agent, c.secrets)?;
-    mcp::validate(c.mcp, c.agent)?;
-    search::validate_search(c.search)?;
-    if let Some(w) = c.workflow {
+    validate_sandboxes(&c.agent, &c.secrets)?;
+    mcp::validate(&c.mcp, &c.agent)?;
+    if let Some(w) = workflow {
         w.validate()?;
-        validate_task_sandboxes(c.agent, w)?;
+        validate_task_sandboxes(&c.agent, w)?;
     }
-    match c.judge {
-        Some(judge) => {
-            selftest::validate_selftest(&judge.selftest)?;
-            if judge.objective == "task" {
-                return Err(ManifestError::TaskObjectiveReserved.into());
-            }
-            if c.workflow
-                .as_ref()
-                .is_some_and(|w| w.workflow_type == WorkflowType::Playbook)
-            {
-                return Err(ManifestError::PlaybookNeedsNoJudge.into());
-            }
-        }
-        None => {
-            let playbook = c
-                .workflow
-                .as_ref()
-                .is_some_and(|w| w.workflow_type == WorkflowType::Playbook);
-            for (present, table) in [
-                (c.search.is_some(), "[search]"),
-                (c.workflow.is_some() && !playbook, "[workflow]"),
-                (c.preflight.is_some(), "[preflight]"),
-            ] {
-                if present {
-                    return Err(ManifestError::TaskLaneRejects { table }.into());
-                }
-            }
-        }
-    }
-    forge::spec::validate_builds(c.build)?;
-    preflight::validate_preflight(c.preflight, c.measure)?;
-    secret::validate_secrets(c.secrets)?;
-    outputs::validate_outputs(c.outputs)?;
-    match c.workflow {
+    forge::spec::validate_builds(&c.build)?;
+    secret::validate_secrets(&c.secrets)?;
+    outputs::validate_outputs(&c.outputs)?;
+    match workflow {
         Some(w) if w.is_unresolved() => {}
-        Some(w) => outputs::validate_count_params(c.outputs, &w.params)?,
-        None => outputs::validate_count_params(c.outputs, &BTreeMap::new())?,
+        Some(w) => outputs::validate_count_params(&c.outputs, &w.params)?,
+        None => outputs::validate_count_params(&c.outputs, &BTreeMap::new())?,
     }
-    capability::validate_capabilities(c.capabilities)?;
+    capability::validate_capabilities(&c.capabilities)?;
     Ok(())
 }
 
 /// A declared `env` list narrows what host commands receive, which only edition 2 does.
-fn validate_edition(c: &CommonCfg<'_>) -> Result<(), ManifestError> {
-    if c.edition != Edition::One {
-        return Ok(());
+fn validate_edition(c: &Manifest, workflow: &Option<WorkflowCfg>) -> Result<(), ManifestError> {
+    if c.edition == Edition::One && workflow.as_ref().is_some_and(|w| !w.env.is_empty()) {
+        return Err(ManifestError::EnvNeedsEdition);
     }
-    let declared = [
-        ("[judge]", c.judge.map(|j| &j.env)),
-        ("[world]", Some(&c.world.env)),
-        ("[workflow]", c.workflow.as_ref().map(|w| &w.env)),
-    ];
-    match declared
-        .into_iter()
-        .find(|(_, env)| env.is_some_and(|env| !env.is_empty()))
-    {
-        Some((table, _)) => Err(ManifestError::EnvNeedsEdition { table }),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// `[workspace].carry_forward` entries name paths inside the workspace, so an absolute path or one
@@ -1218,22 +1088,7 @@ impl Manifest {
     fn validate_workflow(&self, workflow: &Option<WorkflowCfg>) -> Result<()> {
         self.repo.validate(self.is_playbook(), &self.workspace)?;
         registry::validate_registries(&self.buildit, &self.kueue, &self.secrets)?;
-        validate_common(CommonCfg {
-            edition: self.edition,
-            world: &self.world,
-            workspace: &self.workspace,
-            agent: &self.agent,
-            judge: self.judge.as_ref(),
-            search: &self.search,
-            workflow,
-            build: &self.build,
-            preflight: &self.preflight,
-            measure: &self.measure,
-            secrets: &self.secrets,
-            outputs: &self.outputs,
-            capabilities: &self.capabilities,
-            mcp: &self.mcp,
-        })
+        validate_common(self, workflow)
     }
 
     /// Compile `[workflow].file` into the graph it names. A manifest that carries its tasks
@@ -1290,7 +1145,6 @@ impl Manifest {
             }
             return Ok(());
         }
-        let declared = workflow.workflow_type;
         let file = workflow.file.clone().unwrap_or_default();
         let source = manifest_dir.join(&file);
         let root = crate::plan::starlark::CompileRoot {
@@ -1303,13 +1157,6 @@ impl Manifest {
             crate::plan::starlark::compile_launch_file_in(&source, root, &declared_params)
         }
         .with_context(|| format!("compiling [workflow].file = {file:?}"))?;
-        if compiled.workflow.workflow_type != declared {
-            return Err(ManifestError::WorkflowTypeMismatch {
-                declared,
-                compiled: compiled.workflow.workflow_type,
-            }
-            .into());
-        }
         let mut resolved = compiled.workflow;
         resolved.resolved_from = Some(file);
         resolved.edition = self.edition;
@@ -1324,31 +1171,8 @@ impl Manifest {
         Ok(())
     }
 
-    /// No `[judge]` = the task lane: keep every completed turn, no baseline, no scoring.
-    pub fn is_task(&self) -> bool {
-        self.judge.is_none()
-    }
-
     pub fn is_playbook(&self) -> bool {
-        self.workflow
-            .as_ref()
-            .is_some_and(|w| w.workflow_type == WorkflowType::Playbook)
-    }
-
-    /// The `[judge]` table, for callers that only make sense on a scored run. Task-lane
-    /// callers must branch on [`Manifest::is_task`] first.
-    pub fn require_judge(&self) -> Result<&JudgeCfg> {
-        self.judge
-            .as_ref()
-            .ok_or_else(|| ManifestError::NoJudge.into())
-    }
-
-    pub fn direction(&self) -> Result<Direction> {
-        judge::parse_direction(&self.require_judge()?.direction)
-    }
-
-    pub fn tiebreak_direction(&self) -> Result<Option<Direction>> {
-        judge::parse_tiebreak_direction(self.require_judge()?)
+        self.workflow.is_some()
     }
 
     /// Resolve `[workspace].inject` entries to absolute `(src, dst, frozen)`: `src` under
@@ -1380,253 +1204,6 @@ impl Manifest {
             .filter(|i| i.frozen)
             .map(|i| (manifest_dir.join(&i.src), PathBuf::from(&i.dst)))
             .collect())
-    }
-}
-
-/// A composite domain: N component domains assembled into one run with a multi-workspace world +
-/// one combined gate. A manifest with a top-level `[composite]` table is loaded as this instead of
-/// [`Manifest`]. Components are sibling domain dirs (`<domains>/<component.domain>/`), each reused
-/// verbatim, the composite owns only the combined `[agent]`/`[judge]`/`[world]`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompositeManifest {
-    /// The pack contract this manifest is written against.
-    #[serde(default)]
-    pub edition: Edition,
-    pub composite: CompositeCfg,
-    /// The composite's base workspace dir (default `workspace`). Each component is checked out into a
-    /// subdir of this, so all components co-locate in one tree, one agent cwd, one sandbox upload.
-    /// (`[workspace].inject`/`setup_cmd` are unused at the composite level; per-component setup is the
-    /// component's own.)
-    #[serde(default)]
-    pub workspace: Workspace,
-    /// `[[component]]` entries (TOML key `component`).
-    #[serde(rename = "component")]
-    pub components: Vec<ComponentRef>,
-    /// The composite-level agent: model, the composite method prompt, backend, broker, egress. The
-    /// components contribute their checkouts (and, in later slices, tools/skills); the standing
-    /// method is the composite's.
-    pub agent: AgentCfg,
-    pub judge: JudgeCfg,
-    #[serde(default)]
-    pub world: WorldCfg,
-    /// Per-component deploy targets, keyed by component name. A `[deploy.<component>]` here
-    /// overrides that component's own `[deploy]`, the overlay owns issue-specific candidate repos
-    /// without forking the base domain manifest.
-    #[serde(default)]
-    pub deploy: BTreeMap<String, DeployCfg>,
-    /// Wide-round search config. Optional.
-    #[serde(default)]
-    pub search: Option<SearchCfg>,
-    /// Authored iteration graph; absent uses the default workflow.
-    #[serde(default)]
-    pub workflow: Option<WorkflowCfg>,
-    /// Declarative image builds: named `[build.<name>]` targets (e.g. a composite's assembled
-    /// sandbox image, which `needs` its component images). Absent means no declared builds.
-    #[serde(default)]
-    pub build: BTreeMap<String, forge::spec::BuildSpec>,
-    /// The codegen tool contract for a GPU-measured code domain, projected into the loop pod's
-    /// broker-child env by the deploy renderer. Optional, only code domains that build + measure a
-    /// candidate on a GPU declare it; a config-tuning or live-deployment domain leaves it unset.
-    #[serde(default)]
-    pub measure: Option<MeasureCfg>,
-    /// The zero-agent-cost rung ladder run against the unmodified baseline tree before iteration 1.
-    /// Absent = no preflight (the run starts straight at the baseline).
-    #[serde(default)]
-    pub preflight: Option<PreflightCfg>,
-    /// The secrets this pack needs, by name. Declaring one does not grant it: the registry binds
-    /// the name per scope, and a launch it cannot bind is refused before a pod exists.
-    #[serde(default, rename = "secret")]
-    pub secrets: Vec<SecretDecl>,
-    /// Declared bounds on the run's mediated writes. Every vocabulary kind the table leaves out
-    /// resolves to the engine default (see [`outputs`]).
-    #[serde(default)]
-    pub outputs: OutputsCfg,
-    /// Declared credentials, the half of the capability disclosure a name alone cannot state.
-    #[serde(default)]
-    pub capabilities: CapabilitiesCfg,
-    /// MCP servers by `[mcp.<key>]`, started on the loop pod.
-    #[serde(default)]
-    pub mcp: BTreeMap<String, McpCfg>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompositeCfg {
-    pub name: String,
-}
-
-/// A reference to a component domain pulled into a composite.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ComponentRef {
-    /// The component domain directory name under `domains/`.
-    pub domain: String,
-    /// Override the checkout subdir name under the composite base workspace. Defaults to `domain`.
-    #[serde(default)]
-    pub workspace_dir: Option<String>,
-    /// The `owner/repo` fork this component opens its draft PR against (e.g. `"wseaton/vllm"`). On a
-    /// kept run, publish-on-keep pushes the component's kept commits here as a draft PR (one per
-    /// component, cross-linked). `None` = don't publish this component (S3 record still lands).
-    #[serde(default)]
-    pub pr_repo: Option<String>,
-}
-
-/// A component resolved against a composite: its own domain manifest (for `[repo]`/setup) and tools,
-/// plus the CHECKOUT location under the composite's base workspace.
-pub struct ResolvedComponent {
-    pub name: String,
-    /// `domains/<name>`, where the component's baked artifacts/tools live.
-    pub domain_dir: PathBuf,
-    /// The component's own `crucible.toml` (its `[repo]`, setup, etc.).
-    pub manifest: Manifest,
-    /// `<composite base>/<subdir>`, where this component is checked out for the run.
-    pub workspace: PathBuf,
-}
-
-/// True if `path` is a composite manifest (a top-level `[composite]` table). Lets the engine pick the
-/// loader without fully parsing both shapes.
-pub fn is_composite(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| toml::from_str::<toml::Value>(&t).ok())
-        .is_some_and(|v| v.get("composite").is_some())
-}
-
-impl CompositeManifest {
-    pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading composite manifest {}", path.display()))?;
-        let m: Self = toml::from_str(&text)
-            .with_context(|| format!("parsing composite manifest {}", path.display()))?;
-        m.checked()
-    }
-
-    /// Hand the edition to the workflow, then validate.
-    fn checked(mut self) -> Result<Self> {
-        if let Some(workflow) = &mut self.workflow {
-            workflow.edition = self.edition;
-        }
-        self.validate()?;
-        Ok(self)
-    }
-
-    /// Composite counterpart to [`Manifest::load_frozen`]: freezes at the base workspace repo's
-    /// HEAD when the composite manifest itself lives inside its own base workspace.
-    pub fn load_frozen(manifest_path: &Path) -> Result<Self> {
-        let working_tree = Self::load(manifest_path)?;
-        let manifest_dir = manifest_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let workspace = working_tree.base_dir(manifest_dir);
-        load_frozen_generic(manifest_path, working_tree, &workspace, |text| {
-            let m: Self = toml::from_str(text).with_context(|| {
-                format!(
-                    "parsing composite manifest {} at its workspace base commit",
-                    manifest_path.display()
-                )
-            })?;
-            m.checked()
-        })
-    }
-
-    fn validate(&self) -> Result<()> {
-        if self.components.len() < 2 {
-            return Err(ManifestError::CompositeTooSmall.into());
-        }
-        // Composite worlds build one git memory per component, none of which honors the top-level
-        // key. Rejecting beats accepting it and silently carrying nothing.
-        if !self.workspace.carry_forward.is_empty() {
-            return Err(ManifestError::CompositeCarryForward.into());
-        }
-        if !self.workspace.artifact.is_empty() {
-            return Err(ManifestError::CompositeArtifact.into());
-        }
-        if !self.agent.overrides.is_empty() {
-            return Err(ManifestError::CompositeOverrides.into());
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for c in &self.components {
-            if !seen.insert(c.domain.as_str()) {
-                return Err(ManifestError::DuplicateComponent {
-                    domain: c.domain.clone(),
-                }
-                .into());
-            }
-        }
-        validate_common(CommonCfg {
-            edition: self.edition,
-            world: &self.world,
-            workspace: &self.workspace,
-            agent: &self.agent,
-            judge: Some(&self.judge),
-            search: &self.search,
-            workflow: &self.workflow,
-            build: &self.build,
-            preflight: &self.preflight,
-            measure: &self.measure,
-            secrets: &self.secrets,
-            outputs: &self.outputs,
-            capabilities: &self.capabilities,
-            mcp: &self.mcp,
-        })
-    }
-
-    pub fn direction(&self) -> Result<Direction> {
-        judge::parse_direction(&self.judge.direction)
-    }
-
-    pub fn tiebreak_direction(&self) -> Result<Option<Direction>> {
-        judge::parse_tiebreak_direction(&self.judge)
-    }
-
-    /// The composite's base workspace dir, holds the per-component checkouts.
-    pub fn base_dir(&self, manifest_dir: &Path) -> PathBuf {
-        manifest_dir.join(&self.workspace.dir)
-    }
-
-    /// The per-component PR fork map `(component name, owner/repo)`, only components that declare a
-    /// `pr_repo`. The publish layer joins this with the world's `publish_components` by name to open one
-    /// draft PR per fork.
-    pub fn component_pr_repos(&self) -> Vec<(String, String)> {
-        self.components
-            .iter()
-            .filter_map(|c| c.pr_repo.clone().map(|r| (c.domain.clone(), r)))
-            .collect()
-    }
-
-    /// Resolve each component: load its own domain manifest (sibling `<domains>/<domain>/crucible.toml`)
-    /// for `[repo]`/setup, and place its checkout at `<base>/<subdir>` so all components co-locate.
-    /// `manifest_dir` is the composite manifest's dir; its parent is the shared `domains/` root.
-    pub fn resolve_components(&self, manifest_dir: &Path) -> Result<Vec<ResolvedComponent>> {
-        let domains_dir = manifest_dir
-            .parent()
-            .context("composite manifest dir has a parent (the domains/ root)")?;
-        let base = self.base_dir(manifest_dir);
-        let mut out = Vec::with_capacity(self.components.len());
-        for c in &self.components {
-            let domain_dir = domains_dir.join(&c.domain);
-            let manifest = Manifest::load(&domain_dir.join("crucible.toml"))
-                .with_context(|| format!("loading component `{}` manifest", c.domain))?;
-            let subdir = c.workspace_dir.clone().unwrap_or_else(|| c.domain.clone());
-            out.push(ResolvedComponent {
-                name: c.domain.clone(),
-                domain_dir,
-                manifest,
-                workspace: base.join(subdir),
-            });
-        }
-        Ok(out)
-    }
-
-    /// The effective deploy target for a component: the composite's `[deploy.<name>]` override if set,
-    /// else the component's own `[deploy]`. `None` when neither names one.
-    pub fn deploy_for(&self, c: &ResolvedComponent) -> Option<DeployCfg> {
-        self.deploy
-            .get(&c.name)
-            .cloned()
-            .or_else(|| c.manifest.deploy.clone())
     }
 }
 
@@ -1686,10 +1263,6 @@ mod tests {
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "./m.nu"
-            direction = "higher"
-            objective = "value"
             [agent]
             backend = "command"
             agent_cmd = "./bump.nu"
@@ -1716,15 +1289,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_minimal_gitworld_manifest() {
+    fn parses_a_minimal_manifest() {
         let m: Manifest = toml::from_str(
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "./measure.nu"
-            direction = "higher"
-            objective = "value"
             [agent]
             backend = "command"
             agent_cmd = "./bump.nu"
@@ -1732,43 +1301,20 @@ mod tests {
         "#,
         )
         .unwrap();
-        assert_eq!(m.judge.as_ref().unwrap().measure_cmd, "./measure.nu");
-        assert_eq!(m.direction().unwrap(), Direction::Higher);
-        assert_eq!(m.workspace.dir, "workspace"); // default
-        assert!(m.world.snapshot_cmd.is_none(), "no [world] -> GitWorld");
-        assert!(m.publish.is_none(), "no [publish] -> no PR target");
-        assert!(!m.is_task(), "a [judge] manifest is not a task");
+        assert_eq!(m.workspace.dir, "workspace");
+        assert!(m.publish.is_none());
+        assert!(m.workflow.is_none());
     }
 
     #[test]
-    fn no_judge_is_the_task_lane() {
-        let m: Manifest = toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "command"
-            agent_cmd = "./chore.sh"
-            goal = "do the chore"
-        "#,
-        )
-        .unwrap();
-        m.validate().expect("a judge-less manifest is valid");
-        assert!(m.is_task());
-        assert!(m.direction().is_err(), "no [judge] -> no direction");
-        assert!(m.require_judge().is_err());
-        let judge = m
-            .build_judge(PathBuf::from("unused"), vec![])
-            .expect("task judge needs no workspace");
-        assert_eq!(judge.objective(), "task", "no [judge] -> TaskJudge");
-    }
-
-    #[test]
-    fn task_lane_rejects_search_workflow_and_preflight() {
-        for table in [
-            "[search]\nwide = 2\napproaches = [\"a\", \"b\"]",
-            "[workflow]\ntype = \"custom\"\nresult = \"t\"\n[[workflow.task]]\nname = \"t\"\nkind = \"evaluate\"\ncommand = \"true\"",
-            "[preflight]\ncommands = [\"true\"]",
+    fn retired_scored_tables_are_unknown_fields() {
+        for (table, field) in [
+            ("[judge]\nmeasure_cmd = \"m\"", "judge"),
+            ("[world]\napply_cmd = \"a\"", "world"),
+            ("[search]\nwide = 2", "search"),
+            ("[preflight]\ncommands = [\"true\"]", "preflight"),
+            ("[measure]\nbuild_modes = []", "measure"),
+            ("[composite]\nname = \"c\"", "composite"),
         ] {
             let toml = format!(
                 r#"
@@ -1781,122 +1327,30 @@ mod tests {
                 {table}
             "#
             );
-            let m: Manifest = toml::from_str(&toml).expect("parses");
-            let err = m.validate().expect_err(table);
+            let Err(err) = toml::from_str::<Manifest>(&toml) else {
+                panic!("{table} parsed");
+            };
             assert!(
-                err.to_string().contains("requires a [judge]"),
-                "{table}: {err:#}"
+                err.to_string()
+                    .contains(&format!("unknown field `{field}`")),
+                "{table}: {err}"
             );
         }
     }
 
     #[test]
-    fn a_judgeless_manifest_admits_a_playbook_workflow_and_still_refuses_the_others() {
+    fn an_inline_playbook_workflow_is_admitted() {
         let playbook = "[workflow]\ntype = \"playbook\"\n[[workflow.task]]\nname = \"t\"\nkind = \"evaluate\"\ncommand = \"true\"";
         let m: Manifest = toml::from_str(&task_manifest(playbook)).expect("parses");
-        m.validate()
-            .expect("a playbook is the one [workflow] the task lane takes");
-        assert!(m.is_task(), "a playbook manifest is still judgeless");
-
-        let custom = "[workflow]\ntype = \"custom\"\nresult = \"t\"\n[[workflow.task]]\nname = \"t\"\nkind = \"evaluate\"\ncommand = \"true\"";
-        let err = toml::from_str::<Manifest>(&task_manifest(custom))
-            .expect("parses")
-            .validate()
-            .expect_err("custom still needs a judge");
-        assert!(err.to_string().contains("requires a [judge]"), "{err:#}");
-    }
-
-    /// A command outside the sandbox gets only what its table declares, so a declared name must
-    /// be one an environment can hold, and a declared variable the engine lacks refuses the run
-    /// rather than letting the command run without it.
-    #[test]
-    fn a_declared_host_variable_must_be_a_name_and_must_be_set() {
-        let judged = |env: &str| {
-            format!(
-                "edition = 2\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \"x\"\ngoal = \"g\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\nenv = {env}\n[world]\nrestore_cmd = \"r\"\nsnapshot_cmd = \"s\"\nenv = {env}\n"
-            )
-        };
-        let error = toml::from_str::<Manifest>(&judged("[\"KUBE-CONFIG\"]"))
-            .err()
-            .expect("a bad name parsed")
-            .to_string();
-        assert!(
-            error.contains("\"KUBE-CONFIG\" is not an environment variable name"),
-            "{error}"
-        );
-
-        let m: Manifest = toml::from_str(&judged("[\"CRUCIBLE_TEST_NEVER_SET\"]")).expect("parses");
-        let workspace = std::env::temp_dir();
-        let error = m
-            .build_judge(workspace.clone(), Vec::new())
-            .err()
-            .expect("a judge built without its declared variable")
-            .to_string();
-        assert_eq!(
-            error,
-            "[judge].env declares CRUCIBLE_TEST_NEVER_SET, which the engine's environment does \
-             not set"
-        );
-        let error = m
-            .build_world(workspace)
-            .err()
-            .expect("a world built without its declared variable")
-            .to_string();
-        assert!(
-            error.starts_with("[world].env declares CRUCIBLE_TEST_NEVER_SET"),
-            "{error}"
-        );
-    }
-
-    /// `NAME?` declares a variable the commands get only when the engine has it, so an unset
-    /// one builds the judge and the world; a required name beside it still refuses, alone.
-    #[test]
-    fn an_unset_optional_host_variable_does_not_refuse_and_a_required_one_still_does() {
-        let judged = |env: &str| {
-            format!(
-                "edition = 2\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \"x\"\ngoal = \"g\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\nenv = {env}\n[world]\nrestore_cmd = \"r\"\nsnapshot_cmd = \"s\"\nenv = {env}\n"
-            )
-        };
-        let workspace = std::env::temp_dir();
-        let m: Manifest =
-            toml::from_str(&judged("[\"CRUCIBLE_TEST_NEVER_SET?\"]")).expect("parses");
-        m.build_judge(workspace.clone(), Vec::new())
-            .expect("an unset optional variable does not refuse the judge");
-        m.build_world(workspace.clone())
-            .expect("an unset optional variable does not refuse the world");
-
-        let m: Manifest = toml::from_str(&judged(
-            "[\"CRUCIBLE_TEST_NEVER_SET?\", \"CRUCIBLE_TEST_ALSO_NEVER_SET\"]",
-        ))
-        .expect("parses");
-        let error = m
-            .build_judge(workspace.clone(), Vec::new())
-            .err()
-            .expect("a judge built without its required variable")
-            .to_string();
-        assert_eq!(
-            error,
-            "[judge].env declares CRUCIBLE_TEST_ALSO_NEVER_SET, which the engine's environment \
-             does not set"
-        );
-        let error = m
-            .build_world(workspace)
-            .err()
-            .expect("a world built without its required variable")
-            .to_string();
-        assert_eq!(
-            error,
-            "[world].env declares CRUCIBLE_TEST_ALSO_NEVER_SET, which the engine's environment \
-             does not set"
-        );
+        m.validate().expect("an inline playbook validates");
     }
 
     /// A malformed `env` entry fails the manifest's parse, naming the entry.
     #[test]
     fn a_malformed_optional_host_variable_fails_the_parse_naming_the_entry() {
-        let judged = |env: &str| {
+        let declared = |env: &str| {
             format!(
-                "edition = 2\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \"x\"\ngoal = \"g\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\nenv = {env}\n"
+                "edition = 2\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \"x\"\ngoal = \"g\"\n[workflow]\ntype = \"playbook\"\nfile = \"graph.star\"\nenv = {env}\n"
             )
         };
         for (env, expected) in [
@@ -1908,7 +1362,7 @@ mod tests {
                 "env lists both \"GPUS\" and \"GPUS?\"",
             ),
         ] {
-            let error = toml::from_str::<Manifest>(&judged(env))
+            let error = toml::from_str::<Manifest>(&declared(env))
                 .err()
                 .unwrap_or_else(|| panic!("{env} parsed"))
                 .to_string();
@@ -1923,41 +1377,23 @@ mod tests {
     fn an_env_list_on_an_edition_one_manifest_is_refused_at_parse() {
         let base = "[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \"x\"\ngoal = \
                     \"g\"\n";
-        for (tables, table) in [
-            (
-                "[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\nenv = [\"KUBECONFIG\"]\n",
-                "[judge]",
-            ),
-            (
-                "[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\n[world]\napply_cmd = \"a\"\nenv \
-                 = [\"KUBECONFIG?\"]\n",
-                "[world]",
-            ),
-            (
-                "[workflow]\ntype = \"playbook\"\nfile = \"graph.star\"\nenv = [\"GPUS?\"]\n",
-                "[workflow]",
-            ),
-        ] {
-            for edition in ["", "edition = 1\n"] {
-                let text = format!("{edition}{base}{tables}");
-                let error = Manifest::parse_variant(&text, None, "manifest test")
-                    .err()
-                    .unwrap_or_else(|| panic!("{table}.env parsed at edition 1"))
-                    .to_string();
-                assert_eq!(
-                    error,
-                    format!(
-                        "{table}.env needs `edition = 2` at the top of the manifest; an edition-1 \
-                         pack's host commands inherit the engine's whole environment"
-                    )
-                );
-                let raised = format!("edition = 2\n{base}{tables}");
-                Manifest::parse_variant(&raised, None, "manifest test")
-                    .unwrap_or_else(|e| panic!("{table}.env at edition 2: {e:#}"));
-            }
+        let workflow = "[workflow]\ntype = \"playbook\"\nfile = \"graph.star\"\n";
+        for edition in ["", "edition = 1\n"] {
+            let text = format!("{edition}{base}{workflow}env = [\"GPUS?\"]\n");
+            let error = Manifest::parse_variant(&text, None, "manifest test")
+                .err()
+                .unwrap_or_else(|| panic!("[workflow].env parsed at edition 1"))
+                .to_string();
+            assert_eq!(
+                error,
+                "[workflow].env needs `edition = 2` at the top of the manifest; an edition-1 \
+                 pack's host commands inherit the engine's whole environment"
+            );
+            let raised = format!("edition = 2\n{base}{workflow}env = [\"GPUS?\"]\n");
+            Manifest::parse_variant(&raised, None, "manifest test")
+                .unwrap_or_else(|e| panic!("[workflow].env at edition 2: {e:#}"));
         }
-        let empty =
-            format!("{base}[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\nenv = []\n");
+        let empty = format!("{base}{workflow}env = []\n");
         Manifest::parse_variant(&empty, None, "manifest test")
             .expect("an empty list declares nothing to refuse");
     }
@@ -1995,14 +1431,17 @@ mod tests {
     #[test]
     fn a_variant_env_list_under_an_edition_one_base_is_refused() {
         let text = "[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \"x\"\ngoal = \
-                    \"g\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\n[variant.cluster.judge]\n\
-                    measure_cmd = \"m\"\ndirection = \"higher\"\nenv = [\"KUBECONFIG\"]\n";
+                    \"g\"\n[variant.cluster.workflow]\n\
+                    type = \"playbook\"\nfile = \"graph.star\"\nenv = [\"KUBECONFIG\"]\n";
         let error = Manifest::parse_variant(text, None, "manifest test")
             .err()
             .expect("the variant's env list parsed at edition 1");
         let chain = format!("{error:#}");
         assert!(chain.contains("[variant.cluster]"), "{chain}");
-        assert!(chain.contains("[judge].env needs `edition = 2`"), "{chain}");
+        assert!(
+            chain.contains("[workflow].env needs `edition = 2`"),
+            "{chain}"
+        );
     }
 
     /// An edition this engine does not know is refused at parse, naming what it runs, so an
@@ -2096,17 +1535,6 @@ mod tests {
         // Resolving again is a no-op, so a caller never has to ask whether it already ran.
         m.resolve_workflow(&dir).expect("idempotent");
         assert_eq!(m.workflow.as_ref().unwrap().tasks.len(), 1);
-
-        // The lane the source compiles must be the lane the manifest admitted.
-        let mismatched = "[workflow]\ntype = \"custom\"\nfile = \"graph.star\"";
-        let err = toml::from_str::<Manifest>(&task_manifest(mismatched))
-            .expect("parses")
-            .resolve_workflow(&dir)
-            .expect_err("custom manifest, playbook source");
-        assert!(
-            err.to_string().contains("but the manifest declares"),
-            "{err:#}"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2210,42 +1638,14 @@ workflow(type = "playbook", tasks = [options, work])
     }
 
     #[test]
-    fn a_playbook_is_refused_beside_a_judge() {
-        let toml = r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "command"
-            agent_cmd = "true"
-            goal = "g"
-            [judge]
-            objective = "latency"
-            direction = "minimize"
-            measure_cmd = "true"
-            [workflow]
-            type = "playbook"
-            [[workflow.task]]
-            name = "t"
-            kind = "evaluate"
-            command = "true"
-        "#;
-        let err = toml::from_str::<Manifest>(toml)
-            .expect("parses")
-            .validate()
-            .expect_err("a scored playbook is a contradiction");
-        assert!(err.to_string().contains("remove [judge]"), "{err:#}");
-    }
-
-    #[test]
-    fn a_playbook_refuses_a_task_naming_an_engine_operation() {
+    fn an_engine_task_kind_no_longer_parses() {
         let playbook = "[workflow]\ntype = \"playbook\"\n[[workflow.task]]\nname = \"p\"\nkind = \"engine\"\nop = \"propose\"";
-        let err = toml::from_str::<Manifest>(&task_manifest(playbook))
-            .expect("parses")
-            .validate()
-            .expect_err("propose belongs to the scored loop");
+        let Err(err) = toml::from_str::<Manifest>(&task_manifest(playbook)) else {
+            panic!("the engine kind is gone");
+        };
         assert!(
-            err.to_string().contains("names engine operation"),
-            "{err:#}"
+            err.to_string().contains("unknown variant `engine`"),
+            "{err}"
         );
     }
 
@@ -2264,170 +1664,6 @@ workflow(type = "playbook", tasks = [options, work])
     }
 
     #[test]
-    fn scored_judge_cannot_claim_the_task_objective() {
-        let m: Manifest = toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            objective = "task"
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-        "#,
-        )
-        .expect("parses");
-        let err = m.validate().expect_err("objective task is reserved");
-        assert!(err.to_string().contains("reserved"), "{err:#}");
-    }
-
-    #[test]
-    fn composite_still_requires_a_judge() {
-        let err = match toml::from_str::<CompositeManifest>(
-            r#"
-            [composite]
-            name = "c"
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-            [[component]]
-            domain = "x"
-        "#,
-        ) {
-            Ok(_) => panic!("a composite without [judge] must not parse"),
-            Err(e) => e,
-        };
-        assert!(err.to_string().contains("judge"), "{err}");
-    }
-
-    /// `[preflight]` on a codegen manifest: the rung ladder, the `{mode}` fan-out list it needs,
-    /// and the optional baseline rung.
-    fn preflight_manifest(preflight: &str, modes: &str) -> String {
-        format!(
-            r#"
-            [repo]
-            path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            objective = "v"
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-            [measure]
-            gpus = 2
-            [measure.build]
-            base_image = "reg/base:latest"
-            mutable_kwargs = {{ mode = {modes} }}
-            {preflight}
-        "#
-        )
-    }
-
-    #[test]
-    fn preflight_parses_its_ladder_and_baseline() {
-        let m: Manifest = toml::from_str(&preflight_manifest(
-            r#"
-            [preflight]
-            commands = ["gate.py --rung 1 --mode {mode}", "gate.py --rung 2 --digest {digest}"]
-            baseline = "gate.py --rung 3 --digest {digest}"
-        "#,
-            r#"["derive", "full"]"#,
-        ))
-        .expect("preflight parses");
-        m.validate().expect("a declared mode list satisfies {mode}");
-        let cfg = m.preflight.expect("[preflight] present");
-        assert_eq!(cfg.commands.len(), 2);
-        assert_eq!(
-            cfg.baseline.as_deref(),
-            Some("gate.py --rung 3 --digest {digest}")
-        );
-        assert_eq!(
-            m.measure.and_then(|x| x.build_modes()),
-            Some(vec!["derive".to_string(), "full".to_string()]),
-            "the {{mode}} fan-out list comes from [measure.build].mutable_kwargs.mode"
-        );
-    }
-
-    #[test]
-    fn preflight_rejects_an_unknown_key() {
-        let parsed = toml::from_str::<Manifest>(&preflight_manifest(
-            r#"
-            [preflight]
-            commands = ["gate.py"]
-            rungs = 3
-        "#,
-            r#"["derive"]"#,
-        ));
-        let err = match parsed {
-            Err(e) => e,
-            Ok(_) => panic!("unknown [preflight] key is a typo, not a feature"),
-        };
-        assert!(err.to_string().contains("rungs"), "{err}");
-    }
-
-    #[test]
-    fn preflight_rejects_an_empty_ladder() {
-        let m: Manifest = toml::from_str(&preflight_manifest(
-            "[preflight]\ncommands = []\n",
-            r#"["derive"]"#,
-        ))
-        .unwrap();
-        let err = m.validate().expect_err("an empty ladder validates nothing");
-        assert!(
-            err.to_string().contains("[preflight].commands is empty"),
-            "{err:#}"
-        );
-    }
-
-    #[test]
-    fn preflight_mode_placeholder_needs_a_declared_mode_list() {
-        // No [measure] at all: nothing to fan {mode} out over.
-        let bare = r#"
-            [repo]
-            path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            objective = "v"
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-            [preflight]
-            commands = ["gate.py --mode {mode}"]
-        "#;
-        let m: Manifest = toml::from_str(bare).unwrap();
-        let err = m
-            .validate()
-            .expect_err("{mode} with no [measure] is unexpandable");
-        assert!(
-            err.to_string()
-                .contains("[measure.build].mutable_kwargs.mode"),
-            "the error names the missing key: {err:#}"
-        );
-        // Declared but empty is the same verdict: zero expansions means the rung never runs.
-        let m: Manifest = toml::from_str(&preflight_manifest(
-            "[preflight]\ncommands = [\"gate.py --mode {mode}\"]\n",
-            "[]",
-        ))
-        .unwrap();
-        let err = m
-            .validate()
-            .expect_err("an empty mode list expands to nothing");
-        assert!(
-            err.to_string()
-                .contains("[measure.build].mutable_kwargs.mode"),
-            "{err:#}"
-        );
-    }
-
-    #[test]
     fn parses_and_validates_workspace_carry_forward() {
         let manifest = |carry: &str| {
             format!(
@@ -2436,9 +1672,6 @@ workflow(type = "playbook", tasks = [options, work])
             path = "."
             [workspace]
             carry_forward = {carry}
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -2503,9 +1736,6 @@ workflow(type = "playbook", tasks = [options, work])
             [workspace]
             carry_forward = ["cross-trace/"]
             {artifact}
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -2573,10 +1803,6 @@ workflow(type = "playbook", tasks = [options, work])
         let base = r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            objective = "v"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -2603,10 +1829,6 @@ workflow(type = "playbook", tasks = [options, work])
                 r#"
                 [repo]
                 path = "."
-                [judge]
-                measure_cmd = "m"
-                direction = "higher"
-                objective = "v"
                 [agent]
                 backend = "command"
                 agent_cmd = "a"
@@ -2627,10 +1849,6 @@ workflow(type = "playbook", tasks = [options, work])
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            objective = "v"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -2647,10 +1865,6 @@ workflow(type = "playbook", tasks = [options, work])
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            objective = "v"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -2728,250 +1942,6 @@ workflow(type = "playbook", tasks = [options, work])
     /// for real domain packs, which live out of tree.
     fn fixture_domains() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/domains")
-    }
-
-    #[test]
-    fn command_world_fixture_manifests_parse_and_build() {
-        // A CommandWorld domain pack (the alpha fixture) must satisfy the contract: parse, name a
-        // CommandWorld (deployment snapshot/restore), and a lower-is-better CommandJudge.
-        let alpha_dir = fixture_domains().join("alpha");
-        for name in ["crucible.toml", "crucible.test.toml"] {
-            let m =
-                Manifest::load(&alpha_dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            assert_eq!(
-                m.direction().unwrap(),
-                Direction::Lower,
-                "{name} lower wins"
-            );
-            assert!(
-                m.world.snapshot_cmd.is_some() && m.world.restore_cmd.is_some(),
-                "{name} drives the rig as a CommandWorld"
-            );
-            assert!(
-                m.agent.env.contains_key("ANTHROPIC_VERTEX_PROJECT_ID"),
-                "{name} carries Vertex creds in [agent].env"
-            );
-            // Goal must be resolvable (inline or a readable manifest-relative file).
-            match (&m.agent.goal, &m.agent.goal_file) {
-                (Some(_), _) => {}
-                (None, Some(f)) => {
-                    assert!(alpha_dir.join(f).exists(), "{name} goal_file {f} exists")
-                }
-                (None, None) => panic!("{name} has neither goal nor goal_file"),
-            }
-        }
-    }
-
-    #[test]
-    fn composite_fixture_parses_and_resolves() {
-        // A combined domain must parse, name its components, resolve each to a sibling component
-        // domain dir, and build a multi-workspace world + the combined judge, all from config, no
-        // engine special-casing. Both the base manifest and the issue overlays load.
-        let dir = fixture_domains().join("gamma");
-        let m = CompositeManifest::load(&dir.join("crucible.toml")).expect("base composite parses");
-        assert_eq!(m.composite.name, "gamma");
-        assert_eq!(m.direction().unwrap(), Direction::Higher);
-        let comps: Vec<&str> = m.components.iter().map(|c| c.domain.as_str()).collect();
-        assert_eq!(comps, ["alpha", "beta"], "components in order");
-
-        // Goal + composite method prompt resolve on disk.
-        let goal = m.agent.goal_file.as_ref().expect("goal_file");
-        assert!(dir.join(goal).exists(), "goal_file {goal} exists");
-        let prompt = m.agent.method_prompt.as_ref().expect("method_prompt");
-        assert!(dir.join(prompt).exists(), "method_prompt {prompt} exists");
-
-        // Components co-locate under the composite's base workspace (each a subdir); their own domain
-        // manifests load (for [repo]/setup) and domain_dir points at the component pack.
-        let cr = m.resolve_components(&dir).expect("resolve components");
-        assert_eq!(cr.len(), 2);
-        assert_eq!(cr[0].name, "alpha");
-        assert!(
-            cr[0].workspace.ends_with("domains/gamma/workspace/alpha"),
-            "alpha checkout co-located under composite base: {}",
-            cr[0].workspace.display()
-        );
-        assert!(
-            cr[0].domain_dir.ends_with("domains/alpha"),
-            "domain_dir points at the component pack: {}",
-            cr[0].domain_dir.display()
-        );
-        assert!(
-            cr[1].workspace.ends_with("domains/gamma/workspace/beta"),
-            "beta checkout co-located: {}",
-            cr[1].workspace.display()
-        );
-
-        // World + judge build (no fs touched; workspaces need not exist yet).
-        m.build_world(&dir).expect("build composite world");
-        m.build_judge(&dir).expect("build composite judge");
-
-        // The issue overlays are the same shape with their own goal/prompt/gate, each must parse +
-        // resolve + build.
-        for (file, name) in [
-            ("crucible.delta.toml", "delta"),
-            ("crucible.omega.toml", "omega"),
-        ] {
-            let o = CompositeManifest::load(&dir.join(file))
-                .unwrap_or_else(|e| panic!("{file}: {e:#}"));
-            assert_eq!(o.composite.name, name);
-            assert!(
-                dir.join(o.agent.goal_file.as_ref().unwrap()).exists(),
-                "{file} goal"
-            );
-            assert!(
-                dir.join(o.agent.method_prompt.as_ref().unwrap()).exists(),
-                "{file} prompt"
-            );
-            o.build_world(&dir)
-                .unwrap_or_else(|e| panic!("{file} build_world: {e:#}"));
-            o.build_judge(&dir)
-                .unwrap_or_else(|e| panic!("{file} build_judge: {e:#}"));
-        }
-    }
-
-    #[test]
-    fn component_pr_repos_maps_only_declared_forks() {
-        // The multi-fork publish map: only components that declare a `pr_repo` are returned, keyed by
-        // component name. A component without one is silently absent (no PR, S3 record only).
-        let m: CompositeManifest = toml::from_str(
-            r#"
-            [composite]
-            name = "x"
-            [[component]]
-            domain  = "vllm"
-            pr_repo = "wseaton/vllm"
-            [[component]]
-            domain  = "epp"
-            pr_repo = "wseaton/llm-d-router"
-            [[component]]
-            domain = "coordinator"
-            [agent]
-            goal = "g"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-        "#,
-        )
-        .expect("parses with per-component pr_repo");
-        assert_eq!(
-            m.component_pr_repos(),
-            vec![
-                ("vllm".to_string(), "wseaton/vllm".to_string()),
-                ("epp".to_string(), "wseaton/llm-d-router".to_string()),
-            ],
-            "only forked components map; coordinator (no pr_repo) is absent"
-        );
-    }
-
-    #[test]
-    fn overlay_fixture_declares_both_forks() {
-        // An overlay must carry both component forks so the native publisher opens both PRs.
-        let dir = fixture_domains().join("gamma");
-        let m = CompositeManifest::load(&dir.join("crucible.delta.toml")).expect("overlay parses");
-        assert_eq!(
-            m.component_pr_repos(),
-            vec![
-                ("alpha".to_string(), "example/alpha-fork".to_string()),
-                ("beta".to_string(), "example/beta-fork".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn composite_rejects_single_component() {
-        let one = r#"
-            [composite]
-            name = "x"
-            [[component]]
-            domain = "vllm"
-            [agent]
-            goal = "g"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-        "#;
-        let m: CompositeManifest = toml::from_str(one).unwrap();
-        assert!(m.validate().is_err(), "a composite needs >= 2 components");
-    }
-
-    #[test]
-    fn composite_rejects_carry_forward() {
-        let text = r#"
-            [composite]
-            name = "x"
-            [[component]]
-            domain = "vllm"
-            [[component]]
-            domain = "kernels"
-            [workspace]
-            carry_forward = ["codegen-out"]
-            [agent]
-            goal = "g"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-        "#;
-        let m: CompositeManifest = toml::from_str(text).unwrap();
-        let err = match m.validate() {
-            Err(e) => e.to_string(),
-            Ok(()) => panic!("composite carry_forward must be rejected, not silently ignored"),
-        };
-        assert!(err.contains("carry_forward"), "{err}");
-    }
-
-    #[test]
-    fn composite_rejects_agent_overrides() {
-        let text = r#"
-            [composite]
-            name = "x"
-            [[component]]
-            domain = "vllm"
-            [[component]]
-            domain = "kernels"
-            [agent]
-            goal = "g"
-            [agent.overrides]
-            allow = ["model"]
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-        "#;
-        let m: CompositeManifest = toml::from_str(text).unwrap();
-        let err = match m.validate() {
-            Err(e) => e.to_string(),
-            Ok(()) => panic!("composite [agent.overrides] must be rejected, not silently ignored"),
-        };
-        assert!(err.contains("[agent.overrides]"), "{err}");
-    }
-
-    /// A composite's own `[judge]` and `[world]` commands run outside the sandbox too, so its
-    /// edition gates their env lists the way a single manifest's does, and its workflow carries
-    /// the edition.
-    #[test]
-    fn a_composite_env_list_needs_edition_two() {
-        let text = |edition: &str| {
-            format!(
-                "{edition}\n[composite]\nname = \"x\"\n[[component]]\ndomain = \"vllm\"\n\
-                 [[component]]\ndomain = \"kernels\"\n[agent]\ngoal = \"g\"\n[judge]\nmeasure_cmd \
-                 = \"m\"\ndirection = \"higher\"\n[world]\napply_cmd = \"a\"\nenv = \
-                 [\"KUBECONFIG\"]\n[workflow]\ntype = \"custom\"\nfile = \"graph.star\"\n"
-            )
-        };
-        let m: CompositeManifest = toml::from_str(&text("")).unwrap();
-        let err = m
-            .checked()
-            .err()
-            .expect("an edition-1 composite took an env list");
-        assert!(
-            err.to_string()
-                .starts_with("[world].env needs `edition = 2`"),
-            "{err}"
-        );
-
-        let m: CompositeManifest = toml::from_str(&text("edition = 2")).unwrap();
-        let m = m.checked().expect("an edition-2 composite declares env");
-        assert_eq!(m.edition, Edition::Two);
-        assert_eq!(m.workflow.as_ref().unwrap().edition, Edition::Two);
     }
 
     fn launch(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
@@ -3118,7 +2088,7 @@ workflow(type = "playbook", tasks = [options, work])
         assert!(err.to_string().contains("setup_cmd"), "{err:#}");
         assert!(
             toml::from_str::<Manifest>(
-                "[repo]\nurl = \"u\"\nref = \"HEAD~1\"\n[agent]\ngoal = \"g\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"lower\"\n"
+                "[repo]\nurl = \"u\"\nref = \"HEAD~1\"\n[agent]\ngoal = \"g\"\n"
             )
             .is_err(),
             "a written ref is held to the same grammar"
@@ -3261,54 +2231,13 @@ workflow(type = "playbook", tasks = [options, work])
     }
 
     #[test]
-    fn broker_enabled_requires_bin() {
-        // Each domain ships its own broker binary (it injects the domain resolver into the generic
-        // crucible-broker engine), so there's no default bin: enabling the broker without naming one
-        // is a config error caught at load, not a silent spawn of the empty string.
-        let base = r#"
-            [repo]
-            path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            [agent]
-            backend = "openshell"
-            goal = "g"
-            [agent.broker]
-            enabled = true
-        "#;
-        let m: Manifest = toml::from_str(base).unwrap();
-        assert!(
-            m.validate().is_err(),
-            "enabled broker with no bin must fail validation"
-        );
-        let m2: Manifest =
-            toml::from_str(&format!("{base}\n            bin = \"my-domain-broker\"")).unwrap();
-        assert!(m2.validate().is_ok(), "naming the bin satisfies it");
-    }
-
-    #[test]
     fn config_only_fixture_parses() {
-        // A config-only pack (the beta fixture) must satisfy the contract from config alone: parse,
-        // a higher-is-better gate, a resolvable goal + method prompt, and no [world] (GitWorld). This
-        // is the onboarding-interface canary, if a manifest field changes shape, this fails before a
-        // new domain author hits it.
         let dir = fixture_domains().join("beta");
         let m = Manifest::load(&dir.join("crucible.toml")).expect("beta manifest parses");
-        assert_eq!(
-            m.direction().unwrap(),
-            Direction::Higher,
-            "throughput: higher wins"
-        );
         let goal = m.agent.goal_file.as_ref().expect("goal_file");
         assert!(dir.join(goal).exists(), "goal_file {goal} exists");
         let prompt = m.agent.method_prompt.as_ref().expect("method_prompt");
         assert!(dir.join(prompt).exists(), "method_prompt {prompt} exists");
-        assert!(
-            m.world.snapshot_cmd.is_none() && m.world.restore_cmd.is_none(),
-            "skeleton is GitWorld: no rig snapshot/restore yet"
-        );
-        assert!(!m.agent.broker.enabled, "broker off in the skeleton");
     }
 
     /// An issue-overlay pack with a frozen judge harness (the alpha issue fixture) must parse +
@@ -3321,7 +2250,6 @@ workflow(type = "playbook", tasks = [options, work])
         let f = m.agent.goal_file.as_ref().expect("goal_file");
         assert!(alpha_dir.join(f).exists(), "goal_file {f} exists");
         let ws = alpha_dir.join(&m.workspace.dir);
-        m.build_judge(ws.clone(), vec![]).expect("build_judge");
         // The frozen harness must be baked + resolve under the manifest dir.
         let injects = m.resolved_injects(&alpha_dir, &ws).unwrap();
         assert_eq!(injects.len(), 1, "the overlay injects exactly the harness");
@@ -3337,9 +2265,6 @@ workflow(type = "playbook", tasks = [options, work])
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -3357,9 +2282,6 @@ workflow(type = "playbook", tasks = [options, work])
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -3390,9 +2312,6 @@ workflow(type = "playbook", tasks = [options, work])
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -3484,10 +2403,7 @@ workflow(type = "playbook", tasks = [options, work])
         let go = &m.agent.sandbox["go"];
         assert_eq!(go.image, "ghcr.io/acme/sandbox-go@sha256:bb");
         assert_eq!(go.secrets, ["jira"]);
-        assert!(
-            go.relays.is_empty() && !go.broker,
-            "nothing else unless listed"
-        );
+        assert!(go.relays.is_empty(), "nothing else unless listed");
         assert_eq!(go.endpoints, ["proxy.golang.org:443:read-only"]);
         let crate::plan::ir::TaskKind::Agent { sandbox, .. } =
             &m.workflow.as_ref().unwrap().tasks[0].task
@@ -3648,10 +2564,6 @@ workflow(type = "playbook", tasks = [options, work])
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "lower"
-            typo_field = 3
         "#,
         );
         assert!(bad.is_err(), "deny_unknown_fields should reject typos");
@@ -3669,10 +2581,6 @@ workflow(type = "playbook", tasks = [options, work])
             r#"
 [repo]
 path = "."
-[judge]
-measure_cmd = "./measure.nu"
-direction = "higher"
-objective = "value"
 [agent]
 backend = "command"
 agent_cmd = "./bump.nu"
@@ -3760,9 +2668,6 @@ dst = "traces/median_block.txt"
         backend = "command"
         agent_cmd = "true"
         goal = "committed goal"
-        [judge]
-        measure_cmd = "m"
-        direction = "higher"
     "#;
 
     #[test]
@@ -3813,9 +2718,6 @@ dst = "traces/median_block.txt"
             backend = "command"
             agent_cmd = "true"
             goal = "committed goal"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
         "#;
         std::fs::write(dir.join("crucible.toml"), manifest).expect("write manifest");
         let m = Manifest::load_frozen(&dir.join("crucible.toml")).expect("load_frozen");
@@ -3953,9 +2855,6 @@ dst = "traces/median_block.txt"
 
         let scored: Manifest = toml::from_str(
             r#"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [agent]
             backend = "command"
             agent_cmd = "a"
@@ -4005,10 +2904,6 @@ dst = "traces/median_block.txt"
     const VARIANTS: &str = r#"
         [repo]
         path = "."
-        [judge]
-        measure_cmd = "./m.nu"
-        direction = "higher"
-        objective = "value"
         [agent]
         backend = "openshell"
         model = "base-model"
@@ -4040,10 +2935,7 @@ dst = "traces/median_block.txt"
             "[agent] is replaced whole, so the base model does not carry over"
         );
         assert_eq!(selected.variant, Some(offline()));
-        assert_eq!(
-            selected.judge.map(|j| j.measure_cmd),
-            base.judge.map(|j| j.measure_cmd)
-        );
+        assert_eq!(selected.repo.path, base.repo.path);
     }
 
     #[test]

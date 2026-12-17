@@ -1,10 +1,9 @@
 # paper
 
-The playbook lane against real work: read a speculative-decoding paper and produce an
+A playbook against real work: read a speculative-decoding paper and produce an
 implementation spec for [vllm-project/speculators](https://github.com/vllm-project/speculators).
 
-Unlike the other examples this one **costs money and calls a real model**. It exists because the
-lane's mechanisms are only worth as much as they are on a real task, and every one of them fires
+Unlike the other examples this one **costs money and calls a real model**. Every mechanism fires
 here: a required parameter, a prompt span marked as external input, a skill assembled from a
 shipped `SKILL.md`, a declared file captured and committed to git memory, launcher-supplied
 ceilings, and a verdict a deterministic command decides rather than the agent.

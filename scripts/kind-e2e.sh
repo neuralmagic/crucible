@@ -41,17 +41,12 @@
 #   W  a webhook adopted from a converted foreign encoding fires its adopted tree after the
 #      playbook is re-registered, keeps the encoding's bytes, and records and serves that tree's
 #      exposure; a one-shot against the new revision runs the new tree
-#   S  steering rows reach the run as STEER.md in a per-run inputs key beside the untouched pack,
-#      count against the delivery budget, and satisfy an inject the pack does not ship
 #   K  a schedule's cursor file reaches the run in the inputs key, at the pack root or under
 #      state/ (also over a state PVC), and a draft-head schedule fires the newest compiled tree,
 #      not a newer save that does not compile
 #   X  a registry row re-registered or deleted between authorization and save refuses a launch,
 #      schedule, schedule edit, webhook, or one-shot with 409 or 404, and stores nothing
-#   Q  an approved direct autoresearch pack plans and delivers the tree its scope froze, not one
-#      written to its pack row afterwards, and its approval evidence reads SCOPE.md from the
-#      stored tree (needs the controller built with the autoresearch lane)
-#   O  the local executor runs a stored tree with its steering beside it; a tampered tree refuses
+#   O  the local executor runs a stored tree; a tampered tree refuses
 #      its launch and parks one queued before the tamper
 #   V  conversion makes a draft-sourced rev its tree and pins a secret binding and a fork to it, so
 #      neither is stale or moved across restarts and an identical republish, while new content
@@ -71,10 +66,6 @@
 #      ServiceAccount token projected; completion revokes the token; a person reads the evidence
 #      over the API; a rerun launch's pod fetches its parent's evidence over its own token, reuses
 #      the parent's passing task, and passes the task it reran
-#   JT a scope pod running the engine uploads its pack and transcript under its own name on its
-#      turn's pod token, matching the digests its termination manifest reports; the token writes
-#      no other pod's evidence and no run's, a person cannot write a turn's, and a revoked token
-#      is refused
 #   Y  examples/schema-repair through the controller: the draft's compiled graph and the run's
 #      admitted plan parse with schema-typed fields and files, the agent whose first turn breaks
 #      its file's schema passes after one repair turn, the mapped instance that never fixes its
@@ -97,8 +88,8 @@
 #      BuilditSweep reaps orphaned active buildit Jobs while preserving Complete Jobs; and buildit
 #      mcp deletes its run's active Jobs on SIGTERM while preserving Complete Jobs
 # The scenarios run in three shards at once, each on its own kind cluster, database, and controller
-# ports, sharing one registry and loop image: store (A P U F C B D L T I W E X Q V M), pods
-# (H R S K Y JP JT BC), and lease (O J N), in scripts/kind-e2e/<shard>.sh. Arguments name the shards to run.
+# ports, sharing one registry and loop image: store (A P U F C B D L T I W E X V M), pods
+# (H R K Y JP BC), and lease (O J N), in scripts/kind-e2e/<shard>.sh. Arguments name the shards to run.
 # The kueue shard (KQ) runs only when named: it installs Kueue KUEUE_VERSION on its cluster and
 # builds crucible-kueue and the crucible_kueue Python extension from this checkout.
 # Needs docker, kind, kubectl, jq, curl, git, shasum, openssl. Uses $DATABASE_URL and $PG_CONTAINER when
@@ -279,7 +270,7 @@ run_controller() {
         ${DISCOVERY_SECS:+CONTROLLER_DISCOVERY_CADENCE_SECS=$DISCOVERY_SECS} \
         CONTROLLER_DEV_IDENTITY=e2e CONTROLLER_ADMINS=e2e \
         CONTROLLER_SESSION_SECURE=false \
-        CONTROLLER_PLAYBOOK_EXECUTOR=pod CONTROLLER_SCOPE_EXECUTOR=disabled \
+        CONTROLLER_PLAYBOOK_EXECUTOR=pod \
         CONTROLLER_DEPLOY_PROFILE="$4" CONTROLLER_POD_NAMESPACE="$NS" \
         CONTROLLER_STATE_DIR="$WORK/state" CONTROLLER_SCRATCH_DIR="$WORK/scratch" \
         CRUCIBLE_BIN="$BIN/crucible" FORGE_INSECURE_REGISTRIES="localhost:$REGPORT" \
@@ -823,15 +814,6 @@ clone_template() {
     pass "[$1] a draft templated from $3 holds $4"
 }
 
-# insert_steering <key> <seq> <body>: record a steering row for a launch, stamped 2026-10-01Z.
-insert_steering() {
-    { printf '%s\n' "\\set body '$3'"; cat; } <<'SQL' | sql -v slug="$(slug "$1")" -v seq="$2"
-INSERT INTO pack_steering (issue_slug, seq, body_md, author, created_at)
-VALUES (:'slug', :'seq', :'body', 'e2e', '2026-10-01T00:00:00Z');
-SQL
-}
-STEER_STAMP='<!-- steer @1790812800 by control -->'
-
 # run_shard <name> <index>: the scenarios in scripts/kind-e2e/<name>.sh against the shard's own
 # cluster, database, and controller ports.
 run_shard() {
@@ -916,9 +898,8 @@ done
 CREATE_PIDS=()
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    log "building the controller, crux, buildit, and crucible for the host with the autoresearch lane"
-    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux -p buildit \
-        --bins --features crucible/autoresearch,crucible-controller/autoresearch)
+    log "building the controller, crux, buildit, and crucible for the host"
+    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux -p buildit --bins)
 fi
 BIN="$ROOT/target/debug"
 CONTROLLER_BIN="$BIN/crucible-controller"
@@ -949,7 +930,7 @@ else
         -v "kind-e2e-target-$NODE_ARCH-$(printf %s "$ROOT" | shasum -a 256 | cut -c1-12)":/ctarget \
         -v "$TOP/image":/out \
         -e CARGO_TARGET_DIR=/ctarget -e SQLX_OFFLINE=true -e CARGO_PROFILE_DEV_DEBUG=0 \
-        rust:1-bookworm sh -c 'export RUSTUP_TOOLCHAIN=$(ls /usr/local/rustup/toolchains | head -n1) && cargo build --locked -q -p crucible --features autoresearch --bin crucible && cp /ctarget/debug/crucible /out/ && strip /out/crucible'
+        rust:1-bookworm sh -c 'export RUSTUP_TOOLCHAIN=$(ls /usr/local/rustup/toolchains | head -n1) && cargo build --locked -q -p crucible --bin crucible && cp /ctarget/debug/crucible /out/ && strip /out/crucible'
     LOOP_BASE="${LOOP_BASE:-debian:bookworm-slim}"
 fi
 CONTRACT_VERSION=$("$BIN/crucible" --contract-version)

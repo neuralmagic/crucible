@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use crucible::plan::ir::ValidPlan;
 use crucible::plan::resume::plan_digest;
 use crucible::plan::starlark::compile_file_with;
-use crucible::plan::template::iteration_template;
-use crucible::plan::workflow::{WorkflowCaps, WorkflowCfg, WorkflowType};
+use crucible::plan::workflow::WorkflowCfg;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -37,14 +36,7 @@ fn files(dir: &Path, keep: &dyn Fn(&Path) -> bool, found: &mut Vec<PathBuf>) {
 }
 
 fn admitted(workflow: &WorkflowCfg) -> ValidPlan {
-    match workflow.workflow_type {
-        WorkflowType::Playbook => workflow.playbook_plan().unwrap(),
-        lane => iteration_template(
-            Some(workflow),
-            &WorkflowCaps::for_lane(lane).with_persistent_sessions(),
-        )
-        .unwrap(),
-    }
+    workflow.playbook_plan().unwrap()
 }
 
 const PARAMS: [(&str, &str, &str); 4] = [

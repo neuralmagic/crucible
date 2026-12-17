@@ -29,7 +29,6 @@ pub enum Detail {
     Team(String),
     Provider(String),
     Webhook(String),
-    Issue(String),
 }
 
 #[derive(Clone)]
@@ -166,7 +165,6 @@ impl App {
                 Page::Teams => self.remote.desk.team.clone().map(Detail::Team),
                 Page::Providers => self.remote.desk.provider.clone().map(Detail::Provider),
                 Page::Triggers => self.remote.desk.webhook.clone().map(Detail::Webhook),
-                Page::Issues => self.remote.desk.issue.clone().map(Detail::Issue),
                 _ => None,
             },
         }
@@ -223,7 +221,6 @@ impl App {
             Page::Teams => self.remote.desk.team = None,
             Page::Providers => self.remote.desk.provider = None,
             Page::Triggers => self.remote.desk.webhook = None,
-            Page::Issues => self.remote.desk.issue = None,
             _ => {}
         }
         match to.detail {
@@ -237,7 +234,6 @@ impl App {
                 self.remote.desk.provider = Some(id);
             }
             Some(Detail::Webhook(id)) => self.remote.desk.webhook = Some(id),
-            Some(Detail::Issue(id)) => self.remote.desk.issue = Some(id),
             None => {}
         }
         self.sync_live();

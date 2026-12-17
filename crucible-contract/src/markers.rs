@@ -2,36 +2,6 @@
 //! `crucible` and `crucible-controller` both use these single definitions, so the two sides
 //! cannot drift.
 
-/// Prefix of the single-line verdict marker `crucible rank-grounded --marker` prints last, so the
-/// verdict JSON survives the podman/git noise ahead of it in the turn pod's logs.
-pub const VERDICT_MARKER: &str = "CRUCIBLE_VERDICT:";
-
-/// Prefix of the single-line scope-report marker `crucible scope --propose --json --marker` prints
-/// last, the terminal result of a scope turn.
-pub const SCOPE_REPORT_MARKER: &str = "CRUCIBLE_SCOPE_REPORT:";
-
-/// Prefix of the interim per-round progress marker a scope turn prints at each refine-round
-/// boundary. This is a progress hint rather than a result; it is relayed live and never persisted.
-pub const SCOPE_PROGRESS_MARKER: &str = "CRUCIBLE_SCOPE_PROGRESS:";
-
-/// Prefix of the within-round activity marker the scope turn prints while an agent turn streams
-/// (tool calls, text snippets, usage samples). Relayed live and never persisted.
-pub const SCOPE_ACTIVITY_MARKER: &str = "CRUCIBLE_SCOPE_ACTIVITY:";
-
-/// Prefix of the within-turn activity marker the grounded ranking turn prints while the agent
-/// streams (stage narration, tool calls, agent stderr). Relayed live and never persisted.
-pub const RANK_ACTIVITY_MARKER: &str = "CRUCIBLE_RANK_ACTIVITY:";
-
-/// Prefix of the transcript marker a scope turn prints just before its report marker: base64 of
-/// the gzipped session NDJSON the propose/refine/adversary turns streamed.
-pub const SCOPE_TRANSCRIPT_MARKER: &str = "CRUCIBLE_SCOPE_TRANSCRIPT:";
-
-/// Prefix of the pack marker a SURVIVING scope turn prints before its report marker: base64 of the
-/// gzipped tar of the frozen pack directory (or an `{"error":…}` payload when the pack couldn't be
-/// emitted whole). With `scope_executor = pod` this marker is the only channel that returns the
-/// pack to the controller.
-pub const SCOPE_PACK_MARKER: &str = "CRUCIBLE_SCOPE_PACK:";
-
 /// The fragment identifying the loop-run wrapper's session delimiter line
 /// (`=== SESSION (rc=$rc) ===`): everything after the LAST such line in the pod's logs is the
 /// `cat` of the run's `state/session.jsonl`.

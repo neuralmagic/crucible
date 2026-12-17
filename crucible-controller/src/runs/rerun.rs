@@ -378,13 +378,11 @@ mod tests {
             pool,
             &NewRun {
                 run_id: run_id.to_string(),
-                scope: None,
                 issue: Some(key.to_string()),
                 identity_digest: None,
                 status: "done".to_string(),
                 pod: None,
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )
@@ -411,13 +409,11 @@ mod tests {
             &pool,
             &NewRun {
                 run_id: "run-pod-parent".to_string(),
-                scope: None,
                 issue: Some("playbook:survey:1".to_string()),
                 identity_digest: None,
                 status: "error".to_string(),
                 pod: Some("run-pod-parent".to_string()),
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )

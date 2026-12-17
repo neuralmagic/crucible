@@ -1,5 +1,5 @@
 # produces: ghcr.io/neuralmagic/crucible
-# Domain-neutral runtime image: the crucible engine + crucible-broker + forge + buildit bins on a
+# Domain-neutral runtime image: the crucible engine + forge + buildit bins on a
 # self-contained UBI10/OpenShell runtime. Crucible drives the agent directly over OpenShell
 # (podman as the compute driver), the agent runs inside the sandbox image OpenShell launches
 # at runtime, NOT in this image. No domain pack is baked in: mount one at /opt/crucible/domains
@@ -56,8 +56,7 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-
 WORKDIR /src
 COPY . .
 # The same bins, flags and staging docker.yml uses, so the packaged output matches CI's.
-RUN cargo build --release --locked -p crucible -p crucible-broker -p forge -p buildit -p crucible-git --bins \
-    --features crucible/autoresearch \
+RUN cargo build --release --locked -p crucible -p buildit -p crucible-git --bins \
     && mkdir -p /prebuilt/bin \
     && find target/release -maxdepth 1 -type f -executable -exec cp {} /prebuilt/bin/ \; \
     && ls -la /prebuilt/bin/ \
@@ -177,7 +176,7 @@ RUN curl -fsSL -o /tmp/rex.tar.gz \
     && chmod +x /usr/local/bin/rex \
     && rm -f /tmp/rex.tar.gz
 
-# crucible (engine) + crucible-broker + forge + buildit bins on PATH (compiled by the `bins` stage above).
+# crucible (engine) + forge + buildit bins on PATH (compiled by the `bins` stage above).
 COPY --from=bins /prebuilt/bin/ /usr/local/bin/
 # crucible_kueue, the client a pack's command and evaluate tasks import to reach crucible-kueue.
 COPY --from=bins /prebuilt/python/ /opt/crucible/python/

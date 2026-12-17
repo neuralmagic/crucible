@@ -30,8 +30,6 @@ pub(crate) struct Version {
     git_sha: &'static str,
     /// The controller crate's version.
     version: &'static str,
-    /// Whether the autoresearch lane is running: built in and switched on.
-    autoresearch: bool,
 }
 
 /// `GET /api/version` — the commit this controller is running.
@@ -44,16 +42,10 @@ pub(crate) struct Version {
     path = "/api/version",
     responses((status = 200, description = "The running build", body = Version))
 )]
-pub(crate) async fn version(
-    #[cfg(feature = "autoresearch")] State(state): State<ApiState>,
-) -> Json<Version> {
+pub(crate) async fn version() -> Json<Version> {
     Json(Version {
         git_sha: env!("CRUCIBLE_GIT_SHA"),
         version: env!("CARGO_PKG_VERSION"),
-        #[cfg(feature = "autoresearch")]
-        autoresearch: state.autoresearch,
-        #[cfg(not(feature = "autoresearch"))]
-        autoresearch: false,
     })
 }
 
@@ -77,11 +69,9 @@ pub(crate) struct Whoami {
     /// The teams the caller reaches in their own right, with the role held and how: every team
     /// they may act as, whichever one this request acts as.
     teams: Vec<crate::authz::api::TeamMembershipDto>,
-    /// The team this request acts as (RFC-0003 C-ACT-AS). `role`, `admin` and `entitlements`
+    /// The team this request acts as (RFC-0003 C-ACT-AS). `role` and `admin`
     /// answer for it while set.
     acting_as: Option<crate::authz::model::TeamSlug>,
-    /// The lanes the subject may see and use.
-    entitlements: Vec<crate::authz::entitlement::Entitlement>,
     /// What this deployment has switched on.
     features: Features,
     /// Set while a platform administrator's session views as this user.
@@ -128,7 +118,6 @@ pub(crate) async fn whoami(
         proves_groups: caller.path.carries_groups(),
         teams,
         acting_as: caller.acting_as.as_ref().map(|acting| acting.team.clone()),
-        entitlements: crate::authz::entitlement::of(&state, &caller),
         features: Features {
             agent_tools: state.agent_tools,
             identities: state.identities,
@@ -137,35 +126,29 @@ pub(crate) async fn whoami(
     })
 }
 
-/// The access boundary the `/admin` page renders: the admin/operator login whitelists and the
-/// allowed-org list `POST /api/repos` enforces. A read-only projection of the deploy-pinned
-/// [`crate::identity::auth::Roles`] + [`RepoWhitelist`] config — never runtime-mutable, so there's no PUT
-/// twin (unlike the Lane O2 config knobs). Unguarded like the other `/api/*` reads.
+/// The access boundary the `/admin` page renders: the admin/operator login whitelists. A read-only
+/// projection of the deploy-pinned [`crate::identity::auth::Roles`] config — never runtime-mutable,
+/// so there's no PUT twin (unlike the Lane O2 config knobs). Unguarded like the other `/api/*`
+/// reads.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AccessDto {
     /// GitHub logins in the admin whitelist (`CONTROLLER_ADMINS`); empty means locked-closed.
     pub admins: Vec<String>,
     /// GitHub logins in the operator whitelist (`CONTROLLER_OPERATORS`).
     pub operators: Vec<String>,
-    /// Orgs `POST /api/repos` accepts (`CONTROLLER_ALLOWED_ORGS`); empty locks new-repo adds closed.
-    pub allowed_orgs: Vec<String>,
 }
 
 #[utoipa::path(
     get,
     path = "/api/access",
     responses(
-        (status = 200, description = "The admin/operator login whitelists and the repo-add allowed-org list", body = AccessDto)
+        (status = 200, description = "The admin and operator login whitelists", body = AccessDto)
     )
 )]
 pub(crate) async fn get_access(State(state): State<ApiState>) -> Json<AccessDto> {
     Json(AccessDto {
         admins: state.roles.admins().to_vec(),
         operators: state.roles.operators().to_vec(),
-        #[cfg(feature = "autoresearch")]
-        allowed_orgs: state.repo_whitelist.allowed_orgs().to_vec(),
-        #[cfg(not(feature = "autoresearch"))]
-        allowed_orgs: Vec::new(),
     })
 }
 
@@ -173,7 +156,7 @@ pub(crate) async fn get_access(State(state): State<ApiState>) -> Json<AccessDto>
     get,
     path = "/api/overview",
     responses(
-        (status = 200, description = "Dashboard overview with status/tier counts and caps", body = Overview)
+        (status = 200, description = "Running pods and today's cost against their caps", body = Overview)
     )
 )]
 pub(crate) async fn overview(State(state): State<ApiState>) -> Result<Json<Overview>, ApiError> {
@@ -192,48 +175,4 @@ pub(crate) async fn ledger_summary(
     State(state): State<ApiState>,
 ) -> Result<Json<LedgerSummaryDto>, ApiError> {
     Ok(Json(ledger_summary_dto(&state.db).await?))
-}
-
-/// Today's ledgered spend broken down by cost tag, against the daily ceiling — the dashboard's
-/// answer to "what is the money going to?" now that grounded turns cost real dollars per turn.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct LedgerByTagDto {
-    /// The UTC day the breakdown covers (`YYYY-MM-DD`, always today).
-    pub day: String,
-    /// The daemon's daily cost ceiling, or null when the API runs without caps.
-    pub ceiling: Option<f64>,
-    pub tags: Vec<LedgerTagDto>,
-}
-
-/// One cost tag's summed spend for the day (biggest spender first).
-#[derive(Debug, Serialize, ToSchema)]
-pub struct LedgerTagDto {
-    /// The ledger `kind` the cost booked under (rank-grounded | scope | run | …).
-    pub tag: String,
-    pub total_usd: f64,
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/ledger/by-tag",
-    responses(
-        (status = 200, description = "Today's cost grouped by ledger tag, with the daily ceiling", body = LedgerByTagDto)
-    )
-)]
-pub(crate) async fn ledger_by_tag(
-    State(state): State<ApiState>,
-) -> Result<Json<LedgerByTagDto>, ApiError> {
-    let day = crate::clock::today_utc();
-    let tags = crate::ledger::ledger_day_by_tag(state.db.pool(), &day).await?;
-    Ok(Json(LedgerByTagDto {
-        day,
-        ceiling: state.caps.as_ref().map(|c| c.daily_cost_ceiling),
-        tags: tags
-            .into_iter()
-            .map(|t| LedgerTagDto {
-                tag: t.tag,
-                total_usd: t.total_usd,
-            })
-            .collect(),
-    }))
 }

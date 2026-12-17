@@ -125,7 +125,7 @@ impl Operation for DispatchDefaults {
     }
 }
 
-/// Set one scope's default for one workload class from a JSON body. Admin only.
+/// Set one scope's default for one role from a JSON body. Admin only.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct DispatchDefaultSet {
     #[arg(long)]
@@ -177,7 +177,7 @@ mod tests {
         let default = serde_json::json!({
             "scope_kind": "platform",
             "scope_ref": "",
-            "workload_class": "playbook",
+            "role": "agent",
             "provider": "enmaas",
             "model": null,
             "fallback_provider": "vertex",

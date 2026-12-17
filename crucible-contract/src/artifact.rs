@@ -37,14 +37,10 @@ pub fn lower_hex(bytes: &[u8]) -> String {
 }
 
 /// The Tier 2 artifact kinds. The serde spelling is the `{kind}` path segment of the upload route
-/// (`scope-pack`, `scope-transcript`, `run-session`, `run-files`, `run-commits`, `otel-log`).
+/// (`run-session`, `run-files`, `run-commits`, `otel-log`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ArtifactKind {
-    /// The gzipped tar of a surviving scope turn's frozen pack directory.
-    ScopePack,
-    /// The gzipped session NDJSON of a scope turn's propose/refine/adversary turns.
-    ScopeTranscript,
     /// The gzipped `state/session.jsonl` of a loop run.
     RunSession,
     /// The gzipped tar of a loop run's `state/files`, one directory per task that captured.
@@ -60,8 +56,6 @@ impl ArtifactKind {
     /// The `{kind}` path segment / on-disk subdirectory name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            ArtifactKind::ScopePack => "scope-pack",
-            ArtifactKind::ScopeTranscript => "scope-transcript",
             ArtifactKind::RunSession => "run-session",
             ArtifactKind::RunFiles => "run-files",
             ArtifactKind::RunCommits => "run-commits",
@@ -72,8 +66,6 @@ impl ArtifactKind {
     /// The server-side size cap, in bytes, of the (compressed) artifact body; oversize is a 413.
     pub const fn max_bytes(self) -> u64 {
         match self {
-            ArtifactKind::ScopePack => 16 * MIB,
-            ArtifactKind::ScopeTranscript => 32 * MIB,
             ArtifactKind::RunSession => 128 * MIB,
             ArtifactKind::RunFiles => 256 * MIB,
             ArtifactKind::RunCommits => 64 * MIB,
@@ -82,9 +74,7 @@ impl ArtifactKind {
     }
 
     /// Every kind, for exhaustive iteration in tests and route registration.
-    const ALL: [ArtifactKind; 6] = [
-        ArtifactKind::ScopePack,
-        ArtifactKind::ScopeTranscript,
+    const ALL: [ArtifactKind; 4] = [
         ArtifactKind::RunSession,
         ArtifactKind::RunFiles,
         ArtifactKind::RunCommits,
@@ -254,16 +244,12 @@ mod tests {
 
     #[test]
     fn route_segments_are_exact() {
-        assert_eq!(ArtifactKind::ScopePack.as_str(), "scope-pack");
-        assert_eq!(ArtifactKind::ScopeTranscript.as_str(), "scope-transcript");
         assert_eq!(ArtifactKind::RunSession.as_str(), "run-session");
         assert_eq!(ArtifactKind::OtelLog.as_str(), "otel-log");
     }
 
     #[test]
     fn caps_are_the_adr_values() {
-        assert_eq!(ArtifactKind::ScopePack.max_bytes(), 16 * MIB);
-        assert_eq!(ArtifactKind::ScopeTranscript.max_bytes(), 32 * MIB);
         assert_eq!(ArtifactKind::RunSession.max_bytes(), 128 * MIB);
         assert_eq!(ArtifactKind::OtelLog.max_bytes(), 32 * MIB);
     }
@@ -271,7 +257,7 @@ mod tests {
     #[test]
     fn unknown_kind_is_an_error_not_a_panic() {
         assert!("nope".parse::<ArtifactKind>().is_err());
-        assert!("scope_pack".parse::<ArtifactKind>().is_err()); // underscore instead of the kebab form
+        assert!("run_session".parse::<ArtifactKind>().is_err()); // underscore instead of the kebab form
     }
 
     #[test]

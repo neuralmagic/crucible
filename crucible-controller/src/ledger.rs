@@ -1,6 +1,6 @@
 //! Raw SQL over the cost ledger.
 
-use crate::model::{LedgerDay, LedgerTagTotal};
+use crate::model::LedgerDay;
 use anyhow::{Context, Result};
 use sqlx::PgExecutor;
 
@@ -21,33 +21,6 @@ pub(crate) async fn ledger_summary(ex: impl PgExecutor<'_>, limit: i64) -> Resul
         .into_iter()
         .map(|r| LedgerDay {
             day: r.day,
-            total_usd: r.total_usd,
-        })
-        .collect())
-}
-
-/// One UTC day's ledgered cost grouped by `kind` (the cost tag: rank-grounded / scope / run / …),
-/// biggest spender first — the spend-by-kind dashboard breakdown of [`ledger_day_total`].
-#[tracing::instrument(name = "db.ledger_day_by_tag", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", day = %day), err)]
-pub(crate) async fn ledger_day_by_tag(
-    ex: impl PgExecutor<'_>,
-    day: &str,
-) -> Result<Vec<LedgerTagTotal>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT kind AS "tag!: String", SUM(cost_usd) AS "total_usd!: f64"
-        FROM ledger WHERE substr(ts, 1, 10) = $1
-        GROUP BY kind ORDER BY SUM(cost_usd) DESC, kind ASC
-        "#,
-        day,
-    )
-    .fetch_all(ex)
-    .await
-    .context("ledger_day_by_tag")?;
-    Ok(rows
-        .into_iter()
-        .map(|r| LedgerTagTotal {
-            tag: r.tag,
             total_usd: r.total_usd,
         })
         .collect())

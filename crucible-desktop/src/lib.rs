@@ -40,7 +40,6 @@ mod inspect;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[cfg(not(target_arch = "wasm32"))]
 mod instance;
-mod issues;
 mod keymap;
 mod keys;
 mod kueue;
@@ -288,7 +287,6 @@ pub enum Page {
     Blueprints,
     Clusters,
     Activity,
-    Issues,
     Admin,
     Keys,
     Settings,
@@ -308,7 +306,6 @@ impl Page {
             Page::Blueprints => "blueprints",
             Page::Clusters => "clusters",
             Page::Activity => "activity",
-            Page::Issues => "issues",
             Page::Admin => "admin",
             Page::Keys => "keys",
             Page::Settings => "settings",
@@ -328,7 +325,6 @@ impl Page {
             Page::Blueprints => "Blueprints",
             Page::Clusters => "Clusters",
             Page::Activity => "Activity",
-            Page::Issues => "Issues",
             Page::Admin => "Admin",
             Page::Keys => "API keys",
             Page::Settings => "Settings",
@@ -365,7 +361,7 @@ impl Group {
     pub fn pages(self) -> &'static [Page] {
         match self {
             Group::Inbox => &[Page::Decisions, Page::Approvals],
-            Group::Activity => &[Page::Activity, Page::Issues],
+            Group::Activity => &[Page::Activity],
             Group::Settings => &[
                 Page::Settings,
                 Page::Secrets,
@@ -723,7 +719,6 @@ pub fn run() {
                     Page::Blueprints,
                     Page::Clusters,
                     Page::Activity,
-                    Page::Issues,
                     Page::Admin,
                     Page::Keys,
                 ]

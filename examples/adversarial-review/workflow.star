@@ -1,6 +1,6 @@
-# The complete autoresearch iteration; its type enforces the engine lifecycle.
+# One review round: a coder, two isolated reviewers, a policy gate, and the functional check.
 
-candidate = propose(name = "propose", session = "solver")
+candidate = agent(name = "implement", prompt = "Implement is_prime correctly.", session = "solver")
 
 reviewers = [
     agent(
@@ -28,12 +28,15 @@ gate = command(
     join = "passed",
 )
 
-deployed = apply(name = "apply", depends_on = [gate])
-score = measure(name = "measure", depends_on = [deployed])
-decision = decide(name = "decide", measurement = score)
+score = evaluate(
+    name = "measure",
+    run = "./verify.sh",
+    depends_on = [gate],
+    emits = ["score", "solved"],
+)
 
 workflow(
-    type = "autoresearch",
-    tasks = [candidate] + reviewers + [gate, deployed, score, decision],
-    result = decision,
+    type = "playbook",
+    tasks = [candidate] + reviewers + [gate, score],
+    result = score,
 )

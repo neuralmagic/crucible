@@ -273,7 +273,7 @@ pub(crate) async fn get_tree(
 }
 
 /// One file of the tree stored under `digest`, `None` when the tree holds no such path.
-#[cfg(any(test, feature = "autoresearch"))]
+#[cfg(test)]
 pub(crate) async fn read_file(
     ex: impl PgExecutor<'_>,
     digest: &TreeDigest,
@@ -743,14 +743,6 @@ mod tests {
                     .expect("walk")
                     .tree,
                 expected,
-                "converted {converted}"
-            );
-            #[cfg(feature = "autoresearch")]
-            assert_eq!(
-                crate::playbooks::packs::read_pack_file(&pool, "owner/repo#7", "workflow.star")
-                    .await
-                    .expect("read"),
-                Some(SKELETON_WORKFLOW.to_string()),
                 "converted {converted}"
             );
         }

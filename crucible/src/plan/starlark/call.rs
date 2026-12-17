@@ -1288,7 +1288,7 @@ workflow(type = "playbook", tasks = [plan, t])
     }
 
     #[test]
-    fn autoresearch_and_revise_loops_refuse_a_call() {
+    fn revise_loops_refuse_a_call() {
         let pack = pack(false);
         let revised = compile(
             pack.path(),
@@ -1300,15 +1300,6 @@ workflow(type = "playbook", tasks = [plan, t, review])
         )
         .unwrap_err();
         assert!(revised.contains("revise"), "{revised}");
-        let scored = compile(
-            pack.path(),
-            r#"
-t = call(name = "t", target = triage, params = {"repo": "a"})
-workflow(type = "autoresearch", tasks = [plan, t])
-"#,
-        )
-        .unwrap_err();
-        assert!(scored.contains("call"), "{scored}");
     }
 
     fn watch_pack() -> tempfile::TempDir {
@@ -1750,15 +1741,5 @@ workflow.Playbook([seed, gate, sub, end])
                 .message()
                 .contains("mapped with over")
         );
-    }
-
-    #[test]
-    fn call_helpers_cannot_be_loaded_into_autoresearch() {
-        let pack = pack(false);
-        let source = "load(\"@crucible//calls\", \"Budget\", \"Item\")\nb = Budget(cost = 1)\nworkflow.Autoresearch([])\n";
-        let error = compile_source(source, &pack.path().join("workflow.star"), pack.path())
-            .unwrap_err()
-            .message();
-        assert!(error.contains("not in the autoresearch lane"), "{error}");
     }
 }

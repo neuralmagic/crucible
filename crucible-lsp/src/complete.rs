@@ -62,7 +62,6 @@ impl Completer<'_> {
                             self.snapshot.index.as_deref(),
                             &format!("{receiver}.{name}"),
                             offset,
-                            self.snapshot.context.lane,
                             self.snapshot.context.edition,
                         )
                         .is_some()
@@ -123,7 +122,6 @@ impl Completer<'_> {
             self.snapshot.index.as_deref(),
             callee,
             offset,
-            self.snapshot.context.lane,
             self.snapshot.context.edition,
         )
     }
@@ -147,14 +145,7 @@ impl Completer<'_> {
         }
         crucible::plan::starlark::namespaces::ALIASES
             .iter()
-            .filter(|alias| {
-                alias.namespace == object
-                    && self
-                        .snapshot
-                        .context
-                        .lane
-                        .is_none_or(|lane| alias.lane.includes(lane))
-            })
+            .filter(|alias| alias.namespace == object)
             .filter_map(|alias| {
                 let function = self
                     .reference
@@ -256,10 +247,8 @@ impl Completer<'_> {
                 items.push(item);
             }
         }
-        let lane = self.snapshot.context.lane;
         for function in self.reference.functions_for(self.snapshot.context.edition) {
-            if lane.is_some_and(|lane| !function.lane.includes(lane))
-                || shadowed.contains(crucible::plan::starlark::namespaces::root(function.name))
+            if shadowed.contains(crucible::plan::starlark::namespaces::root(function.name))
                 || !seen.insert(function.name.to_owned())
             {
                 continue;
@@ -615,7 +604,6 @@ mod tests {
     use std::sync::Arc;
 
     use crucible::plan::starlark::read_params;
-    use crucible::plan::workflow::WorkflowType;
 
     use crate::check::parse;
     use crate::complete::*;
@@ -737,8 +725,6 @@ mod tests {
                 "route.Output",
                 "workflow",
                 "workflow.Playbook",
-                "workflow.Autoresearch",
-                "workflow.Custom",
             ] {
                 assert!(
                     names.contains(&name.to_owned()),
@@ -793,21 +779,13 @@ mod tests {
     #[test]
     fn workflow_and_route_members_offer_their_own_arguments() {
         let case = case();
-        assert_eq!(
-            case.labels("workflow.|", ""),
-            ["Playbook", "Autoresearch", "Custom"]
-        );
-        for member in ["Playbook", "Autoresearch", "Custom"] {
-            let kwargs = case.labels(&format!("workflow.{member}(|)"), "");
-            assert!(kwargs.contains(&"tasks".to_owned()), "{kwargs:?}");
-            assert!(kwargs.contains(&"result".to_owned()), "{kwargs:?}");
-            assert!(!kwargs.contains(&"type".to_owned()), "{kwargs:?}");
-        }
+        assert_eq!(case.labels("workflow.|", ""), ["Playbook"]);
+        let kwargs = case.labels("workflow.Playbook(|)", "");
+        assert!(kwargs.contains(&"tasks".to_owned()), "{kwargs:?}");
+        assert!(kwargs.contains(&"result".to_owned()), "{kwargs:?}");
+        assert!(!kwargs.contains(&"type".to_owned()), "{kwargs:?}");
         let kwargs = case.labels("route.Model(|)", "");
         assert!(kwargs.contains(&"min_confidence".to_owned()), "{kwargs:?}");
-        let mut autoresearch = case.context();
-        autoresearch.lane = Some(WorkflowType::Autoresearch);
-        assert!(case.complete("route.|", "", autoresearch, false).is_empty());
         for namespace in ["route", "workflow"] {
             let source = format!("{namespace} = None\n");
             assert!(
@@ -858,20 +836,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lane_decides_which_constructors_are_offered() {
-        let case = case();
-        let mut playbook = case.context();
-        playbook.lane = Some(WorkflowType::Playbook);
-        let names = labels(&case.complete("x = |", "", playbook, false));
-        assert!(names.contains(&"route".to_owned()) && !names.contains(&"measure".to_owned()));
-        let names = case.labels("x = |", "");
-        assert!(
-            names.contains(&"route".to_owned()) && names.contains(&"measure".to_owned()),
-            "a library sees every lane"
-        );
-    }
-
-    #[test]
     fn module_names_and_builtins_are_in_scope() {
         let case = case();
         let parsed =
@@ -901,10 +865,7 @@ mod tests {
             case.labels("agent(join = \"|\")", ""),
             ["all", "passed", "settled"]
         );
-        assert_eq!(
-            case.labels("workflow(type = \"p|\")", ""),
-            ["autoresearch", "custom", "playbook"]
-        );
+        assert_eq!(case.labels("workflow(type = \"p|\")", ""), ["playbook"]);
         assert!(case.labels("agent(prompt = \"|\")", "").is_empty());
     }
 
@@ -1120,12 +1081,6 @@ mod tests {
             case.labels(&format!("{parsed}x = unknown.|"), parsed)
                 .is_empty()
         );
-        let mut context = case.context();
-        context.lane = Some(WorkflowType::Autoresearch);
-        assert!(
-            case.complete(&format!("{parsed}x = plain.|"), parsed, context, false)
-                .is_empty()
-        );
     }
 
     #[test]
@@ -1170,7 +1125,6 @@ mod tests {
         let case = case();
         let context = || PackContext {
             edition: Some(crucible::manifest::edition::Edition::Three),
-            lane: Some(WorkflowType::Playbook),
             ..case.context()
         };
         let names = labels(&case.complete("|", "", context(), false));

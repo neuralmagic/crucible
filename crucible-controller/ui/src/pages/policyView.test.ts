@@ -85,13 +85,13 @@ describe('diffRules', () => {
 permit(principal, action, resource)
 when { principal.platform_admin && true };
 
-@id("llm-d-devs-autoresearch")
-permit(principal, action == Action::"autoresearch:access", resource)
+@id("llm-d-devs-launch")
+permit(principal, action == Action::"policy_set:activate", resource)
 when { principal.hasTag("group:inference-eng-llm-d-devs") };
 `);
     const diff = diffRules(before, after);
     expect(diff).toEqual({
-      added: ['llm-d-devs-autoresearch'],
+      added: ['llm-d-devs-launch'],
       removed: ['no-deletes'],
       changed: ['platform-admin-all'],
     });
@@ -136,19 +136,19 @@ describe('shortDigest', () => {
 
 describe('ruleAnchor', () => {
   it('is a DOM-safe id per rule', () => {
-    expect(ruleAnchor('operators-access-autoresearch')).toBe('rule-operators-access-autoresearch');
+    expect(ruleAnchor('operators-activate-policy')).toBe('rule-operators-activate-policy');
     expect(ruleAnchor('a b/"c"')).toBe('rule-a_b__c_');
   });
 });
 
 describe('explainParams', () => {
   it('needs a login and an action', () => {
-    expect(explainParams('  ', 'autoresearch:access', '')).toBeNull();
+    expect(explainParams('  ', 'policy_set:activate', '')).toBeNull();
     expect(explainParams('reed', '', '')).toBeNull();
   });
 
   it('trims and leaves out an empty resource', () => {
-    expect(explainParams(' reed ', 'autoresearch:access', '  ')).toEqual({ login: 'reed', action: 'autoresearch:access' });
+    expect(explainParams(' reed ', 'policy_set:activate', '  ')).toEqual({ login: 'reed', action: 'policy_set:activate' });
     expect(explainParams('reed', 'playbook:launch', ' pb-1 ')).toEqual({
       login: 'reed',
       action: 'playbook:launch',

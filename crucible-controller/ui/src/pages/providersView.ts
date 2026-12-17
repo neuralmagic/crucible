@@ -10,7 +10,6 @@ export type DispatchDefaultDto = components['schemas']['DispatchDefaultDto'];
 export type ProviderDto = components['schemas']['ProviderDto'];
 export type DispatchDefaultBody = components['schemas']['DispatchDefaultBody'];
 export type DefaultScope = components['schemas']['DefaultScope'];
-export type WorkloadClass = components['schemas']['WorkloadClass'];
 export type ModelRole = components['schemas']['ModelRole'];
 
 export const KIND_OPTIONS: readonly { value: ProviderKind; label: string }[] = [
@@ -254,11 +253,6 @@ export const SCOPE_OPTIONS: readonly { value: DefaultScope; label: string }[] = 
   { value: 'domain', label: 'domain' },
 ];
 
-export const CLASS_OPTIONS: readonly { value: WorkloadClass; label: string }[] = [
-  { value: 'autoresearch', label: 'autoresearch' },
-  { value: 'playbook', label: 'playbook' },
-];
-
 export const ROLE_OPTIONS: readonly { value: ModelRole; label: string }[] = [
   { value: 'agent', label: 'agent' },
   { value: 'decision', label: 'decision' },
@@ -273,7 +267,6 @@ export function servesRole(provider: ProviderDto, role: ModelRole): boolean {
 export interface DefaultForm {
   scopeKind: DefaultScope;
   scopeRef: string;
-  workloadClass: WorkloadClass;
   role: ModelRole;
   provider: string;
   model: string;
@@ -285,7 +278,6 @@ export function emptyDefaultForm(): DefaultForm {
   return {
     scopeKind: 'platform',
     scopeRef: '',
-    workloadClass: 'autoresearch',
     role: 'agent',
     provider: '',
     model: '',
@@ -298,7 +290,6 @@ export function defaultFormOf(row: DispatchDefaultDto): DefaultForm {
   return {
     scopeKind: row.scope_kind,
     scopeRef: row.scope_ref,
-    workloadClass: row.workload_class,
     role: row.role,
     provider: row.provider,
     model: row.model ?? '',
@@ -314,9 +305,6 @@ export function defaultErrors(form: DefaultForm): Map<string, string> {
   const errors = new Map<string, string>();
   if (form.scopeKind === 'domain' && !DOMAIN.test(form.scopeRef.trim())) {
     errors.set('scopeRef', 'a domain is spelled owner/repo');
-  }
-  if (form.role === 'decision' && form.workloadClass === 'autoresearch') {
-    errors.set('role', 'an autoresearch loop runs no route task');
   }
   if (form.provider.length === 0) errors.set('provider', 'pick a provider');
   const model = form.model.trim();
@@ -341,7 +329,6 @@ export function defaultBody(form: DefaultForm): DispatchDefaultBody {
   return {
     scope_kind: form.scopeKind,
     ...(form.scopeKind === 'domain' ? { scope_ref: form.scopeRef.trim() } : {}),
-    workload_class: form.workloadClass,
     role: form.role,
     provider: form.provider,
     ...(model.length > 0 ? { model } : {}),

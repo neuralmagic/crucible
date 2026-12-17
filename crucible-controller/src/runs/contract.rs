@@ -136,9 +136,6 @@ pub struct ContractDto {
 pub enum RejectionCause {
     /// The target reported a contract version other than this controller's.
     VersionMismatch,
-    /// The target's contract version matches, but the launch needs a render option that version
-    /// does not define. Carries the engine's own account of what is missing.
-    UnsupportedOption(String),
 }
 
 /// A launch the engine at its dispatch target cannot serve. Deterministic: the same request
@@ -180,12 +177,8 @@ impl AdmitFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RequestKind {
-    GroundedRank,
-    Scope,
     Run,
     LocalRun,
-    LocalGroundedRank,
-    LocalScope,
     /// `crucible fetch`: an artifact download the controller spawns the engine for.
     Fetch,
 }
@@ -193,12 +186,8 @@ pub enum RequestKind {
 impl RequestKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::GroundedRank => "grounded-rank",
-            Self::Scope => "scope",
             Self::Run => "run",
             Self::LocalRun => "local-run",
-            Self::LocalGroundedRank => "local-grounded-rank",
-            Self::LocalScope => "local-scope",
             Self::Fetch => "fetch",
         }
     }
@@ -227,24 +216,6 @@ impl ContractRejection {
         }
     }
 
-    /// A launch the engine at `image` cannot render: its contract version matches this controller
-    /// (the gate already admitted it), but `option` is not in that version. `engine_version` is
-    /// what the registry recorded for the target, `None` when nothing recorded it.
-    pub fn unsupported_option(
-        request: RequestKind,
-        image: String,
-        engine_version: Option<String>,
-        option: String,
-    ) -> Self {
-        Self {
-            request,
-            image,
-            engine_version: engine_version.unwrap_or_else(|| UNKNOWN_VERSION.to_string()),
-            controller_version: CONTROLLER_CONTRACT_VERSION.to_string(),
-            cause: RejectionCause::UnsupportedOption(option),
-        }
-    }
-
     fn detail(&self) -> String {
         let versions = format!(
             "engine contract {}, controller contract {}",
@@ -252,7 +223,6 @@ impl ContractRejection {
         );
         match &self.cause {
             RejectionCause::VersionMismatch => versions,
-            RejectionCause::UnsupportedOption(option) => format!("{option} ({versions})"),
         }
     }
 
@@ -275,9 +245,6 @@ impl ContractRejection {
                 image: self.image.clone(),
                 engine_version: self.engine_version.clone(),
                 controller_version: self.controller_version.clone(),
-            },
-            RejectionCause::UnsupportedOption(option) => ParkReason::UnsupportedTurnOption {
-                option: option.clone(),
             },
         }
     }
@@ -618,7 +585,7 @@ mod tests {
         let registry = ContractRegistry::new(reader.clone());
         let err = rejection(
             registry
-                .admit(RequestKind::Scope, &image("quay.io/x/sandbox:1"))
+                .admit(RequestKind::Run, &image("quay.io/x/sandbox:1"))
                 .await
                 .expect_err("no label is a mismatch"),
         );
@@ -628,19 +595,19 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "contract rejection: scope against quay.io/x/sandbox:1: engine contract unknown, controller contract {CONTROLLER_CONTRACT_VERSION}"
+                "contract rejection: run against quay.io/x/sandbox:1: engine contract unknown, controller contract {CONTROLLER_CONTRACT_VERSION}"
             )
         );
         let evidence: serde_json::Value =
             serde_json::from_str(&err.evidence()).expect("evidence is json");
         assert_eq!(evidence["kind"], "contract rejection");
-        assert_eq!(evidence["request"], "scope");
+        assert_eq!(evidence["request"], "run");
         assert_eq!(evidence["image"], "quay.io/x/sandbox:1");
         assert_eq!(evidence["engine_version"], "unknown");
         assert_eq!(evidence["controller_version"], CONTROLLER_CONTRACT_VERSION);
         // A label-less image is a settled answer: one read, then the cache.
         registry
-            .admit(RequestKind::Scope, &image("quay.io/x/sandbox:1"))
+            .admit(RequestKind::Run, &image("quay.io/x/sandbox:1"))
             .await
             .expect_err("still rejected");
         assert_eq!(reader.reads(), 1);
@@ -655,7 +622,7 @@ mod tests {
         let registry = ContractRegistry::new(reader);
         let err = rejection(
             registry
-                .admit(RequestKind::GroundedRank, &image("quay.io/x/loop:old"))
+                .admit(RequestKind::Run, &image("quay.io/x/loop:old"))
                 .await
                 .expect_err("mismatch"),
         );
@@ -824,13 +791,6 @@ mod tests {
                 &NewIssue {
                     key: key.to_string(),
                     repo: "owner/repo".to_string(),
-                    priority: 0,
-                    evidence_url: None,
-                    title: None,
-                    author: None,
-                    body: None,
-                    labels: Vec::new(),
-                    upstream_updated_at: None,
                 },
             )
             .await?;
@@ -852,7 +812,7 @@ mod tests {
                     controller_version: CONTROLLER_CONTRACT_VERSION.to_string(),
                 },
             ),
-            ("owner/repo#3", ParkReason::UpstreamClosed),
+            ("owner/repo#3", ParkReason::PlaybookLaunchMissing),
         ];
         for (key, reason) in &parks {
             assert!(
@@ -910,15 +870,8 @@ mod tests {
     fn configured_targets_names_the_loop_image_and_binary_but_no_sandbox() {
         let dir = tempfile::tempdir().expect("tmp");
         let profile = crate::testing::fixtures::write_deploy_profile(dir.path());
-        let cfg = crate::testing::cfg_from_args([
-            "ctl",
-            "--deploy-profile",
-            &profile.to_string_lossy(),
-            "--grounded-sandbox-image",
-            "quay.io/x/sandbox:g",
-            "--scope-sandbox-image",
-            "quay.io/x/sandbox:s",
-        ]);
+        let cfg =
+            crate::testing::cfg_from_args(["ctl", "--deploy-profile", &profile.to_string_lossy()]);
         let targets = configured_targets(
             cfg.deploy_profile.as_deref(),
             crate::runs::engine::resolve_bin(),

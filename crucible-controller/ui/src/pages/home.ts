@@ -90,7 +90,7 @@ export function budgetAttention(budget: SharedBudget, now: Date): AttentionItem 
 
 /// Everything the approvals queue holds.
 export function approvalsWaiting(approvals: ApprovalsDto): number {
-  return approvals.awaiting_approval.length + approvals.pending_imports.length + approvals.kept_prs.length;
+  return approvals.pending_imports.length;
 }
 
 /// Playbooks most recently launched first, then the rest by most recently updated.

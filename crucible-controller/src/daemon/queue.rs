@@ -309,20 +309,17 @@ pub(crate) struct Pending {
     pub(crate) plain: Vec<String>,
 }
 
-/// A human override submitted through the API/UI: park/unpark/bump plus
-/// the intent a bare [`WorkQueue::enqueue`] can't carry — a reason (park) or a new priority
-/// (bump). Accepted as a contract addition alongside the frozen [`IssueKey`];
+/// A human override submitted through the API/UI: park/unpark/cancel plus
+/// the intent a bare [`WorkQueue::enqueue`] can't carry — a reason. Accepted as a contract addition alongside the frozen [`IssueKey`];
 /// the daemon folds submissions into the reconcile flow so they compose with claims
 /// instead of racing them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Override {
     pub(crate) key: IssueKey,
     pub(crate) kind: OverrideKind,
-    /// Free-text reason (park's `parked_reason`; optionally carried on bump/unpark for the audit
+    /// Free-text reason (park's `parked_reason`; optionally carried on unpark for the audit
     /// trail).
     pub(crate) reason: Option<String>,
-    /// The new priority (bump only).
-    pub(crate) priority: Option<i64>,
     /// Who asked ([`crate::identity::session::Identity`] at the API edge) — lands on the event-log line so an
     /// override traces back to a human, not just to "the API".
     pub(crate) actor: Option<String>,
@@ -336,21 +333,6 @@ pub enum OverrideKind {
     /// runs `cancelled`.
     Cancel,
     Unpark,
-    Bump,
-    /// Trigger an immediate scope-propose for an issue, bypassing ALL autopilot gates (rank horizon,
-    /// tier, grounded prescope, daily ceiling, scopes/day, daily turn budget, per-kind concurrency
-    /// cap). The human is the authorization; costs are still booked in the ledger.
-    ScopeNow {
-        justification: String,
-        max_cost: Option<f64>,
-    },
-    /// Re-run an already-approved pack: mint a fresh loop run off the SAME stored pack, no new scope
-    /// turn or approval gate. Legal only from a finished run (`done`/`pr-open`) whose approval gate
-    /// still stands (re-verified in the apply step). The human is the authorization; costs are still
-    /// booked in the ledger.
-    Redispatch {
-        justification: String,
-    },
 }
 
 /// A discovery source: polls whatever it polls (the upstream watermark, the approval PRs, the

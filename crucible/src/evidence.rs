@@ -13,8 +13,6 @@ use crate::paths::Paths;
 use crate::plan::rerun::GIT_MEMORY_DIR;
 use crucible_contract::ArtifactKind;
 use crucible_contract::artifact::{gzip, tar_gz_dir, untar_gz};
-#[cfg(feature = "autoresearch")]
-use crucible_contract::{ArtifactRef, content_digest};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -42,8 +40,6 @@ const HUMAN_TOKEN_ENV: &str = "CONTROLLER_API_TOKEN";
 /// What a pod uploads evidence for.
 enum Target {
     Run(String),
-    #[cfg(feature = "autoresearch")]
-    Turn(String),
 }
 
 /// Where a pod uploads its evidence: the controller, what the evidence belongs to, and the pod's
@@ -68,31 +64,9 @@ impl Upload {
         })
     }
 
-    /// A scope turn pod's upload, keyed by the pod's own name.
-    #[cfg(feature = "autoresearch")]
-    pub fn turn_from_env() -> Option<Self> {
-        Self::from_env(Target::Turn(non_empty_env(
-            crucible_contract::ENV_POD_NAME,
-        )?))
-    }
-
-    #[cfg(feature = "autoresearch")]
-    fn from_env(target: Target) -> Option<Self> {
-        Some(Upload {
-            base: non_empty_env(crucible_contract::ENV_CONTROLLER_URL)?
-                .trim_end_matches('/')
-                .to_string(),
-            target,
-            token: non_empty_env(crucible_contract::ENV_POD_TOKEN)?,
-            waits: &RETRY_WAITS,
-        })
-    }
-
     fn url(&self, kind: ArtifactKind) -> String {
         let (collection, id) = match &self.target {
             Target::Run(run) => ("runs", run),
-            #[cfg(feature = "autoresearch")]
-            Target::Turn(pod) => ("turns", pod),
         };
         format!(
             "{}/api/evidence/{collection}/{}/{}",
@@ -176,18 +150,6 @@ fn deliver_file(upload: &Upload, kind: ArtifactKind, path: &Path) -> bool {
             );
             false
         }
-    }
-}
-
-/// Upload one of a scope turn's gzipped artifacts. Always returns the [`ArtifactRef`] the turn's
-/// manifest carries, with the digest computed here and whether the controller stored it.
-#[cfg(feature = "autoresearch")]
-pub fn upload_turn_artifact(upload: &Upload, kind: ArtifactKind, gz: &[u8]) -> ArtifactRef {
-    ArtifactRef {
-        kind,
-        digest: content_digest(gz),
-        bytes: gz.len() as u64,
-        delivered: send(upload, kind, gz),
     }
 }
 
@@ -351,150 +313,4 @@ pub fn fetch_parent(parent: &url::Url, dest: &Path) -> Result<(), FetchError> {
         }
     }
     Ok(())
-}
-
-#[cfg(all(test, feature = "autoresearch"))]
-mod tests {
-    use crate::evidence::{Target, Upload, send, upload_turn_artifact};
-    use crucible_contract::{ArtifactKind, content_digest};
-    use std::time::Duration;
-
-    /// A controller that answers each request in turn with the next of `statuses`; the server
-    /// thread returns how many requests it served.
-    fn controller(statuses: &[&'static str]) -> (String, std::thread::JoinHandle<usize>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let base = format!("http://{}", listener.local_addr().expect("addr"));
-        let statuses = statuses.to_vec();
-        let server = std::thread::spawn(move || {
-            for status in &statuses {
-                let (mut s, _) = listener.accept().expect("accept");
-                crate::test_fixtures::answer_one_request(&mut s, status);
-            }
-            statuses.len()
-        });
-        (base, server)
-    }
-
-    #[test]
-    fn a_transient_failure_is_retried_until_the_controller_stores_it() {
-        let (base, server) = controller(&[
-            "503 Service Unavailable",
-            "502 Bad Gateway",
-            "429 Too Many Requests",
-            "200 OK",
-        ]);
-        assert!(send(&turn(base), ArtifactKind::ScopePack, b"gz"));
-        assert_eq!(server.join().expect("server"), 4);
-    }
-
-    #[test]
-    fn a_refusal_is_not_retried() {
-        let (base, server) = controller(&["401 Unauthorized"]);
-        assert!(!send(&turn(base), ArtifactKind::ScopePack, b"gz"));
-        assert_eq!(server.join().expect("server"), 1);
-    }
-
-    #[test]
-    fn retries_stop_when_the_waits_run_out() {
-        let (base, server) = controller(&["503 Service Unavailable"; 4]);
-        assert!(!send(&turn(base), ArtifactKind::ScopePack, b"gz"));
-        assert_eq!(server.join().expect("server"), 4);
-    }
-
-    #[test]
-    fn an_undelivered_session_is_marked_and_a_delivered_one_clears_the_mark() {
-        let state = tempfile::tempdir().expect("tempdir");
-        let marker = state
-            .path()
-            .join(crucible_contract::RUN_SESSION_UNDELIVERED);
-        crate::evidence::mark_session(state.path(), true).expect("no mark yet");
-        assert!(!marker.exists());
-        crate::evidence::mark_session(state.path(), false).expect("mark");
-        assert!(marker.exists());
-        crate::evidence::mark_session(state.path(), true).expect("clear");
-        assert!(!marker.exists());
-    }
-
-    #[test]
-    fn an_error_body_is_cut_to_its_first_line() {
-        let page = "\n  <html>\n  <body>all pods are down</body>\n</html>";
-        assert_eq!(crate::evidence::first_line(page), "<html>");
-        assert_eq!(crate::evidence::first_line(&"x".repeat(500)).len(), 200);
-    }
-
-    fn turn(base: String) -> Upload {
-        Upload {
-            base,
-            target: Target::Turn("crucible-turn-a".to_string()),
-            token: "crr_id_secret".to_string(),
-            waits: &[Duration::ZERO; 3],
-        }
-    }
-
-    #[test]
-    fn a_turn_puts_its_artifact_under_its_pod_with_its_token() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let base = format!("http://{}", listener.local_addr().expect("addr"));
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().expect("accept");
-            crate::test_fixtures::read_one_request(&mut s)
-        });
-        let gz = b"\x1f\x8bpack".to_vec();
-        let art = upload_turn_artifact(&turn(base), ArtifactKind::ScopePack, &gz);
-        let (line, headers, body) = server.join().expect("server");
-        assert_eq!(
-            line,
-            "PUT /api/evidence/turns/crucible-turn-a/scope-pack HTTP/1.1"
-        );
-        assert!(
-            headers.contains("authorization: bearer crr_id_secret"),
-            "{headers}"
-        );
-        assert_eq!(body, gz);
-        assert!(art.delivered);
-        assert_eq!(art.digest, content_digest(&gz));
-        assert_eq!(art.bytes, gz.len() as u64);
-    }
-
-    #[test]
-    fn a_turn_whose_controller_is_gone_marks_the_artifact_undelivered() {
-        let art = upload_turn_artifact(
-            &turn("http://127.0.0.1:1".to_string()),
-            ArtifactKind::ScopeTranscript,
-            b"bytes",
-        );
-        assert!(!art.delivered);
-        assert_eq!(art.digest, content_digest(b"bytes"));
-    }
-
-    #[test]
-    fn a_turn_upload_needs_the_controller_its_name_and_a_token() {
-        let _env = crate::test_support::env_lock();
-        let vars = [
-            crucible_contract::ENV_CONTROLLER_URL,
-            crucible_contract::ENV_POD_NAME,
-            crucible_contract::ENV_POD_TOKEN,
-        ];
-        let set = |n: usize| {
-            for (i, k) in vars.iter().enumerate() {
-                if i < n {
-                    unsafe { std::env::set_var(k, "x") };
-                } else {
-                    unsafe { std::env::remove_var(k) };
-                }
-            }
-        };
-        for n in 0..3 {
-            set(n);
-            assert!(Upload::turn_from_env().is_none(), "{n} of 3 set");
-        }
-        set(3);
-        unsafe { std::env::set_var(crucible_contract::ENV_CONTROLLER_URL, "http://c:8080/") };
-        let upload = Upload::turn_from_env().expect("all three set");
-        assert_eq!(
-            upload.url(ArtifactKind::ScopePack),
-            "http://c:8080/api/evidence/turns/x/scope-pack"
-        );
-        set(0);
-    }
 }

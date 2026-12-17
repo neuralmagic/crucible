@@ -8,7 +8,6 @@
 use crate::host_env::DeclaredEnv;
 use crate::manifest::edition::Edition;
 use crate::manifest::{CapabilitiesCfg, CredentialContext, Manifest};
-use crate::openshell::gateway::ComputeDriver;
 use crucible_contract::outputs::{BoundSource, ResolvedOutput, ResolvedTarget};
 use serde::Serialize;
 
@@ -35,8 +34,6 @@ pub enum Capability {
     },
     /// A relay file materialized into the sandbox from host-side sources.
     Relay { path: String, sources: Vec<String> },
-    /// A broker binary the pack substitutes for the engine's own.
-    BrokerBin { bin: String },
     /// An `[mcp]` server the run starts on the loop pod, and its binary.
     McpServer { name: String, bin: String },
     /// Whether the pack runs commands outside the sandbox, which hold their executor's reach.
@@ -50,13 +47,12 @@ pub enum Capability {
         reach: HostReach,
     },
     /// A named `[agent.sandbox]` and what it provisions: its image, the declared secrets and
-    /// relay files passed in, broker reach, and the egress it adds after the pack's deny list.
+    /// relay files passed in, and the egress it adds after the pack's deny list.
     Sandbox {
         name: String,
         image: String,
         secrets: Vec<String>,
         relays: Vec<String>,
-        broker: bool,
         egress: Vec<String>,
     },
 }
@@ -148,8 +144,6 @@ fn exposed_outputs(
         .collect()
 }
 
-/// Every disclosed capability, in a stable order: egress, credentials, relays, broker
-/// substitution, MCP servers, then the external-command statement.
 pub fn capabilities(m: &Manifest) -> Vec<Capability> {
     let mut out = egress(m);
     out.extend(credentials(&m.agent.env, &m.capabilities));
@@ -157,11 +151,6 @@ pub fn capabilities(m: &Manifest) -> Vec<Capability> {
         path: r.dest.clone(),
         sources: relay_sources(r),
     }));
-    if m.agent.broker.enabled && !m.agent.broker.bin.is_empty() {
-        out.push(Capability::BrokerBin {
-            bin: m.agent.broker.bin.clone(),
-        });
-    }
     out.extend(mcp_servers(&m.mcp));
     if runs_external_commands(m) {
         out.push(Capability::ExternalCommands { present: true });
@@ -197,40 +186,9 @@ fn sandboxes(agent: &crate::manifest::AgentCfg) -> impl Iterator<Item = Capabili
             image: profile.image.trim().to_string(),
             secrets: profile.secrets.clone(),
             relays: profile.relays.clone(),
-            broker: profile.broker,
-            egress: crate::openshell::policy::resolve_endpoints(&added, &[], None),
+            egress: crate::openshell::policy::resolve_endpoints(&added, &[]),
         }
     })
-}
-
-/// The credential and relay half of the disclosure, for a shape that is not a single-repo
-/// manifest. A composite's egress and broker reach are its components'; what it grants directly is
-/// what its own `[agent]` carries.
-pub fn composite_capabilities(
-    agent: &crate::manifest::AgentCfg,
-    declared: &CapabilitiesCfg,
-    mcp: &std::collections::BTreeMap<String, crate::manifest::McpCfg>,
-) -> Vec<Capability> {
-    let mut out = credentials(&agent.env, declared);
-    out.extend(agent.relay.iter().map(|r| Capability::Relay {
-        path: r.dest.clone(),
-        sources: relay_sources(r),
-    }));
-    out.extend(mcp_servers(mcp));
-    out.extend(sandboxes(agent));
-    out
-}
-
-/// The exposure of a composite pack. Its output bounds resolve the same way; its disclosure names
-/// only what the composite itself grants, since the egress and broker reach belong to the
-/// components.
-pub fn compute_composite(m: &crate::manifest::CompositeManifest) -> Exposure {
-    let defaults = crate::manifest::outputs::default_targets(None, &m.build);
-    Exposure {
-        version: EXPOSURE_VERSION,
-        outputs: exposed_outputs(&m.outputs, &defaults),
-        capabilities: composite_capabilities(&m.agent, &m.capabilities, &m.mcp),
-    }
 }
 
 /// The resolved egress allowlist, each entry classified as built-in or manifest reach. With
@@ -238,12 +196,8 @@ pub fn compute_composite(m: &crate::manifest::CompositeManifest) -> Exposure {
 /// lookalikes included.
 fn egress(m: &Manifest) -> Vec<Capability> {
     let harness_defaults = crate::openshell::policy::default_endpoints(m.agent.harness);
-    let broker_endpoint = broker_endpoint(m);
-    let resolved = crate::openshell::policy::resolve_endpoints(
-        &m.agent.openshell,
-        &harness_defaults,
-        broker_endpoint.as_ref(),
-    );
+    let resolved =
+        crate::openshell::policy::resolve_endpoints(&m.agent.openshell, &harness_defaults);
     resolved
         .iter()
         .filter_map(|entry| {
@@ -263,20 +217,6 @@ fn egress(m: &Manifest) -> Vec<Capability> {
             })
         })
         .collect()
-}
-
-/// The broker's own allowlist entry, when the pack enables one. The sandbox reaches the loop pod
-/// through the compute driver's alias; both drivers name the same pod, so the disclosure states
-/// the in-cluster one.
-fn broker_endpoint(m: &Manifest) -> Option<crate::openshell::endpoint::Endpoint> {
-    if !m.agent.broker.enabled {
-        return None;
-    }
-    let url = crate::manifest::resolve_broker_url(
-        &m.agent.broker,
-        ComputeDriver::Kubernetes.broker_host(),
-    );
-    crate::manifest::broker_endpoint_from_url(&url).ok()
 }
 
 /// An allowlist entry's host, port, and access, `full` when the entry names none.
@@ -363,33 +303,13 @@ pub fn inherits_engine_env(m: &Manifest) -> bool {
 /// Each manifest table that can run commands outside the sandbox, with what it declares for
 /// them and whether it runs any.
 fn host_tables(m: &Manifest) -> impl Iterator<Item = (&'static str, Option<&DeclaredEnv>, bool)> {
-    let world = [
-        m.world.apply_cmd.as_ref(),
-        m.world.snapshot_cmd.as_ref(),
-        m.world.restore_cmd.as_ref(),
-    ];
-    [
-        (
-            "[judge]",
-            m.judge.as_ref().map(|j| &j.env),
-            m.judge
-                .as_ref()
-                .is_some_and(|j| !j.measure_cmd.trim().is_empty()),
-        ),
-        (
-            "[world]",
-            Some(&m.world.env),
-            world.into_iter().flatten().any(|c| !c.trim().is_empty()),
-        ),
-        (
-            "[workflow]",
-            m.workflow.as_ref().map(|w| &w.env),
-            m.workflow
-                .as_ref()
-                .is_some_and(crate::plan::workflow::WorkflowCfg::runs_host_commands),
-        ),
-    ]
-    .into_iter()
+    std::iter::once((
+        "[workflow]",
+        m.workflow.as_ref().map(|w| &w.env),
+        m.workflow
+            .as_ref()
+            .is_some_and(crate::plan::workflow::WorkflowCfg::runs_host_commands),
+    ))
 }
 
 /// What each manifest table's host commands hold of the engine's environment: under edition 1,
@@ -554,7 +474,6 @@ fn render_capability(cap: &Capability) -> String {
         Capability::Relay { path, sources } => {
             format!("relay       {path} from {}", sources.join(", "))
         }
-        Capability::BrokerBin { bin } => format!("broker-bin  {bin}"),
         Capability::McpServer { name, bin } => format!("mcp         {name} runs {bin}"),
         Capability::ExternalCommands { present: true } => {
             "external    this pack runs commands outside the sandbox, holding their executor's reach"
@@ -591,13 +510,11 @@ fn render_capability(cap: &Capability) -> String {
             image,
             secrets,
             relays,
-            broker,
             egress,
         } => format!(
-            "sandbox     {name} from {image}; secrets [{}], relays [{}], broker {}, adds egress [{}]",
+            "sandbox     {name} from {image}; secrets [{}], relays [{}], adds egress [{}]",
             secrets.join(", "),
             relays.join(", "),
-            if *broker { "yes" } else { "no" },
             egress.join(", ")
         ),
     }
@@ -617,9 +534,6 @@ mod tests {
         [agent]
         backend = "openshell"
         goal = "g"
-        [judge]
-        measure_cmd = "./m"
-        direction = "higher"
     "#;
 
     #[test]
@@ -648,7 +562,6 @@ mod tests {
                     image: "ghcr.io/acme/bare@sha256:cc".into(),
                     secrets: vec![],
                     relays: vec![],
-                    broker: false,
                     egress: vec![],
                 },
                 Capability::Sandbox {
@@ -656,7 +569,6 @@ mod tests {
                     image: "ghcr.io/acme/go@sha256:bb".into(),
                     secrets: vec!["registry".into()],
                     relays: vec![],
-                    broker: false,
                     egress: vec!["proxy.golang.org:443:read-only".into()],
                 },
             ],
@@ -782,15 +694,12 @@ mod tests {
     }
 
     #[test]
-    fn relays_a_substituted_broker_binary_and_mcp_servers_are_disclosed() {
+    fn relays_and_mcp_servers_are_disclosed() {
         let m = manifest(&format!(
             "{OPENSHELL}
             [[agent.relay]]
             dest = \".kube/config\"
             from_cmd = \"kubectl config view --raw\"
-            [agent.broker]
-            enabled = true
-            bin = \"my-broker\"
             [mcp.buildit]
             bin = \"/usr/local/bin/buildit\"
         "
@@ -800,19 +709,10 @@ mod tests {
             path: ".kube/config".into(),
             sources: vec!["cmd:kubectl config view --raw".into()],
         }));
-        assert!(caps.contains(&Capability::BrokerBin {
-            bin: "my-broker".into()
-        }));
         assert!(caps.contains(&Capability::McpServer {
             name: "buildit".into(),
             bin: "/usr/local/bin/buildit".into()
         }));
-        assert!(
-            caps.iter().any(
-                |c| matches!(c, Capability::Egress { host, .. } if host.contains("openshell.internal"))
-            ),
-            "an enabled broker's endpoint is disclosed reach"
-        );
     }
 
     #[test]
@@ -849,27 +749,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_judge_or_world_hook_states_that_commands_run_outside_the_sandbox() {
-        let m = manifest(OPENSHELL);
-        assert!(capabilities(&m).contains(&Capability::ExternalCommands { present: true }));
-        let no_hooks = manifest(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "openshell"
-            goal = "g"
-        "#,
-        );
-        assert!(
-            !capabilities(&no_hooks)
-                .iter()
-                .any(|c| matches!(c, Capability::ExternalCommands { .. })),
-            "a pack with no host-side commands makes no such statement"
-        );
-    }
-
     fn host_env_of(m: &Manifest) -> Vec<Capability> {
         capabilities(m)
             .into_iter()
@@ -893,7 +772,7 @@ mod tests {
     #[test]
     fn edition_one_host_commands_are_disclosed_as_inheriting_the_engines_environment() {
         let m = manifest(&format!(
-            "{OPENSHELL}\n[workflow]\ntype = \"custom\"\nresult = \"t\"\n[[workflow.task]]\nname \
+            "{OPENSHELL}\n[workflow]\ntype = \"playbook\"\nresult = \"t\"\n[[workflow.task]]\nname \
              = \"t\"\nkind = \"evaluate\"\ncommand = \"true\"\n"
         ));
         assert!(inherits_engine_env(&m));
@@ -902,21 +781,15 @@ mod tests {
             table: table.into(),
             reach: HostReach::Inherited,
         };
-        assert_eq!(inherited, [entry("[judge]"), entry("[workflow]")]);
+        assert_eq!(inherited, [entry("[workflow]")]);
         assert_eq!(
             render_capability(&inherited[0]),
-            "host-env    [judge] commands inherit the engine's whole environment"
+            "host-env    [workflow] commands inherit the engine's whole environment"
         );
         assert_eq!(
-            serde_json::to_value(&inherited[1]).unwrap(),
+            serde_json::to_value(&inherited[0]).unwrap(),
             serde_json::json!({"kind": "host-env", "table": "[workflow]", "env": "inherited"})
         );
-
-        let world = manifest(
-            "[repo]\npath = \".\"\n[agent]\nbackend = \"openshell\"\ngoal = \"g\"\n[world]\n\
-             apply_cmd = \"./apply.sh\"\n",
-        );
-        assert_eq!(host_env_of(&world), [entry("[world]")]);
 
         let no_hooks =
             manifest("[repo]\npath = \".\"\n[agent]\nbackend = \"openshell\"\ngoal = \"g\"\n");
@@ -932,25 +805,29 @@ mod tests {
     #[test]
     fn declared_host_variables_are_disclosed_by_table() {
         let m = manifest(&format!(
-            "edition = 2\n{OPENSHELL}\n[world]\napply_cmd = \"./apply.sh\"\nenv = [\"KUBECONFIG\", \
-             \"KUBE_NAMESPACE\"]\n"
+            "edition = 2\n{OPENSHELL}\n[workflow]\ntype = \"playbook\"\nfile = \"graph.star\"\nenv = \
+             [\"KUBECONFIG\", \"KUBE_NAMESPACE\"]\n"
         ));
         assert!(!inherits_engine_env(&m));
         let declared_env = host_env_of(&m);
         assert_eq!(
             declared_env,
-            [declared("[world]", &["KUBECONFIG", "KUBE_NAMESPACE"], &[])]
+            [declared(
+                "[workflow]",
+                &["KUBECONFIG", "KUBE_NAMESPACE"],
+                &[]
+            )]
         );
         assert_eq!(
             render_capability(&declared_env[0]),
-            "host-env    [world] commands receive KUBECONFIG, KUBE_NAMESPACE besides PATH, HOME, \
+            "host-env    [workflow] commands receive KUBECONFIG, KUBE_NAMESPACE besides PATH, HOME, \
              LANG, TMPDIR, CRUCIBLE_RUN_NAME, CRUCIBLE_RUN_DISPLAY_NAME, CRUCIBLE_UI_BASE_URL"
         );
         assert_eq!(
             serde_json::to_value(&declared_env[0]).unwrap(),
             serde_json::json!({
                 "kind": "host-env",
-                "table": "[world]",
+                "table": "[workflow]",
                 "env": "declared",
                 "names": ["KUBECONFIG", "KUBE_NAMESPACE"],
             })
@@ -962,33 +839,25 @@ mod tests {
     #[test]
     fn optional_host_variables_are_disclosed_and_marked_optional() {
         let m = manifest(&format!(
-            "edition = 2\n{OPENSHELL}\nenv = [\"KUBECONFIG\", \"EPP_ENDPOINT?\"]\n[workflow]\ntype \
-             = \"playbook\"\nfile = \"graph.star\"\nenv = [\"GPUS?\"]\n"
+            "edition = 2\n{OPENSHELL}\n[workflow]\ntype = \"playbook\"\nfile = \"graph.star\"\nenv = \
+             [\"KUBECONFIG\", \"EPP_ENDPOINT?\"]\n"
         ));
         let declared_env = host_env_of(&m);
         assert_eq!(
             declared_env,
-            [
-                declared("[judge]", &["KUBECONFIG"], &["EPP_ENDPOINT"]),
-                declared("[workflow]", &[], &["GPUS"]),
-            ]
+            [declared("[workflow]", &["KUBECONFIG"], &["EPP_ENDPOINT"])]
         );
         assert_eq!(
             render_capability(&declared_env[0]),
-            "host-env    [judge] commands receive KUBECONFIG, EPP_ENDPOINT (optional) besides \
+            "host-env    [workflow] commands receive KUBECONFIG, EPP_ENDPOINT (optional) besides \
              PATH, HOME, LANG, TMPDIR, CRUCIBLE_RUN_NAME, CRUCIBLE_RUN_DISPLAY_NAME, \
              CRUCIBLE_UI_BASE_URL"
-        );
-        assert_eq!(
-            render_capability(&declared_env[1]),
-            "host-env    [workflow] commands receive GPUS (optional) besides PATH, HOME, LANG, \
-             TMPDIR, CRUCIBLE_RUN_NAME, CRUCIBLE_RUN_DISPLAY_NAME, CRUCIBLE_UI_BASE_URL"
         );
         assert_eq!(
             serde_json::to_value(&declared_env[0]).unwrap(),
             serde_json::json!({
                 "kind": "host-env",
-                "table": "[judge]",
+                "table": "[workflow]",
                 "env": "declared",
                 "names": ["KUBECONFIG"],
                 "optional": ["EPP_ENDPOINT"],

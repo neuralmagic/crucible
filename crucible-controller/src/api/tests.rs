@@ -1,22 +1,8 @@
-#[cfg(feature = "autoresearch")]
-use crate::api::dto::*;
 use crate::api::*;
-#[cfg(feature = "autoresearch")]
-use crate::builds::model::NewBuild;
-#[cfg(feature = "autoresearch")]
-use crate::builds::model::{BuildBackendKind, BuildState};
 use crate::client::Db;
 use crate::daemon::overrides::{OverrideStore, QueueOverrideSink};
-#[cfg(feature = "autoresearch")]
-use crate::daemon::queue::OverrideKind;
 use crate::daemon::queue::WorkQueue;
-#[cfg(feature = "autoresearch")]
-use crate::issues::model::IssueQuery;
-#[cfg(feature = "autoresearch")]
-use crate::issues::model::{InputKind, NewIssue};
-#[cfg(feature = "autoresearch")]
-use crate::model::Status;
-use crate::runs::model::{NewCandidate, NewRun};
+use crate::runs::model::NewRun;
 use anyhow::Result;
 use axum::Router;
 use axum::body::Body;
@@ -31,21 +17,6 @@ fn db_with(pool: PgPool) -> (Db, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Db::new(pool);
     (db, dir)
-}
-
-#[cfg(feature = "autoresearch")]
-fn sample_issue(key: &str) -> NewIssue {
-    NewIssue {
-        key: key.to_string(),
-        repo: "owner/repo".to_string(),
-        priority: 5,
-        evidence_url: Some("https://github.com/owner/repo/issues/1".to_string()),
-        title: Some("a sample issue".to_string()),
-        author: Some("octocat".to_string()),
-        body: None,
-        labels: Vec::new(),
-        upstream_updated_at: None,
-    }
 }
 
 /// A sink the test can read back: POSTs enqueue overrides without ever touching the DB.
@@ -122,13 +93,6 @@ async fn crux_reads_a_zstd_response_whole(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
-fn app_with_caps(db: Db, caps: Option<Caps>) -> Router {
-    router(ApiState {
-        caps,
-        ..ApiState::test(db)
-    })
-}
-
 fn app_with_admins(db: Db, admins: Vec<String>) -> Router {
     router(ApiState {
         roles: crate::identity::auth::Roles::new(admins, vec![], vec![]),
@@ -150,15 +114,6 @@ fn app_with_contracts(
     })
 }
 
-/// One configured contract, `deepgemm`, with a body small enough to assert on verbatim.
-#[cfg(feature = "autoresearch")]
-fn test_contracts() -> crate::config::BrokerContracts {
-    crate::config::BrokerContracts::from_map(std::collections::BTreeMap::from([(
-        "deepgemm".to_string(),
-        r#"{"gpus":1,"build":{"src_dir":"/opt/deepgemm"}}"#.to_string(),
-    )]))
-}
-
 fn app_with_admins_and_jira(
     db: Db,
     admins: Vec<String>,
@@ -169,35 +124,6 @@ fn app_with_admins_and_jira(
         jira,
         ..ApiState::test(db)
     })
-}
-
-/// Spawn a one-shot local HTTP listener that answers any request with a canned
-/// `/rest/api/2/issue/{KEY}` payload — the real reqwest path, no mocked client. Returns its base URL.
-#[cfg(feature = "autoresearch")]
-async fn spawn_mock_jira(
-    summary: &str,
-    description: &str,
-) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock jira");
-    let addr = listener.local_addr().expect("mock jira addr");
-    let payload =
-        serde_json::json!({"fields": {"summary": summary, "description": description}}).to_string();
-    let handle = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut buf = vec![0u8; 4096];
-        let _ = socket.read(&mut buf).await;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            payload.len(),
-            payload
-        );
-        let _ = socket.write_all(resp.as_bytes()).await;
-        let _ = socket.flush().await;
-    });
-    (format!("http://{addr}"), handle)
 }
 
 fn app_with_roles(db: Db, admins: Vec<String>, operators: Vec<String>) -> Router {
@@ -217,31 +143,6 @@ fn app_with_sink(
     })
 }
 
-/// The repo-watch-set (Lane O3) test rig: an admin (and, optionally, an operator) plus an
-/// explicit whitelist, so `POST /api/repos` tests control both the org whitelist and the
-/// caller's role independently.
-#[cfg(feature = "autoresearch")]
-fn app_with_repo_whitelist(
-    db: Db,
-    admins: Vec<String>,
-    operators: Vec<String>,
-    whitelist: crate::issues::repo_ref::RepoWhitelist,
-) -> Router {
-    router(ApiState {
-        roles: crate::identity::auth::Roles::new(admins, operators, vec![]),
-        repo_whitelist: Arc::new(whitelist),
-        ..ApiState::test(db)
-    })
-}
-
-/// Same as [`app`] but with a real `scratch_dir` for the flow-cache endpoints.
-fn app_with_scratch_dir(db: Db, scratch_dir: std::path::PathBuf) -> Router {
-    router(ApiState {
-        scratch_dir,
-        ..ApiState::test(db)
-    })
-}
-
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn healthz_reports_ok(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
@@ -256,302 +157,6 @@ async fn healthz_reports_ok(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn issue_facets_count_each_axis_without_its_own_filter(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    for key in ["owner/repo#1", "owner/repo#2", "owner/repo#3"] {
-        crate::issues::store::upsert_issue(db.pool(), &sample_issue(key)).await?;
-    }
-    assert!(
-        crate::issues::store::claim_issue(db.pool(), "owner/repo#2", Status::New, Status::Scoped)
-            .await?
-    );
-    assert!(
-        crate::issues::store::claim_issue(db.pool(), "owner/repo#3", Status::New, Status::Scoped)
-            .await?
-    );
-    let app = app(db);
-
-    let (st, v) = get_json_object(&app, "/api/issues/facets?status=scoped").await;
-    assert_eq!(st, StatusCode::OK);
-
-    // `total` honours every filter, so it sees only the two scoped rows.
-    assert_eq!(v["total"], 2);
-
-    // The status facet drops its own filter, so it still reports the unscoped row — that count is
-    // what the user would get by switching to it, which is the whole point of showing it.
-    let status = v["status"].as_array().expect("status facet");
-    let count_for = |field: &serde_json::Value, want: &str| -> i64 {
-        field
-            .as_array()
-            .expect("facet array")
-            .iter()
-            .find(|f| f["value"] == want)
-            .map(|f| f["count"].as_i64().unwrap_or_default())
-            .unwrap_or_default()
-    };
-    assert_eq!(status.len(), 2);
-    assert_eq!(count_for(&v["status"], "scoped"), 2);
-    assert_eq!(count_for(&v["status"], "new"), 1);
-
-    // Every other facet stays narrowed by the active status filter.
-    assert_eq!(count_for(&v["repo"], "owner/repo"), 2);
-    assert_eq!(count_for(&v["kind"], "github"), 2);
-
-    let (st, _) = get_json_object(&app, "/api/issues/facets?status=bogus").await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn list_issues_filters_by_status(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#2")).await?;
-    assert!(
-        crate::issues::store::claim_issue(db.pool(), "owner/repo#2", Status::New, Status::Scoped)
-            .await?
-    );
-    let app = app(db);
-
-    let res = app
-        .clone()
-        .oneshot(HttpRequest::get("/api/issues?status=scoped").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["key"], "owner/repo#2");
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/issues?status=bogus").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn list_issues_upstream_filters_validate_and_apply(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let mut iss = sample_issue("owner/repo#1");
-    iss.upstream_updated_at = Some("2026-06-01T00:00:00Z".to_string());
-    crate::issues::store::upsert_issue(db.pool(), &iss).await?;
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#2")).await?;
-    crate::issues::transitions::park_and_purge(
-        db.pool(),
-        "owner/repo#2",
-        &crate::model::ParkReason::UpstreamClosed.to_string(),
-        crate::model::ParkedBy::Machine,
-    )
-    .await?;
-    let app = app(db);
-
-    for bad in [
-        "/api/issues?upstream=bogus",
-        "/api/issues?upstream_since=notadate",
-    ] {
-        let res = app
-            .clone()
-            .oneshot(HttpRequest::get(bad).body(Body::empty())?)
-            .await?;
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
-    }
-
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::get(
-                "/api/issues?upstream=open&upstream_since=2026-01-01T00:00:00Z&sort=upstream",
-            )
-            .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
-    assert_eq!(v.len(), 1, "the retired row and the NULL relic are out");
-    assert_eq!(v[0]["key"], "owner/repo#1");
-    assert_eq!(v[0]["upstream_updated_at"], "2026-06-01T00:00:00Z");
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/issues?upstream=closed").body(Body::empty())?)
-        .await?;
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["key"], "owner/repo#2");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_issue_detail_carries_body_and_comments(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let mut iss = sample_issue("owner/repo#1");
-    iss.body = Some("## Steps\n\n1. run it\n2. watch it fail".to_string());
-    crate::issues::store::upsert_issue(db.pool(), &iss).await?;
-    crate::issues::store::replace_issue_comments(
-        db.pool(),
-        "owner/repo#1",
-        &[crate::issues::model::IssueComment {
-            id: 42,
-            issue_key: "owner/repo#1".to_string(),
-            author: Some("commenter".to_string()),
-            created_at: "2026-07-01T00:00:00Z".to_string(),
-            updated_at: "2026-07-01T00:00:00Z".to_string(),
-            body: "same here on v0.9".to_string(),
-        }],
-    )
-    .await?;
-    let app = app(db);
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/issues/owner%2Frepo%231").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["body"], "## Steps\n\n1. run it\n2. watch it fail");
-    let comments = v["comments"].as_array().expect("comments array");
-    assert_eq!(comments.len(), 1);
-    assert_eq!(comments[0]["id"], 42);
-    assert_eq!(comments[0]["author"], "commenter");
-    assert_eq!(comments[0]["body"], "same here on v0.9");
-    assert_eq!(comments[0]["created_at"], "2026-07-01T00:00:00Z");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_issue_returns_full_provenance_or_404(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: "run-1".to_string(),
-            scope: None,
-            issue: None,
-            identity_digest: None,
-            status: "done".to_string(),
-            pod: None,
-            session_uri: None,
-            best_score: Some(240.0),
-            cost_usd: Some(1.0),
-        },
-    )
-    .await?;
-    crate::runs::store::insert_candidate(
-        db.pool(),
-        &NewCandidate {
-            run_id: "run-1".to_string(),
-            kind: Some("wide".to_string()),
-            lane: Some(0),
-            iter: Some(1),
-            score: Some(240.0),
-            decision: Some("keep".to_string()),
-            worktree: None,
-            sandbox: None,
-            pr_url: None,
-            branch: None,
-        },
-    )
-    .await?;
-    let app = app(db);
-
-    let res = app
-        .clone()
-        .oneshot(HttpRequest::get("/api/issues/owner/repo#1").body(Body::empty())?)
-        .await?;
-    // The key contains a literal `/`, so it must be percent-encoded to route correctly.
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-
-    let res = app
-        .clone()
-        .oneshot(HttpRequest::get("/api/issues/owner%2Frepo%231").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["issue"]["key"], "owner/repo#1");
-    assert_eq!(v["scopes"].as_array().unwrap().len(), 0);
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/issues/nope%2399").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn list_runs_carries_the_score_series_in_iteration_order(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    for (run_id, best) in [("run-a", 234.0), ("run-empty", 0.0)] {
-        crate::runs::store::insert_run(
-            db.pool(),
-            &NewRun {
-                run_id: run_id.to_string(),
-                scope: None,
-                issue: None,
-                identity_digest: None,
-                status: "done".to_string(),
-                pod: None,
-                session_uri: None,
-                best_score: Some(best),
-                cost_usd: Some(1.0),
-            },
-        )
-        .await?;
-    }
-    // Inserted out of order, and one candidate never measured, so the endpoint has to sort by
-    // iteration and drop the null rather than echo insertion order.
-    for (iter, score) in [
-        (2, Some(295.0)),
-        (0, Some(358.0)),
-        (3, None),
-        (1, Some(340.0)),
-    ] {
-        crate::runs::store::insert_candidate(
-            db.pool(),
-            &NewCandidate {
-                run_id: "run-a".to_string(),
-                kind: Some("deep".to_string()),
-                lane: Some(0),
-                iter: Some(iter),
-                score,
-                decision: Some("keep".to_string()),
-                worktree: None,
-                sandbox: None,
-                pr_url: None,
-                branch: None,
-            },
-        )
-        .await?;
-    }
-
-    let app = app(db);
-    let (st, v) = get_json(&app, "/api/runs").await;
-    assert_eq!(st, StatusCode::OK);
-
-    let by_id = |id: &str| {
-        v.iter()
-            .find(|r| r["run_id"] == id)
-            .expect("run present")
-            .clone()
-    };
-
-    assert_eq!(
-        by_id("run-a")["score_series"],
-        serde_json::json!([358.0, 340.0, 295.0])
-    );
-    assert_eq!(by_id("run-empty")["score_series"], serde_json::json!([]));
-    Ok(())
-}
-
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn list_runs_returns_most_recent_with_default_and_explicit_limit(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
@@ -559,13 +164,11 @@ async fn list_runs_returns_most_recent_with_default_and_explicit_limit(pool: PgP
         db.pool(),
         &NewRun {
             run_id: "run-1".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-1".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -574,13 +177,11 @@ async fn list_runs_returns_most_recent_with_default_and_explicit_limit(pool: PgP
         db.pool(),
         &NewRun {
             run_id: "run-2".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-2".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -605,59 +206,6 @@ async fn list_runs_returns_most_recent_with_default_and_explicit_limit(pool: PgP
     let v: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
     assert_eq!(v.len(), 1);
     assert_eq!(v[0]["run_id"], "run-2");
-    Ok(())
-}
-
-/// Seed a run under a repo (issue → scope → run), so the leaderboard join resolves issue_key + repo.
-#[cfg(feature = "autoresearch")]
-async fn seed_scoped_run(
-    db: &Db,
-    repo: &str,
-    issue_key: &str,
-    run_id: &str,
-    best: Option<f64>,
-    cost: Option<f64>,
-) -> Result<()> {
-    crate::issues::store::upsert_issue(
-        db.pool(),
-        &NewIssue {
-            key: issue_key.to_string(),
-            repo: repo.to_string(),
-            priority: 0,
-            evidence_url: None,
-            title: None,
-            author: None,
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
-        },
-    )
-    .await?;
-    crate::issues::store::claim_issue(db.pool(), issue_key, Status::New, Status::Scoped).await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: issue_key.to_string(),
-            pack_digest: None,
-            check_outcome: None,
-        },
-    )
-    .await?;
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: run_id.to_string(),
-            scope: Some(scope_id),
-            issue: None,
-            identity_digest: None,
-            status: "finished".to_string(),
-            pod: None,
-            session_uri: None,
-            best_score: best,
-            cost_usd: cost,
-        },
-    )
-    .await?;
     Ok(())
 }
 
@@ -708,276 +256,6 @@ async fn get_json_object(app: &Router, uri: &str) -> (StatusCode, serde_json::Va
     (status, v)
 }
 
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn list_runs_page_sorts_filters_and_pages(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // Two repos for the filter; each run's `created_at` an hour apart so the default order means
-    // something.
-    seed_scoped_run(
-        &db,
-        "o/a",
-        "o/a#1",
-        "20260704T100000Z-a",
-        Some(300.0),
-        Some(1.0),
-    )
-    .await?;
-    seed_scoped_run(
-        &db,
-        "o/a",
-        "o/a#2",
-        "20260704T110000Z-b",
-        Some(100.0),
-        Some(3.0),
-    )
-    .await?;
-    seed_scoped_run(
-        &db,
-        "o/b",
-        "o/b#1",
-        "20260704T120000Z-c",
-        Some(200.0),
-        Some(2.0),
-    )
-    .await?;
-    // The newest run kept a PR; the leaderboard row should carry it, others stay null.
-    crate::runs::store::insert_candidate(
-        db.pool(),
-        &NewCandidate {
-            run_id: "20260704T120000Z-c".to_string(),
-            kind: None,
-            lane: None,
-            iter: None,
-            score: None,
-            decision: Some("keep".to_string()),
-            worktree: None,
-            sandbox: None,
-            pr_url: Some("https://github.com/o/b/pull/7".to_string()),
-            branch: None,
-        },
-    )
-    .await?;
-    for (run_id, at) in [
-        ("20260704T100000Z-a", "2026-07-04T10:00:00Z"),
-        ("20260704T110000Z-b", "2026-07-04T11:00:00Z"),
-        ("20260704T120000Z-c", "2026-07-04T12:00:00Z"),
-    ] {
-        sqlx::query("UPDATE runs SET created_at = $2 WHERE run_id = $1")
-            .bind(run_id)
-            .bind(at)
-            .execute(db.pool())
-            .await?;
-    }
-    let app = app(db.clone());
-
-    // Default: sort=created desc → newest run first, and the join carries issue_key + repo.
-    let (st, v) = get_json(&app, "/api/runs").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v.len(), 3);
-    assert_eq!(v[0]["run_id"], "20260704T120000Z-c");
-    assert_eq!(v[0]["repo"], "o/b");
-    assert_eq!(v[0]["issue_key"], "o/b#1");
-    assert_eq!(v[0]["created"], "2026-07-04T12:00:00Z");
-    assert_eq!(v[0]["pr_url"], "https://github.com/o/b/pull/7");
-    // A run with no kept PR reports a null pr_url.
-    assert!(v[1]["pr_url"].is_null());
-
-    // sort=best_score asc → 100, 200, 300.
-    let (_st, v) = get_json(&app, "/api/runs?sort=best_score&dir=asc").await;
-    let scores: Vec<f64> = v
-        .iter()
-        .map(|r| r["best_score"].as_f64().unwrap())
-        .collect();
-    assert_eq!(scores, vec![100.0, 200.0, 300.0]);
-
-    // sort=cost desc → 3, 2, 1.
-    let (_st, v) = get_json(&app, "/api/runs?sort=cost&dir=desc").await;
-    let costs: Vec<f64> = v.iter().map(|r| r["cost_usd"].as_f64().unwrap()).collect();
-    assert_eq!(costs, vec![3.0, 2.0, 1.0]);
-
-    // repo filter.
-    let (_st, v) = get_json(&app, "/api/runs?repo=o/a").await;
-    assert_eq!(v.len(), 2);
-    assert!(v.iter().all(|r| r["repo"] == "o/a"));
-
-    crate::runs::store::set_run_location(
-        db.pool(),
-        "20260704T110000Z-b",
-        &crate::runs::model::RunLocation::new("wharf", Some("runs".to_string())),
-    )
-    .await?;
-    let (_st, v) = get_json(&app, "/api/runs?dispatch_target=wharf").await;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["run_id"], "20260704T110000Z-b");
-
-    // paging: limit + offset over created-desc.
-    let (_st, v) = get_json(&app, "/api/runs?limit=1&offset=1").await;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["run_id"], "20260704T110000Z-b");
-
-    // bad sort key → 400.
-    let (st, _v) = get_json(&app, "/api/runs?sort=bogus").await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    // Kind scoping: every seeded run is scoped (autoresearch), so the playbook view is empty,
-    // the autoresearch view is the full set, and a bogus kind is the caller's error.
-    let (st, v) = get_json(&app, "/api/runs?kind=autoresearch").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v.len(), 3);
-    let (st, v) = get_json(&app, "/api/runs?kind=playbook").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v.len(), 0);
-    let (st, _) = get_json(&app, "/api/runs?kind=bogus").await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    Ok(())
-}
-
-/// Seed a build under a fresh issue+scope, returning the build id (so the caller can pin it).
-#[cfg(feature = "autoresearch")]
-async fn seed_scoped_build(
-    db: &Db,
-    repo: &str,
-    issue_key: &str,
-    name: &str,
-    backend: BuildBackendKind,
-) -> Result<i64> {
-    crate::issues::store::upsert_issue(
-        db.pool(),
-        &NewIssue {
-            key: issue_key.to_string(),
-            repo: repo.to_string(),
-            priority: 0,
-            evidence_url: None,
-            title: None,
-            author: None,
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
-        },
-    )
-    .await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: issue_key.to_string(),
-            pack_digest: None,
-            check_outcome: None,
-        },
-    )
-    .await?;
-    crate::builds::store::insert_build(
-        db.pool(),
-        &crate::builds::model::NewBuild {
-            scope: Some(scope_id),
-            name: name.to_string(),
-            image: format!("quay.io/x/{name}"),
-            tag: "e2e".to_string(),
-            context_digest: format!("ctx-{name}"),
-            backend,
-            timeout_secs: 1800,
-        },
-    )
-    .await
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn list_builds_filters_and_pages_and_per_issue(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // Two issues; a cluster build that succeeded (pinned digest) and a github build that failed
-    // (evidence pointer), plus a still-pending cluster build on the second issue.
-    let ok = seed_scoped_build(&db, "o/a", "o/a#1", "loop", BuildBackendKind::Cluster).await?;
-    crate::builds::store::set_build_succeeded(db.pool(), ok, "quay.io/x/loop@sha256:dead").await?;
-    let bad =
-        seed_scoped_build(&db, "o/a", "o/a#2", "web", BuildBackendKind::GithubActions).await?;
-    crate::builds::store::set_build_failed(
-        db.pool(),
-        bad,
-        BuildState::Failed,
-        Some("https://github.com/o/a/actions/runs/9"),
-    )
-    .await?;
-    let _pending =
-        seed_scoped_build(&db, "o/a", "o/a#2", "cache", BuildBackendKind::Cluster).await?;
-    let app = app(db);
-
-    // No filter → all three, newest first (id desc): cache, web, loop.
-    let (st, v) = get_json(&app, "/api/builds").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v.len(), 3);
-    assert_eq!(v[0]["name"], "cache");
-    assert_eq!(v[0]["issue_key"], "o/a#2");
-    assert_eq!(v[0]["repo"], "o/a");
-    assert_eq!(v[2]["name"], "loop");
-    assert_eq!(v[2]["digest_ref"], "quay.io/x/loop@sha256:dead");
-    assert_eq!(v[2]["state"], "succeeded");
-
-    // state filter.
-    let (_st, v) = get_json(&app, "/api/builds?state=failed").await;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["name"], "web");
-    assert_eq!(
-        v[0]["evidence_url"],
-        "https://github.com/o/a/actions/runs/9"
-    );
-
-    // backend filter.
-    let (_st, v) = get_json(&app, "/api/builds?backend=cluster").await;
-    assert_eq!(v.len(), 2);
-    assert!(v.iter().all(|b| b["backend"] == "cluster"));
-
-    // issue filter (query param form).
-    let (_st, v) = get_json(&app, "/api/builds?issue=o/a%232").await;
-    assert_eq!(v.len(), 2);
-    assert!(v.iter().all(|b| b["issue_key"] == "o/a#2"));
-
-    // paging.
-    let (_st, v) = get_json(&app, "/api/builds?limit=1&offset=1").await;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["name"], "web");
-
-    // bad state → 400.
-    let (st, _v) = get_json(&app, "/api/builds?state=bogus").await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
-    // per-issue path endpoint, oldest first.
-    let (st, v) = get_json(&app, "/api/issues/o%2Fa%232/builds").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v.len(), 2);
-    assert_eq!(v[0]["name"], "web", "oldest first within the issue");
-    assert_eq!(v[1]["name"], "cache");
-
-    // per-issue on an unknown issue → 404.
-    let (st, _v) = get_json(&app, "/api/issues/o%2Fa%23404/builds").await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rebuild_build_requires_admin(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let id = seed_scoped_build(&db, "o/a", "o/a#1", "loop", BuildBackendKind::Cluster).await?;
-    crate::builds::store::set_build_failed(
-        db.pool(),
-        id,
-        BuildState::Failed,
-        Some("https://x/log"),
-    )
-    .await?;
-    for user in [None, Some("bob")] {
-        let app = app_with_admins(db.clone(), vec!["alice".to_string()]);
-        let mut req = HttpRequest::post(format!("/api/builds/{id}/rebuild"));
-        if let Some(u) = user {
-            req = req.header("x-auth-request-user", u);
-        }
-        let res = app.oneshot(req.body(Body::empty())?).await?;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN, "user={user:?}");
-    }
-    Ok(())
-}
-
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn rebuild_build_404_on_unknown_id(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
@@ -990,296 +268,6 @@ async fn rebuild_build_404_on_unknown_id(pool: PgPool) -> Result<()> {
         )
         .await?;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rebuild_build_409_when_in_flight(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // A freshly-inserted build starts `pending` — in flight, not terminal.
-    let id = seed_scoped_build(&db, "o/a", "o/a#1", "loop", BuildBackendKind::Cluster).await?;
-    let app = app_with_admins(db.clone(), vec!["alice".to_string()]);
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post(format!("/api/builds/{id}/rebuild"))
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-
-    // Same for `dispatched`.
-    crate::builds::store::set_build_dispatched(db.pool(), id, "job-1").await?;
-    let res = app
-        .oneshot(
-            HttpRequest::post(format!("/api/builds/{id}/rebuild"))
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rebuild_build_resets_row_and_unparks_the_issue_it_had_parked(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let id = seed_scoped_build(&db, "o/a", "o/a#1", "loop", BuildBackendKind::Cluster).await?;
-    crate::builds::store::set_build_failed(
-        db.pool(),
-        id,
-        BuildState::Failed,
-        Some("https://x/log/9"),
-    )
-    .await?;
-    // The issue was `building`, then the reconcile driver parked it on this exact build's
-    // failure (the wording `reconcile_building` parks with).
-    crate::issues::store::claim_issue(db.pool(), "o/a#1", Status::New, Status::Building).await?;
-    crate::issues::transitions::park(
-        db.pool(),
-        db.events(),
-        "o/a#1",
-        Status::Building,
-        &crate::model::ParkReason::ImageBuildFailed {
-            evidence: Some("https://x/log/9".to_string()),
-        },
-        crate::model::ParkedBy::Machine,
-    )
-    .await?;
-
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let app = app_with_reconcile(db.clone(), vec!["alice".to_string()], notify.clone());
-    let res = app
-        .oneshot(
-            HttpRequest::post(format!("/api/builds/{id}/rebuild"))
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["name"], "loop");
-    assert_eq!(v["issue_key"], "o/a#1");
-    assert_eq!(v["actor"], "alice");
-
-    // The row is back to a never-dispatched `pending`.
-    let row = crate::builds::store::get_build(db.pool(), id)
-        .await?
-        .expect("build still exists");
-    assert_eq!(row.state, BuildState::Pending);
-    assert!(row.dispatch_id.is_none());
-    assert!(row.digest_ref.is_none());
-    assert!(row.evidence_url.is_none());
-    assert_eq!(row.dispatch_attempts, 0);
-
-    // The issue is unparked back to `building`, the exact state reconcile drives builds from.
-    let issue = crate::issues::store::get_issue(db.pool(), "o/a#1")
-        .await?
-        .expect("issue exists");
-    assert_eq!(issue.status, Status::Building);
-
-    // The daemon's manual-reconcile trigger fired.
-    tokio::time::timeout(std::time::Duration::from_secs(1), notify.notified())
-        .await
-        .expect("rebuild must kick the reconcile pass");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rebuild_build_leaves_a_still_building_issue_alone(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // A scope with two builds: one already succeeded (pinned); the issue is still `building`
-    // (as if a sibling build were still in flight), not parked.
-    let id = seed_scoped_build(&db, "o/a", "o/a#1", "loop", BuildBackendKind::Cluster).await?;
-    crate::builds::store::set_build_succeeded(db.pool(), id, "quay.io/x/loop@sha256:dead").await?;
-    crate::issues::store::claim_issue(db.pool(), "o/a#1", Status::New, Status::Building).await?;
-
-    let app = app_with_admins(db.clone(), vec!["alice".to_string()]);
-    let res = app
-        .oneshot(
-            HttpRequest::post(format!("/api/builds/{id}/rebuild"))
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-
-    let row = crate::builds::store::get_build(db.pool(), id)
-        .await?
-        .expect("build still exists");
-    assert_eq!(row.state, BuildState::Pending);
-    assert!(row.digest_ref.is_none());
-
-    // Still `building` — no unpark to do, this call just reset the row.
-    let issue = crate::issues::store::get_issue(db.pool(), "o/a#1")
-        .await?
-        .expect("issue exists");
-    assert_eq!(issue.status, Status::Building);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rebuild_build_409_when_issue_has_moved_past_building(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // The build succeeded and its issue advanced all the way to `done` — `reconcile_building`
-    // never runs for a `done` issue, so a reset row here would never be re-driven.
-    let id = seed_scoped_build(&db, "o/a", "o/a#1", "loop", BuildBackendKind::Cluster).await?;
-    crate::builds::store::set_build_succeeded(db.pool(), id, "quay.io/x/loop@sha256:dead").await?;
-    crate::issues::store::claim_issue(db.pool(), "o/a#1", Status::New, Status::Building).await?;
-    crate::issues::store::claim_issue(db.pool(), "o/a#1", Status::Building, Status::Running)
-        .await?;
-    crate::issues::store::claim_issue(db.pool(), "o/a#1", Status::Running, Status::Done).await?;
-
-    let app = app_with_admins(db.clone(), vec!["alice".to_string()]);
-    let res = app
-        .oneshot(
-            HttpRequest::post(format!("/api/builds/{id}/rebuild"))
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-
-    // The row was NOT reset — no stranded `pending` row consuming a build_pod_cap slot.
-    let row = crate::builds::store::get_build(db.pool(), id)
-        .await?
-        .expect("build still exists");
-    assert_eq!(row.state, BuildState::Succeeded);
-    let issue = crate::issues::store::get_issue(db.pool(), "o/a#1")
-        .await?
-        .expect("issue exists");
-    assert_eq!(issue.status, Status::Done);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rebuild_build_409_when_issue_parked_for_another_reason(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // The build succeeded, but the issue is `parked` for a reason unrelated to this build (the
-    // `parked_on_this_build` narrate check must not treat this as safe to reset).
-    let id = seed_scoped_build(&db, "o/a", "o/a#1", "loop", BuildBackendKind::Cluster).await?;
-    crate::builds::store::set_build_succeeded(db.pool(), id, "quay.io/x/loop@sha256:dead").await?;
-    crate::issues::store::claim_issue(db.pool(), "o/a#1", Status::New, Status::Building).await?;
-    crate::issues::store::claim_issue(db.pool(), "o/a#1", Status::Building, Status::Running)
-        .await?;
-    crate::issues::transitions::park(
-        db.pool(),
-        db.events(),
-        "o/a#1",
-        Status::Running,
-        &crate::model::ParkReason::Legacy("unrelated: run crashed".to_string()),
-        crate::model::ParkedBy::Machine,
-    )
-    .await?;
-
-    let app = app_with_admins(db.clone(), vec!["alice".to_string()]);
-    let res = app
-        .oneshot(
-            HttpRequest::post(format!("/api/builds/{id}/rebuild"))
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-
-    let row = crate::builds::store::get_build(db.pool(), id)
-        .await?
-        .expect("build still exists");
-    assert_eq!(row.state, BuildState::Succeeded);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rebuild_build_409_when_no_scope(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // A CLI-invoked build the controller recorded without an issue: no `building` reconcile
-    // will ever pick a reset row for it back up.
-    let id = crate::builds::store::insert_build(
-        db.pool(),
-        &NewBuild {
-            scope: None,
-            name: "loop".to_string(),
-            image: "quay.io/x/loop".to_string(),
-            tag: "latest".to_string(),
-            context_digest: "sha256:abc".to_string(),
-            backend: BuildBackendKind::Cluster,
-            timeout_secs: 600,
-        },
-    )
-    .await?;
-    crate::builds::store::set_build_succeeded(db.pool(), id, "quay.io/x/loop@sha256:dead").await?;
-
-    let app = app_with_admins(db.clone(), vec!["alice".to_string()]);
-    let res = app
-        .oneshot(
-            HttpRequest::post(format!("/api/builds/{id}/rebuild"))
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-
-    let row = crate::builds::store::get_build(db.pool(), id)
-        .await?
-        .expect("build still exists");
-    assert_eq!(row.state, BuildState::Succeeded);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn run_iterations_ordered_by_iter_or_404(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: "run-1".to_string(),
-            scope: None,
-            issue: None,
-            identity_digest: None,
-            status: "finished".to_string(),
-            pod: None,
-            session_uri: None,
-            best_score: None,
-            cost_usd: None,
-        },
-    )
-    .await?;
-    // Insert out of iteration order; the endpoint must return them ordered by iter.
-    for iter in [2_i64, 0, 1] {
-        crate::runs::store::insert_candidate(
-            db.pool(),
-            &NewCandidate {
-                run_id: "run-1".to_string(),
-                kind: Some("deep".to_string()),
-                lane: None,
-                iter: Some(iter),
-                score: Some(iter as f64),
-                decision: Some("keep".to_string()),
-                worktree: None,
-                sandbox: None,
-                pr_url: None,
-                branch: None,
-            },
-        )
-        .await?;
-    }
-    let app = app(db);
-
-    let (st, v) = get_json(&app, "/api/runs/run-1/iterations").await;
-    assert_eq!(st, StatusCode::OK);
-    let iters: Vec<i64> = v.iter().map(|c| c["iter"].as_i64().unwrap()).collect();
-    assert_eq!(iters, vec![0, 1, 2], "ordered by iter");
-
-    let (st, _v) = get_json(&app, "/api/runs/nope/iterations").await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
     Ok(())
 }
 
@@ -1460,13 +448,11 @@ async fn run_graph_of_a_launch_whose_pack_is_refused_omits_outputs(pool: PgPool)
         db.pool(),
         &NewRun {
             run_id: "run-survey".to_string(),
-            scope: None,
             issue: Some("survey-1".to_string()),
             identity_digest: None,
             status: "running".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -1487,85 +473,6 @@ async fn run_graph_of_a_launch_whose_pack_is_refused_omits_outputs(pool: PgPool)
     Ok(())
 }
 
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_run_returns_candidates_or_404(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // A scope-less run: issue_key/repo resolve to null.
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: "run-1".to_string(),
-            scope: None,
-            issue: None,
-            identity_digest: None,
-            status: "running".to_string(),
-            pod: Some("loop-abc".to_string()),
-            session_uri: None,
-            best_score: None,
-            cost_usd: None,
-        },
-    )
-    .await?;
-    // A scoped run: the join resolves its issue key + repo onto the DTO.
-    seed_scoped_run(&db, "o/x", "o/x#7", "run-2", Some(200.0), Some(1.5)).await?;
-    let app = app(db);
-
-    let res = app
-        .clone()
-        .oneshot(HttpRequest::get("/api/runs/run-1").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["run"]["pod"], "loop-abc");
-    assert!(v["run"]["issue_key"].is_null());
-    assert!(v["run"]["repo"].is_null());
-
-    let res = app
-        .clone()
-        .oneshot(HttpRequest::get("/api/runs/run-2").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["run"]["issue_key"], "o/x#7");
-    assert_eq!(v["run"]["repo"], "o/x");
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/runs/nope").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-/// A run detail echoes the pair its issue pinned, in that order, so the run page says which
-/// provider and model the work was committed to rather than leaving a reader to guess.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_run_echoes_the_issues_pinned_pair(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    seed_scoped_run(&db, "o/x", "o/x#7", "run-2", None, None).await?;
-    crate::issues::store::set_agent_dispatch(
-        db.pool(),
-        "o/x#7",
-        Some("plat-openai"),
-        Some("gpt-5.6-sol"),
-    )
-    .await?;
-    let app = app(db);
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/runs/run-2").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["run"]["agent_provider"], "plat-openai");
-    assert_eq!(v["run"]["agent_model"], "gpt-5.6-sol");
-    Ok(())
-}
-
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn live_run_404s_unknown_and_ends_non_running(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
@@ -1574,13 +481,11 @@ async fn live_run_404s_unknown_and_ends_non_running(pool: PgPool) -> Result<()> 
         db.pool(),
         &NewRun {
             run_id: "run-done".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-done".to_string()),
             session_uri: None,
-            best_score: Some(240.0),
             cost_usd: Some(1.0),
         },
     )
@@ -1628,575 +533,6 @@ async fn ledger_summary_sums_by_day(pool: PgPool) -> Result<()> {
     let days = v["days"].as_array().unwrap();
     assert_eq!(days.len(), 1);
     assert!((days[0]["total_usd"].as_f64().unwrap() - 1.75).abs() < 1e-9);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn ledger_by_tag_groups_today_and_carries_the_ceiling(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    db.ledger_append(None, "rank-grounded", 0.52).await?;
-    db.ledger_append(None, "rank-grounded", 0.48).await?;
-    db.ledger_append(Some("run-1"), "run", 2.0).await?;
-    let app = app_with_caps(
-        db,
-        Some(Caps {
-            max_concurrent_pods: 2,
-            max_scopes_per_day: 3,
-            daily_cost_ceiling: 25.0,
-        }),
-    );
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/ledger/by-tag").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["ceiling"], 25.0);
-    assert_eq!(v["day"].as_str().unwrap().len(), "2026-07-04".len());
-    let tags = v["tags"].as_array().unwrap();
-    assert_eq!(tags.len(), 2);
-    // Biggest spender first.
-    assert_eq!(tags[0]["tag"], "run");
-    assert!((tags[0]["total_usd"].as_f64().unwrap() - 2.0).abs() < 1e-9);
-    assert_eq!(tags[1]["tag"], "rank-grounded");
-    assert!((tags[1]["total_usd"].as_f64().unwrap() - 1.0).abs() < 1e-9);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn ledger_by_tag_without_caps_has_null_ceiling(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app(db);
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/ledger/by-tag").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(v["ceiling"].is_null());
-    assert_eq!(v["tags"].as_array().unwrap().len(), 0);
-    Ok(())
-}
-
-/// Seed one `work_pods` row in `state` (routed through the insert + a state advance, exactly
-/// as dispatch does), carrying `error` when failed.
-#[cfg(feature = "autoresearch")]
-async fn seed_work_pod(
-    db: &Db,
-    pod_name: &str,
-    kind: &str,
-    issue_key: &str,
-    state: crate::runs::workpod::WorkPodState,
-    error: Option<&str>,
-) -> Result<()> {
-    crate::runs::work_pods::insert_work_pod(
-        db.pool(),
-        &crate::runs::workpod::NewWorkPod {
-            pod_name: pod_name.to_string(),
-            kind: kind.to_string(),
-            issue_key: Some(issue_key.to_string()),
-            state: crate::runs::workpod::WorkPodState::Running,
-            cost_tag: kind.to_string(),
-            cluster: "hub".to_string(),
-        },
-    )
-    .await?;
-    if state != crate::runs::workpod::WorkPodState::Running {
-        crate::runs::work_pods::set_work_pod_state(db.pool(), pod_name, state, None, error).await?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn list_turns_filters_orders_and_limits(pool: PgPool) -> Result<()> {
-    use crate::runs::workpod::WorkPodState as S;
-    let (db, _d) = db_with(pool);
-    // Same-second created_at stamps tie-break on pod_name DESC, so insertion order and name
-    // order agree here: c is newest either way.
-    seed_work_pod(
-        &db,
-        "turn-a",
-        "grounded-rank",
-        "o/r#1",
-        S::Failed,
-        Some("no verdict"),
-    )
-    .await?;
-    seed_work_pod(&db, "turn-b", "scope", "o/r#2", S::Collected, None).await?;
-    seed_work_pod(&db, "turn-c", "grounded-rank", "o/r#3", S::Running, None).await?;
-    let app = app(db);
-
-    // Unfiltered: every row, newest first, full shape.
-    let (st, v) = get_json(&app, "/api/turns").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v.len(), 3);
-    assert_eq!(v[0]["pod_name"], "turn-c");
-    assert_eq!(v[0]["state"], "running");
-    assert_eq!(v[0]["kind"], "grounded-rank");
-    assert_eq!(v[0]["issue_key"], "o/r#3");
-    assert_eq!(v[0]["cost_tag"], "grounded-rank");
-    assert!(v[0]["terminal_at"].is_null());
-    assert!(v[0]["created_at"].as_str().is_some());
-
-    // state filter: the failed row carries its failure reason + terminal stamp.
-    let (st, v) = get_json(&app, "/api/turns?state=failed").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["pod_name"], "turn-a");
-    // The list wire carries `error` as a LongText; a short reason rides through whole.
-    assert_eq!(v[0]["error"]["text"], "no verdict");
-    assert_eq!(v[0]["error"]["truncated"], false);
-    assert!(v[0]["terminal_at"].as_str().is_some());
-
-    // kind filter.
-    let (_st, v) = get_json(&app, "/api/turns?kind=scope").await;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["pod_name"], "turn-b");
-
-    // Combined filters intersect.
-    let (_st, v) = get_json(&app, "/api/turns?state=failed&kind=scope").await;
-    assert_eq!(v.len(), 0);
-
-    // limit caps the page.
-    let (_st, v) = get_json(&app, "/api/turns?limit=2").await;
-    assert_eq!(v.len(), 2);
-
-    // Out-of-vocabulary values 400 loudly instead of matching nothing.
-    let (st, _v) = get_json(&app, "/api/turns?state=exploded").await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    let (st, _v) = get_json(&app, "/api/turns?kind=bogus").await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    Ok(())
-}
-
-/// The list/detail split for long free text: `GET /api/turns` serves a flagged preview, and the
-/// row expansion's `GET /api/turns/{pod_name}` serves the whole thing.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn turns_list_previews_the_error_and_the_detail_serves_it_whole(pool: PgPool) -> Result<()> {
-    use crate::runs::workpod::WorkPodState as S;
-    let (db, _d) = db_with(pool);
-    // A realistic failure: an anyhow chain wrapping a pod log tail, far past the preview cut.
-    let long_error = format!(
-        "run failed: the wrapper exited non-zero. Last pod log lines:\n{}",
-        (0..10)
-            .map(|i| format!("2026-01-15T10:15:0{i}Z crucible-wrapper: step {i} of the loop"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    seed_work_pod(&db, "turn-a", "run", "o/r#1", S::Failed, Some(&long_error)).await?;
-    let app = app(db);
-
-    let (st, v) = get_json(&app, "/api/turns").await;
-    assert_eq!(st, StatusCode::OK);
-    let preview = v[0]["error"]["text"].as_str().expect("error text");
-    assert_eq!(v[0]["error"]["truncated"], true);
-    assert!(preview.chars().count() <= LIST_TRUNCATE_CHARS + 1);
-    assert!(preview.ends_with('…'));
-    assert!(long_error.starts_with(preview.trim_end_matches('…')));
-
-    let (st, v) = get_json_object(&app, "/api/turns/turn-a").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v["error"]["text"], long_error);
-    assert_eq!(v["error"]["truncated"], false);
-    assert_eq!(v["pod_name"], "turn-a");
-
-    let (st, _v) = get_json_object(&app, "/api/turns/no-such-pod").await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-/// The same split for `GET /api/issues`: a parked reason embeds a pod log tail, and the whole
-/// backlog ships on one unpaginated response. The list previews it; the detail keeps it whole.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn issues_list_previews_the_parked_reason_and_the_detail_serves_it_whole(
-    pool: PgPool,
-) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let long_reason = crate::model::ParkReason::NoSessionEmpty {
-        run_id: "20260115T101500Z-owner-repo-1".to_string(),
-        rc: Some(1),
-        tail: (0..10)
-            .map(|i| format!("2026-01-15T10:15:0{i}Z crucible-wrapper: step {i} of the loop"))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    }
-    .to_string();
-    crate::issues::store::park_issue(
-        db.pool(),
-        "owner/repo#1",
-        &long_reason,
-        crate::model::ParkedBy::Machine,
-        "2026-01-15T10:15:00Z",
-    )
-    .await?;
-    let app = app(db);
-
-    let (st, v) = get_json(&app, "/api/issues").await;
-    assert_eq!(st, StatusCode::OK);
-    let preview = v[0]["parked_reason"]["text"].as_str().expect("reason text");
-    assert_eq!(v[0]["parked_reason"]["truncated"], true);
-    assert!(preview.chars().count() <= LIST_TRUNCATE_CHARS + 1);
-    assert!(long_reason.starts_with(preview.trim_end_matches('…')));
-
-    let (st, v) = get_json_object(&app, "/api/issues/owner%2Frepo%231").await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(v["issue"]["parked_reason"]["text"], long_reason);
-    assert_eq!(v["issue"]["parked_reason"]["truncated"], false);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn list_events_returns_the_tail_newest_first_with_keys(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    crate::issues::transitions::transition(
-        db.pool(),
-        db.events(),
-        "owner/repo#1",
-        Status::New,
-        Status::Scoped,
-        Some("older"),
-        None,
-    )
-    .await?;
-    crate::issues::transitions::transition(
-        db.pool(),
-        db.events(),
-        "owner/repo#1",
-        Status::Scoped,
-        Status::Parked,
-        Some("newer"),
-        None,
-    )
-    .await?;
-    let app = app(db);
-
-    let res = app
-        .clone()
-        .oneshot(HttpRequest::get("/api/events").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
-    assert_eq!(v.len(), 2);
-    assert_eq!(v[0]["reason"]["text"], "newer", "newest first");
-    assert_eq!(v[0]["key"], "owner/repo#1", "feed rows carry the key");
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/events?limit=1").body(Body::empty())?)
-        .await?;
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["reason"]["text"], "newer");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn events_stream_emits_a_transition_as_sse_json(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let app = app(db.clone());
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/events/stream").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert!(
-        res.headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("text/event-stream"))
-    );
-
-    // The subscription is live once the response exists; a transition now must arrive as one
-    // SSE frame whose data line is the EventDto JSON.
-    crate::issues::transitions::transition(
-        db.pool(),
-        db.events(),
-        "owner/repo#1",
-        Status::New,
-        Status::Scoped,
-        Some("pack passed"),
-        None,
-    )
-    .await?;
-    let mut body = res.into_body().into_data_stream();
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        use futures_util::StreamExt;
-        loop {
-            let chunk = body
-                .next()
-                .await
-                .expect("stream stays open")
-                .expect("chunk ok");
-            let text = String::from_utf8(chunk.to_vec()).expect("utf8");
-            if text.contains("data:") {
-                return text;
-            }
-        }
-    })
-    .await
-    .expect("an event frame arrives");
-    let json_line = frame
-        .lines()
-        .find_map(|l| l.strip_prefix("data: "))
-        .expect("a data line");
-    let v: serde_json::Value = serde_json::from_str(json_line)?;
-    assert_eq!(v["key"], "owner/repo#1");
-    assert_eq!(v["to"], "scoped");
-    assert_eq!(v["reason"]["text"], "pack passed");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn park_json_enqueues_override_without_parking_the_issue(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let sink = test_sink(&db);
-    let app = app_with_sink(
-        db.clone(),
-        sink.clone(),
-        vec![],
-        vec!["operator".to_string()],
-    );
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/park")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "operator")
-                .body(Body::from(r#"{"reason":"no repro"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["action"], "park");
-    assert_eq!(v["reason"], "no repro");
-
-    {
-        let calls = sink.pending().await?;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].key.0, "owner/repo#1");
-        assert_eq!(calls[0].kind, OverrideKind::Park);
-        assert_eq!(calls[0].reason.as_deref(), Some("no repro"));
-    }
-
-    // The POST must not park the issue itself: it is still `new`, not `parked`.
-    let issue = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-        .await?
-        .expect("issue");
-    assert_eq!(issue.status, Status::New, "park POST does not write the DB");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn park_carries_the_proxy_identity_as_the_actor(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let sink = test_sink(&db);
-    let app = app_with_sink(db, sink.clone(), vec![], vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/park")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(r#"{"reason":"no repro"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["actor"], "wren", "ack echoes the actor");
-
-    let calls = sink.pending().await?;
-    assert_eq!(calls[0].actor.as_deref(), Some("wren"));
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn park_form_redirects_and_enqueues(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let sink = test_sink(&db);
-    let app = app_with_sink(
-        db.clone(),
-        sink.clone(),
-        vec![],
-        vec!["operator".to_string()],
-    );
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/park")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header("x-auth-request-user", "operator")
-                .body(Body::from("reason=no+repro"))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::SEE_OTHER);
-    assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/inbox");
-
-    {
-        let calls = sink.pending().await?;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].reason.as_deref(), Some("no repro"));
-    }
-    let issue = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-        .await?
-        .expect("issue");
-    assert_eq!(issue.status, Status::New, "park POST does not write the DB");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn unpark_and_bump_enqueue_without_a_body(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let sink = test_sink(&db);
-    let app = app_with_sink(db, sink.clone(), vec![], vec!["operator".to_string()]);
-
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/unpark")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header("x-auth-request-user", "operator")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::SEE_OTHER);
-    let pending = sink.pending().await?;
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].kind, OverrideKind::Unpark);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/bump")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "operator")
-                .body(Body::from(r#"{"priority":9}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-
-    let pending = sink.pending().await?;
-    assert_eq!(
-        pending.len(),
-        1,
-        "an issue holds one pending intent, the latest"
-    );
-    assert_eq!(pending[0].kind, OverrideKind::Bump);
-    assert_eq!(pending[0].priority, Some(9));
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn overview_returns_counts_without_caps(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#2")).await?;
-    crate::issues::store::claim_issue(db.pool(), "owner/repo#2", Status::New, Status::Running)
-        .await?;
-    db.ledger_append(None, "test", 1.5).await?;
-
-    let app = app_with_caps(db, None);
-    let res = app
-        .oneshot(HttpRequest::get("/api/overview").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let overview: Overview = serde_json::from_slice(&body)?;
-
-    assert_eq!(overview.statuses.len(), 2);
-    assert_eq!(overview.running.current, 1);
-    assert!(overview.running.cap.is_none());
-    assert!(overview.scopes_today.cap.is_none());
-    assert!(overview.cost_today.ceiling.is_none());
-    assert_eq!(overview.cost_today.current, 1.5);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn overview_includes_caps_when_present(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-
-    let app = app_with_caps(
-        db,
-        Some(Caps {
-            max_concurrent_pods: 5,
-            max_scopes_per_day: 20,
-            daily_cost_ceiling: 50.0,
-        }),
-    );
-    let res = app
-        .oneshot(HttpRequest::get("/api/overview").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let overview: Overview = serde_json::from_slice(&body)?;
-
-    assert_eq!(overview.running.cap, Some(5));
-    assert_eq!(overview.scopes_today.cap, Some(20));
-    assert_eq!(overview.cost_today.ceiling, Some(50.0));
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn funnel_returns_a_stage_for_every_pipeline_bucket(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?; // discovered
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#2")).await?;
-    crate::issues::store::claim_issue(db.pool(), "owner/repo#2", Status::New, Status::Running)
-        .await?; // running
-
-    let app = app_with_caps(db, None);
-    let res = app
-        .oneshot(HttpRequest::get("/api/funnel").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let funnel: FunnelDto = serde_json::from_slice(&body)?;
-
-    let keys: Vec<&str> = funnel.stages.iter().map(|s| s.key.as_str()).collect();
-    assert_eq!(
-        keys,
-        vec![
-            "discovered",
-            "ranked",
-            "awaiting_approval",
-            "running",
-            "pr_open",
-            "done",
-            "parked",
-            "stale",
-        ]
-    );
-    let by_key: std::collections::HashMap<_, _> =
-        funnel.stages.iter().map(|s| (s.key.as_str(), s)).collect();
-    assert_eq!(by_key["discovered"].count, 1);
-    assert_eq!(by_key["running"].count, 1);
-    assert_eq!(by_key["ranked"].count, 0);
-    assert_eq!(by_key["parked"].count, 0);
-    assert_eq!(by_key["stale"].count, 0);
     Ok(())
 }
 
@@ -2283,323 +619,33 @@ async fn the_static_token_is_whoami_as_the_configured_identity(pool: PgPool) -> 
     Ok(())
 }
 
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_approvals_returns_awaiting_approval_and_kept_prs(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    assert!(
-        crate::issues::store::claim_issue(
-            db.pool(),
-            "owner/repo#1",
-            Status::New,
-            Status::AwaitingApproval
-        )
-        .await?
-    );
-    let scope_id_1 = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "owner/repo#1".to_string(),
-            pack_digest: None,
-            check_outcome: None,
-        },
-    )
-    .await?;
-    crate::issues::store::set_scope_approval_pr(
-        db.pool(),
-        scope_id_1,
-        "https://github.com/owner/repo/pull/42",
-    )
-    .await?;
-
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#2")).await?;
-    let scope_id_2 = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "owner/repo#2".to_string(),
-            pack_digest: None,
-            check_outcome: None,
-        },
-    )
-    .await?;
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: "run-1".to_string(),
-            scope: Some(scope_id_2),
-            issue: None,
-            identity_digest: None,
-            status: "done".to_string(),
-            pod: None,
-            session_uri: None,
-            best_score: None,
-            cost_usd: None,
-        },
-    )
-    .await?;
-    crate::runs::store::insert_candidate(
-        db.pool(),
-        &NewCandidate {
-            run_id: "run-1".to_string(),
-            kind: None,
-            lane: None,
-            iter: None,
-            score: None,
-            decision: Some("keep".to_string()),
-            worktree: None,
-            sandbox: None,
-            pr_url: Some("https://github.com/owner/repo/pull/99".to_string()),
-            branch: None,
-        },
-    )
-    .await?;
-
-    let on = app(db.clone());
-    let (status, v) = get_json_object(&on, "/api/approvals").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["awaiting_approval"].as_array().unwrap().len(), 1);
-    assert_eq!(v["kept_prs"].as_array().unwrap().len(), 1);
-    assert_eq!(v["awaiting_approval"][0]["key"], "owner/repo#1");
-    assert_eq!(v["kept_prs"][0]["issue"], "owner/repo#2");
-
-    let off = router(ApiState {
-        autoresearch: false,
-        ..ApiState::test(db)
-    });
-    let (status, v) = get_json_object(&off, "/api/approvals").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["awaiting_approval"], serde_json::json!([]));
-    assert_eq!(v["kept_prs"], serde_json::json!([]));
-    Ok(())
-}
-
-/// With the lane off, its routes are not served and the version says so; the playbook surface
+/// The lane's routes are gone from the router and the spec; the playbook surface
 /// is untouched.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn the_autoresearch_routes_are_served_only_with_the_lane_on(pool: PgPool) -> Result<()> {
+async fn the_autoresearch_routes_are_not_served(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
-    let state = ApiState::test(db.clone());
-    #[cfg(feature = "autoresearch")]
-    let state = ApiState {
-        autoresearch: false,
-        ..state
-    };
-    let off = router(state);
+    let app = app(db);
     for uri in [
         "/api/issues",
         "/api/autopilot",
         "/api/turns",
         "/api/repos",
         "/api/builds",
+        "/api/funnel",
+        "/api/ledger/by-tag",
+        "/api/export/runs.parquet",
     ] {
-        let (status, _) = get_json_object(&off, uri).await;
+        let (status, _) = get_json_object(&app, uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
-    let (status, version) = get_json_object(&off, "/api/version").await;
+    let (status, version) = get_json_object(&app, "/api/version").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(version["autoresearch"], false);
-    let (_, spec) = get_json_object(&off, "/api/openapi.json").await;
+    assert!(version.get("autoresearch").is_none(), "{version:?}");
+    let (_, spec) = get_json_object(&app, "/api/openapi.json").await;
     assert!(spec["paths"].get("/api/issues").is_none());
     assert!(spec["paths"].get("/api/playbooks").is_some());
-    let (status, _) = get_json_object(&off, "/api/playbooks").await;
+    let (status, _) = get_json_object(&app, "/api/playbooks").await;
     assert_eq!(status, StatusCode::OK);
-
-    let on = app(db);
-    let (_, version) = get_json_object(&on, "/api/version").await;
-    assert_eq!(version["autoresearch"], cfg!(feature = "autoresearch"));
-    let (status, _) = get_json_object(&on, "/api/issues").await;
-    let expected = if cfg!(feature = "autoresearch") {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
-    };
-    assert_eq!(status, expected);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn issue_surfaces_carry_the_latest_kept_pr_url(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#2")).await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "owner/repo#1".to_string(),
-            pack_digest: None,
-            check_outcome: None,
-        },
-    )
-    .await?;
-    // Two runs, each keeping a PR: the newer run's PR must win. Run ids sort lexically.
-    for (run_id, pr, decision) in [
-        (
-            "20260701T000000Z-a",
-            "https://github.com/owner/repo/pull/7",
-            "keep",
-        ),
-        (
-            "20260702T000000Z-b",
-            "https://github.com/owner/repo/pull/9",
-            "keep",
-        ),
-        // A discarded candidate's PR never surfaces.
-        (
-            "20260703T000000Z-c",
-            "https://github.com/owner/repo/pull/11",
-            "discard",
-        ),
-    ] {
-        crate::runs::store::insert_run(
-            db.pool(),
-            &NewRun {
-                run_id: run_id.to_string(),
-                scope: Some(scope_id),
-                issue: None,
-                identity_digest: None,
-                status: "done".to_string(),
-                pod: None,
-                session_uri: None,
-                best_score: None,
-                cost_usd: None,
-            },
-        )
-        .await?;
-        crate::runs::store::insert_candidate(
-            db.pool(),
-            &NewCandidate {
-                run_id: run_id.to_string(),
-                kind: None,
-                lane: None,
-                iter: None,
-                score: None,
-                decision: Some(decision.to_string()),
-                worktree: None,
-                sandbox: None,
-                pr_url: Some(pr.to_string()),
-                branch: None,
-            },
-        )
-        .await?;
-    }
-
-    let app = app(db);
-    let res = app
-        .clone()
-        .oneshot(HttpRequest::get("/api/issues").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    let rows = v.as_array().expect("issue list");
-    let by_key = |k: &str| {
-        rows.iter()
-            .find(|r| r["key"] == k)
-            .unwrap_or_else(|| panic!("{k} in the list"))
-    };
-    assert_eq!(
-        by_key("owner/repo#1")["pr_url"],
-        "https://github.com/owner/repo/pull/9",
-        "the newest kept run's PR wins"
-    );
-    assert!(by_key("owner/repo#2")["pr_url"].is_null());
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/issues/owner%2Frepo%231").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(
-        v["issue"]["pr_url"], "https://github.com/owner/repo/pull/9",
-        "the detail DTO carries the same kept PR"
-    );
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_scope_evidence_parses_the_refine_trail_off_the_stored_pack(
-    pool: PgPool,
-) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "owner/repo#1".to_string(),
-            pack_digest: None,
-            check_outcome: Some("PASS".to_string()),
-        },
-    )
-    .await?;
-
-    let pack_dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        pack_dir.path().join("SCOPE.md"),
-        "# SCOPE.md\n\n## Refine loop\n\n```json\n[\
-         {\"round\":1,\"kind\":\"propose\",\"judge_block\":\"[judge]\",\"cost\":0.0,\
-         \"outcome\":{\"result\":\"passed\"}}]\n```\n",
-    )?;
-    crate::playbooks::packs::store_pack_tree(db.pool(), "owner/repo#1", pack_dir.path())
-        .await
-        .expect("store pack");
-
-    let app = app(db);
-    let res = app
-        .oneshot(
-            HttpRequest::get(format!("/api/approvals/{scope_id}/evidence")).body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["scope_id"], scope_id);
-    assert_eq!(v["check_outcome"], "PASS");
-    assert_eq!(v["rounds"].as_array().unwrap().len(), 1);
-    assert_eq!(v["rounds"][0]["kind"], "propose");
-    assert_eq!(v["rounds"][0]["outcome"]["result"], "passed");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_scope_evidence_is_empty_trail_for_a_pack_with_no_refine_section(
-    pool: PgPool,
-) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "owner/repo#1".to_string(),
-            pack_digest: None,
-            check_outcome: Some("PASS".to_string()),
-        },
-    )
-    .await?;
-
-    let pack_dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        pack_dir.path().join("SCOPE.md"),
-        "# SCOPE.md\n\nHand-authored, no trail.\n",
-    )?;
-    crate::playbooks::packs::store_pack_tree(db.pool(), "owner/repo#1", pack_dir.path())
-        .await
-        .expect("store pack");
-
-    let app = app(db);
-    let res = app
-        .oneshot(
-            HttpRequest::get(format!("/api/approvals/{scope_id}/evidence")).body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["rounds"].as_array().unwrap().len(), 0);
     Ok(())
 }
 
@@ -2614,637 +660,7 @@ async fn get_scope_evidence_404s_an_unknown_scope(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_scope_report_serves_the_latest_structured_report(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    crate::issues::store::insert_scope_report(
-        db.pool(),
-        &crate::issues::model::NewScopeReport {
-            issue_key: "owner/repo#1".to_string(),
-            pod_name: None,
-            survived: true,
-            report_json: r#"{"stages":[],"digest":"v1:old","cost":0.1}"#.to_string(),
-        },
-    )
-    .await?;
-    crate::issues::store::insert_scope_report(
-        db.pool(),
-        &crate::issues::model::NewScopeReport {
-            issue_key: "owner/repo#1".to_string(),
-            pod_name: Some("crucible-scope-owner-repo-1".to_string()),
-            survived: false,
-            report_json: r#"{
-            "stages": [
-                {"name": "ingest", "passed": true, "detail": "goal from issue"},
-                {"name": "propose", "passed": false, "detail": "refine exhausted"}
-            ],
-            "digest": null,
-            "cost": 0.42,
-            "rounds": [
-                {"round": 1, "kind": "propose", "judge_block": "", "cost": 0.42,
-                 "outcome": {"result": "failed",
-                             "evidence": {"stage": "structure", "detail": "no crucible.toml"}}}
-            ]
-        }"#
-            .to_string(),
-        },
-    )
-    .await?;
-
-    let app = app(db);
-    let res = app
-        .oneshot(HttpRequest::get("/api/issues/owner%2Frepo%231/scope-report").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["survived"], false, "the LATEST report wins");
-    assert_eq!(v["pod_name"], "crucible-scope-owner-repo-1");
-    assert_eq!(v["stages"].as_array().unwrap().len(), 2);
-    assert_eq!(v["stages"][1]["passed"], false);
-    assert_eq!(v["rounds"][0]["outcome"]["evidence"]["stage"], "structure");
-    assert!((v["cost"].as_f64().unwrap() - 0.42).abs() < 1e-9);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_scope_report_404s_an_issue_with_no_report(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let app = app(db);
-    let res = app
-        .oneshot(HttpRequest::get("/api/issues/owner%2Frepo%231/scope-report").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_scope_transcript_serves_the_stored_ndjson_decompressed(pool: PgPool) -> Result<()> {
-    use std::io::Write as _;
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let report_id = crate::issues::store::insert_scope_report(
-        db.pool(),
-        &crate::issues::model::NewScopeReport {
-            issue_key: "owner/repo#1".to_string(),
-            pod_name: None,
-            survived: true,
-            report_json: r#"{"stages":[],"digest":"v1:abc","cost":0.1}"#.to_string(),
-        },
-    )
-    .await?;
-    let ndjson = "{\"kind\":\"note\",\"msg\":\"round 1: propose turn\"}\n{\"kind\":\"agent\",\"event\":{\"kind\":\"text\",\"delta\":\"hello\"}}\n";
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(ndjson.as_bytes())?;
-    crate::issues::store::insert_scope_transcript(
-        db.pool(),
-        &crate::issues::model::NewScopeTranscript {
-            scope_report_id: report_id,
-            issue_key: "owner/repo#1".to_string(),
-            transcript_gz: enc.finish()?,
-        },
-    )
-    .await?;
-
-    let app = app(db);
-    let res = app
-        .oneshot(
-            HttpRequest::get("/api/issues/owner%2Frepo%231/scope-transcript").body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(
-        res.headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some("application/x-ndjson")
-    );
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    assert_eq!(std::str::from_utf8(&body)?, ndjson, "served decompressed");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_scope_transcript_404s_an_issue_with_no_transcript(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let app = app(db);
-    let res = app
-        .oneshot(
-            HttpRequest::get("/api/issues/owner%2Frepo%231/scope-transcript").body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_repos_returns_repo_health(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#2")).await?;
-    assert!(
-        crate::issues::store::claim_issue(db.pool(), "owner/repo#1", Status::New, Status::Scoped)
-            .await?
-    );
-    crate::issues::store::set_watermark(db.pool(), "owner/repo", "2025-01-05T12:00:00Z").await?;
-
-    let app = app(db);
-    let res = app
-        .oneshot(HttpRequest::get("/api/repos").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
-    assert_eq!(v.len(), 1);
-    assert_eq!(v[0]["repo"], "owner/repo");
-    assert_eq!(v[0]["total"], 2);
-    assert_eq!(v[0]["watermark"], "2025-01-05T12:00:00Z");
-    Ok(())
-}
-
 // --- repo watch-set (Lane O3) ------------------------------------------------------------
-
-/// Points `GITHUB_API_URL` at `server` for the body of `f`, holding the crate-wide env lock
-/// (the same discipline `triage`/`reconcile` tests use for this shared global).
-#[cfg(feature = "autoresearch")]
-async fn with_github_env<F, Fut, T>(server_uri: &str, f: F) -> T
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let _g = crate::ENV_LOCK.lock().await;
-    unsafe {
-        std::env::set_var("GITHUB_API_URL", server_uri);
-    }
-    let out = f().await;
-    unsafe {
-        std::env::remove_var("GITHUB_API_URL");
-    }
-    out
-}
-
-#[cfg(feature = "autoresearch")]
-async fn mount_repo_exists(server: &wiremock::MockServer, repo: &str) {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, ResponseTemplate};
-    Mock::given(method("GET"))
-        .and(path(format!("/repos/{repo}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 1})))
-        .mount(server)
-        .await;
-}
-
-#[cfg(feature = "autoresearch")]
-async fn mount_repo_missing(server: &wiremock::MockServer, repo: &str) {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, ResponseTemplate};
-    Mock::given(method("GET"))
-        .and(path(format!("/repos/{repo}")))
-        .respond_with(ResponseTemplate::new(404))
-        .mount(server)
-        .await;
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn add_repo_requires_admin(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let whitelist =
-        crate::issues::repo_ref::RepoWhitelist::new(vec!["neuralmagic".to_string()], vec![]);
-    // Neither a viewer (no role at all) nor an operator may add a repo — only admin.
-    for (admins, operators) in [(vec![], vec![]), (vec![], vec!["bob".to_string()])] {
-        let app = app_with_repo_whitelist(db.clone(), admins, operators, whitelist.clone());
-        let res = app
-            .oneshot(
-                HttpRequest::post("/api/repos")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!({"repo": "neuralmagic/llm-d", "justification": "need it"})
-                            .to_string(),
-                    ))?,
-            )
-            .await?;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    }
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn add_repo_rejects_malformed_repo_with_422(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let whitelist =
-        crate::issues::repo_ref::RepoWhitelist::new(vec!["neuralmagic".to_string()], vec![]);
-    let app = app_with_repo_whitelist(db, vec!["alice".to_string()], vec![], whitelist);
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/repos")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "alice")
-                .body(Body::from(
-                    serde_json::json!({"repo": "not-a-valid-repo", "justification": "need it"})
-                        .to_string(),
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(
-        v["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("invalid repo")
-    );
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn add_repo_rejects_org_not_on_the_whitelist_with_422(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let whitelist =
-        crate::issues::repo_ref::RepoWhitelist::new(vec!["neuralmagic".to_string()], vec![]);
-    let app = app_with_repo_whitelist(db, vec!["alice".to_string()], vec![], whitelist);
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/repos")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "alice")
-                .body(Body::from(
-                    serde_json::json!({"repo": "someoneelse/repo", "justification": "need it"})
-                        .to_string(),
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(
-        v["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("whitelist")
-    );
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn add_repo_rejects_a_repo_that_does_not_exist_on_github(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let whitelist =
-        crate::issues::repo_ref::RepoWhitelist::new(vec!["neuralmagic".to_string()], vec![]);
-    let app = app_with_repo_whitelist(db, vec!["alice".to_string()], vec![], whitelist);
-
-    let server = wiremock::MockServer::start().await;
-    mount_repo_missing(&server, "neuralmagic/ghost").await;
-    let req = HttpRequest::post("/api/repos")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("x-auth-request-user", "alice")
-        .body(Body::from(
-            serde_json::json!({"repo": "neuralmagic/ghost", "justification": "need it"})
-                .to_string(),
-        ))?;
-    let res = with_github_env(&server.uri(), || app.oneshot(req)).await?;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(
-        v["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("does not exist on GitHub")
-    );
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn add_repo_requires_a_non_empty_justification(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let whitelist =
-        crate::issues::repo_ref::RepoWhitelist::new(vec!["neuralmagic".to_string()], vec![]);
-    let app = app_with_repo_whitelist(db, vec!["alice".to_string()], vec![], whitelist);
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/repos")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "alice")
-                .body(Body::from(
-                    serde_json::json!({"repo": "neuralmagic/llm-d", "justification": "   "})
-                        .to_string(),
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn add_repo_succeeds_and_audits_then_conflicts_on_a_repeat(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let whitelist =
-        crate::issues::repo_ref::RepoWhitelist::new(vec!["neuralmagic".to_string()], vec![]);
-    let app = app_with_repo_whitelist(db.clone(), vec!["alice".to_string()], vec![], whitelist);
-
-    let server = wiremock::MockServer::start().await;
-    mount_repo_exists(&server, "neuralmagic/llm-d").await;
-    let make_req = || {
-        HttpRequest::post("/api/repos")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("x-auth-request-user", "alice")
-            .body(Body::from(
-                serde_json::json!({"repo": "neuralmagic/llm-d", "justification": "onboarding"})
-                    .to_string(),
-            ))
-            .expect("request")
-    };
-
-    let res = with_github_env(&server.uri(), || app.clone().oneshot(make_req())).await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["repo"], "neuralmagic/llm-d");
-    assert_eq!(v["watched"], true);
-    assert_eq!(v["paused"], false);
-    assert_eq!(v["added_by"], "alice");
-
-    let watch = crate::issues::repo_watch::get_repo_watch(db.pool(), "neuralmagic/llm-d")
-        .await?
-        .expect("row");
-    assert!(watch.watched);
-    assert_eq!(watch.added_by.as_deref(), Some("alice"));
-    let events = db.events().read_for_key("neuralmagic/llm-d").await?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].to, "watched");
-    assert_eq!(events[0].reason.as_deref(), Some("onboarding"));
-    assert_eq!(events[0].actor.as_deref(), Some("alice"));
-
-    // A second add of the same repo conflicts.
-    let res = with_github_env(&server.uri(), || app.clone().oneshot(make_req())).await?;
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn add_repo_is_exempt_from_the_whitelist_when_env_seeded(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // An empty org whitelist (locked closed) but the exact repo was env-seeded at boot.
-    let whitelist =
-        crate::issues::repo_ref::RepoWhitelist::new(vec![], vec!["someoneelse/repo".to_string()]);
-    let app = app_with_repo_whitelist(db, vec!["alice".to_string()], vec![], whitelist);
-
-    let server = wiremock::MockServer::start().await;
-    mount_repo_exists(&server, "someoneelse/repo").await;
-    let res = with_github_env(&server.uri(), || {
-        app.oneshot(
-            HttpRequest::post("/api/repos")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "alice")
-                .body(Body::from(
-                    serde_json::json!({"repo": "someoneelse/repo", "justification": "re-add"})
-                        .to_string(),
-                ))
-                .expect("request"),
-        )
-    })
-    .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn pause_resume_unwatch_require_admin_and_transition_correctly(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::repo_watch::insert_watched_repo(db.pool(), "owner/repo", Some("env")).await?;
-    let whitelist = crate::issues::repo_ref::RepoWhitelist::default();
-
-    // Viewer and operator both get 403 on all three mutating routes.
-    for (admins, operators) in [(vec![], vec![]), (vec![], vec!["bob".to_string()])] {
-        let app = app_with_repo_whitelist(db.clone(), admins, operators, whitelist.clone());
-        for (method_str, path) in [
-            ("POST", "/api/repos/owner%2Frepo/pause"),
-            ("POST", "/api/repos/owner%2Frepo/resume"),
-            ("DELETE", "/api/repos/owner%2Frepo"),
-        ] {
-            let req = HttpRequest::builder()
-                .method(method_str)
-                .uri(path)
-                .body(Body::empty())?;
-            let res = app.clone().oneshot(req).await?;
-            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method_str} {path}");
-        }
-    }
-
-    let app = app_with_repo_whitelist(db.clone(), vec!["alice".to_string()], vec![], whitelist);
-
-    // 404 for an unknown repo.
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/repos/no%2Fsuch/pause")
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-
-    // Pause: watched stays true, paused flips true, an audit event lands.
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/repos/owner%2Frepo/pause")
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let watch = crate::issues::repo_watch::get_repo_watch(db.pool(), "owner/repo")
-        .await?
-        .expect("row");
-    assert!(watch.watched && watch.paused);
-    assert!(
-        crate::issues::repo_watch::watched_repos(db.pool())
-            .await?
-            .is_empty(),
-        "paused excludes it"
-    );
-
-    // Resume: paused flips back false.
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/repos/owner%2Frepo/resume")
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert!(
-        !crate::issues::repo_watch::get_repo_watch(db.pool(), "owner/repo")
-            .await?
-            .expect("row")
-            .paused
-    );
-    assert_eq!(
-        crate::issues::repo_watch::watched_repos(db.pool()).await?,
-        vec!["owner/repo".to_string()]
-    );
-
-    // Unwatch: the row (and any issues on it) stay, but watched flips false.
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::delete("/api/repos/owner%2Frepo")
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let watch = crate::issues::repo_watch::get_repo_watch(db.pool(), "owner/repo")
-        .await?
-        .expect("row kept");
-    assert!(!watch.watched);
-    assert!(
-        crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-            .await?
-            .is_some(),
-        "issue kept"
-    );
-
-    let events = db.events().read_for_key("owner/repo").await?;
-    assert_eq!(
-        events.iter().map(|e| e.to.as_str()).collect::<Vec<_>>(),
-        vec!["paused", "watching", "unwatched"]
-    );
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn scope_now_post_enqueues_override_with_justification(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let sink = test_sink(&db);
-    let app = router(ApiState {
-        roles: crate::identity::auth::Roles::new(vec!["wren".to_string()], vec![], vec![]),
-        sink: sink.clone(),
-        ..ApiState::test(db)
-    });
-
-    // The trigger is admin-gated: a non-admin identity is refused before the sink.
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/scope")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "mallory")
-                .body(Body::from(r#"{"justification":"nope"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/scope")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"justification":"customer escalation","max_cost":5.0}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["action"], "scope_now");
-    assert_eq!(v["reason"], "customer escalation");
-    assert_eq!(v["actor"], "wren");
-
-    let calls = sink.pending().await?;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].key.0, "owner/repo#1");
-    assert!(
-        matches!(
-            &calls[0].kind,
-            OverrideKind::ScopeNow { justification, max_cost }
-                if justification == "customer escalation" && *max_cost == Some(5.0)
-        ),
-        "override kind carries justification + max_cost"
-    );
-    assert_eq!(calls[0].actor.as_deref(), Some("wren"));
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn redispatch_post_enqueues_override_and_is_admin_gated(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let sink = test_sink(&db);
-    let app = router(ApiState {
-        roles: crate::identity::auth::Roles::new(vec!["wren".to_string()], vec![], vec![]),
-        sink: sink.clone(),
-        ..ApiState::test(db)
-    });
-
-    // Admin-gated like scope_now: a non-admin identity is refused before the sink.
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/redispatch")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "mallory")
-                .body(Body::from(r#"{"justification":"nope"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/redispatch")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"justification":"re-run the approved pack"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["action"], "redispatch");
-    assert_eq!(v["reason"], "re-run the approved pack");
-    assert_eq!(v["actor"], "wren");
-
-    // The POST only enqueued an intent — it never wrote the DB (reconcile is the only writer).
-    let calls = sink.pending().await?;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].key.0, "owner/repo#1");
-    assert!(
-        matches!(
-            &calls[0].kind,
-            OverrideKind::Redispatch { justification }
-                if justification == "re-run the approved pack"
-        ),
-        "override kind carries the justification"
-    );
-    assert_eq!(calls[0].actor.as_deref(), Some("wren"));
-    Ok(())
-}
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn artifact_manifest_lists_local_files_and_derives_for_s3(pool: PgPool) -> Result<()> {
@@ -3272,34 +688,16 @@ async fn artifact_manifest_lists_local_files_and_derives_for_s3(pool: PgPool) ->
             db.pool(),
             &NewRun {
                 run_id: run_id.to_string(),
-                scope: None,
                 issue: None,
                 identity_digest: None,
                 status: "done".to_string(),
                 pod: None,
                 session_uri,
-                best_score: None,
                 cost_usd: None,
             },
         )
         .await?;
     }
-    crate::runs::store::insert_candidate(
-        db.pool(),
-        &NewCandidate {
-            run_id: "run-s3".to_string(),
-            kind: Some("deep".to_string()),
-            lane: None,
-            iter: Some(2),
-            score: Some(1.0),
-            decision: Some("keep".to_string()),
-            worktree: None,
-            sandbox: None,
-            pr_url: None,
-            branch: None,
-        },
-    )
-    .await?;
     let app = app(db);
 
     let res = app
@@ -3326,17 +724,7 @@ async fn artifact_manifest_lists_local_files_and_derives_for_s3(pool: PgPool) ->
     let v: serde_json::Value = serde_json::from_slice(&body)?;
     let entries = v["entries"].as_array().expect("entries");
     let paths: Vec<&str> = entries.iter().filter_map(|e| e["path"].as_str()).collect();
-    assert_eq!(
-        paths,
-        [
-            "RESULTS.md",
-            "diffs/iter-2.patch",
-            "flow.html",
-            "flow.json",
-            "session.jsonl",
-            "summary.json",
-        ]
-    );
+    assert_eq!(paths, ["RESULTS.md", "session.jsonl", "summary.json"]);
     assert!(entries.iter().all(|e| e["size_bytes"].is_null()));
 
     // No session evidence: an empty manifest, not a 404.
@@ -3427,11 +815,9 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/prefs/editor",
         "/api/prefs/pickers",
         "/api/overview",
-        "/api/funnel",
         "/api/runs",
         "/api/clusters",
         "/api/runs/{run_id}",
-        "/api/runs/{run_id}/iterations",
         "/api/runs/{run_id}/graph",
         "/api/runs/{run_id}/tasks/{task}/evidence",
         "/api/runs/{run_id}/log",
@@ -3440,14 +826,10 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/runs/{run_id}/files/{key}",
         "/api/runs/{run_id}/artifacts",
         "/api/runs/{run_id}/artifacts/{path}",
-        "/api/runs/{run_id}/flow-enriched",
-        "/api/export/runs.parquet",
-        "/api/export/iterations.parquet",
         "/api/runs/{run_id}/live",
         "/api/runs/{run_id}/rex",
         "/api/runs/{run_id}/attach",
         "/api/ledger/summary",
-        "/api/ledger/by-tag",
         "/api/events",
         "/api/events/stream",
         "/api/approvals",
@@ -3457,7 +839,6 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/issues/{key}/park",
         "/api/issues/{key}/unpark",
         "/api/reconcile",
-        "/api/emissions/run",
         "/api/runs/{run_id}/session",
         "/api/config",
         "/api/config/overrides",
@@ -3553,36 +934,6 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/images/refresh",
         "/api/images/rank",
     ];
-    #[cfg(feature = "autoresearch")]
-    expected_paths.extend([
-        "/api/issues",
-        "/api/issues/facets",
-        "/api/issues/{key}",
-        "/api/issues/{key}/journey",
-        "/api/issues/{key}/builds",
-        "/api/builds",
-        "/api/builds/{id}/rebuild",
-        "/api/turns/{pod_name}/live",
-        "/api/turns",
-        "/api/turns/{pod_name}",
-        "/api/approvals/{scope_id}/evidence",
-        "/api/issues/{key}/scope-report",
-        "/api/issues/{key}/scope-transcript",
-        "/api/repos",
-        "/api/repos/{repo}/pause",
-        "/api/repos/{repo}/resume",
-        "/api/repos/{repo}",
-        "/api/issues/{key}/bump",
-        "/api/issues/{key}/redispatch",
-        "/api/issues/{key}/rerank",
-        "/api/issues/rerank",
-        "/api/autopilot",
-        "/api/issues/{key}/scope",
-        "/api/scenarios",
-        "/api/scenarios/{key}/approve",
-        "/api/jira",
-        "/api/packs/launch",
-    ]);
 
     for path in &expected_paths {
         assert!(
@@ -3597,222 +948,6 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "OpenAPI spec has unexpected extra paths"
     );
 
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn admin_guard_403s_non_admin_on_autopilot_set(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec!["alice".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/autopilot")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "bob")
-                .body(Body::from(r#"{"enabled":false,"reason":"nope"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(v["error"].as_str().unwrap().contains("bob"));
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn admin_guard_allows_whitelisted_user(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec!["alice".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/autopilot")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "Alice")
-                .body(Body::from(r#"{"enabled":false,"reason":"cost runaway"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["enabled"], false);
-    assert_eq!(v["reason"], "cost runaway");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rerank_endpoints_are_admin_only(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    // Neither anonymous, a viewer, nor an operator may force a re-rank — only admin.
-    for (admins, operators) in [(vec![], vec![]), (vec![], vec!["bob".to_string()])] {
-        let app = app_with_roles(db.clone(), admins, operators);
-        for (path, body) in [
-            ("/api/issues/owner%2Frepo%231/rerank", ""),
-            ("/api/issues/rerank", r#"{"scope":"all"}"#),
-        ] {
-            let res = app
-                .clone()
-                .oneshot(
-                    HttpRequest::post(path)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header("x-auth-request-user", "bob")
-                        .body(Body::from(body))?,
-                )
-                .await?;
-            assert_eq!(
-                res.status(),
-                StatusCode::FORBIDDEN,
-                "{path} must be admin-gated"
-            );
-        }
-    }
-    let iss = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-        .await?
-        .expect("issue");
-    assert!(iss.tier.is_none(), "no gated call may have touched the row");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rerank_single_clears_the_cache_keeps_the_tier_and_events(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    crate::issues::store::set_ranked_tier(db.pool(), "owner/repo#1", "T1", "perf", "hash-1")
-        .await?;
-    let app = app_with_admins(db.clone(), vec!["alice".to_string()]);
-
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/rerank")
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["key"], "owner/repo#1");
-    assert_eq!(v["actor"], "alice");
-
-    let iss = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-        .await?
-        .expect("issue");
-    assert!(iss.ranked_content_hash.is_none(), "cache cleared");
-    assert_eq!(
-        iss.tier.as_deref(),
-        Some("T1"),
-        "the standing tier keeps gating until the fresh verdict lands"
-    );
-
-    let events = crate::event_log::export_string(db.pool()).await?;
-    let line: serde_json::Value = serde_json::from_str(events.lines().next().expect("event"))?;
-    assert_eq!(line["key"], "owner/repo#1");
-    assert_eq!(line["actor"], "alice");
-    assert!(
-        line["reason"]
-            .as_str()
-            .expect("reason")
-            .contains("re-ranks next sweep")
-    );
-
-    // An untracked key is a 404, and no event is appended for it.
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/issues/nope%2399/rerank")
-                .header("x-auth-request-user", "alice")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rerank_bulk_filters_count_affected_rows_and_logs_one_summary_event(
-    pool: PgPool,
-) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // Two ranked `new` rows (T0, T1), one unranked `new` row, and a ranked-but-scoped row the
-    // sweep would never re-rank.
-    for key in [
-        "owner/repo#1",
-        "owner/repo#2",
-        "owner/repo#3",
-        "owner/repo#4",
-    ] {
-        crate::issues::store::upsert_issue(db.pool(), &sample_issue(key)).await?;
-    }
-    crate::issues::store::set_ranked_tier(db.pool(), "owner/repo#1", "T0", "perf", "hash-1")
-        .await?;
-    crate::issues::store::set_ranked_tier(db.pool(), "owner/repo#2", "T1", "perf", "hash-2")
-        .await?;
-    crate::issues::store::set_ranked_tier(db.pool(), "owner/repo#4", "T1", "perf", "hash-4")
-        .await?;
-    assert!(
-        crate::issues::store::claim_issue(db.pool(), "owner/repo#4", Status::New, Status::Scoped)
-            .await?
-    );
-    let app = app_with_admins(db.clone(), vec!["alice".to_string()]);
-
-    let post = |body: &'static str| {
-        HttpRequest::post("/api/issues/rerank")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("x-auth-request-user", "alice")
-            .body(Body::from(body))
-    };
-    for (body, affected) in [
-        (r#"{"scope":"tier","tier":"T1"}"#, 1u64),
-        (r#"{"scope":"unranked"}"#, 1),
-        (r#"{"scope":"all"}"#, 3),
-    ] {
-        let res = app.clone().oneshot(post(body)?).await?;
-        assert_eq!(res.status(), StatusCode::OK, "{body}");
-        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-        let v: serde_json::Value = serde_json::from_slice(&bytes)?;
-        assert_eq!(v["affected"], affected, "{body}");
-        assert_eq!(v["actor"], "alice");
-    }
-
-    let scoped = crate::issues::store::get_issue(db.pool(), "owner/repo#4")
-        .await?
-        .expect("issue");
-    assert!(
-        scoped.ranked_content_hash.is_some(),
-        "bulk only touches `new` rows"
-    );
-
-    // One summary line per bulk call on the synthetic `rerank` key — not one per issue.
-    let events = crate::event_log::export_string(db.pool()).await?;
-    let rerank_lines: Vec<serde_json::Value> = events
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let summaries: Vec<_> = rerank_lines
-        .iter()
-        .filter(|l| l["key"] == "rerank")
-        .collect();
-    assert_eq!(summaries.len(), 3);
-    assert_eq!(summaries[0]["actor"], "alice");
-    assert!(
-        summaries[0]["reason"]
-            .as_str()
-            .expect("reason")
-            .contains("tier T1")
-    );
-
-    // A garbage tier is a 400, not a silent no-op.
-    let res = app
-        .oneshot(post(r#"{"scope":"tier","tier":"T9"}"#)?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -3890,83 +1025,6 @@ async fn trigger_reconcile_acks_fires_the_notify_and_audits(pool: PgPool) -> Res
     Ok(())
 }
 
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn admin_guard_403s_anonymous(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec!["alice".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/autopilot")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"enabled":true,"reason":"re-enable"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn empty_admin_list_locks_closed(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec![]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/autopilot")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "alice")
-                .body(Body::from(r#"{"enabled":false,"reason":"test"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_autopilot_returns_default_enabled(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app(db);
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/autopilot").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["enabled"], true);
-    assert!(v["changed_by"].is_null());
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn set_autopilot_appends_audit_event(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/autopilot")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(r#"{"enabled":false,"reason":"cost runaway"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-
-    let events = db.events().read_for_key("autopilot").await?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].from, "enabled");
-    assert_eq!(events[0].to, "disabled");
-    assert_eq!(events[0].reason.as_deref(), Some("cost runaway"));
-    assert_eq!(events[0].actor.as_deref(), Some("wren"));
-    Ok(())
-}
-
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn whoami_reports_admin_status(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
@@ -4028,150 +1086,6 @@ async fn whoami_reports_role_for_admin_operator_and_viewer(pool: PgPool) -> Resu
     let v = whoami_as(app, "mallory").await?;
     assert_eq!(v["role"], "viewer");
     assert_eq!(v["admin"], false);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn get_access_lists_admins_operators_and_allowed_orgs(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    // Normalization (trim + lowercase) is applied by Roles/RepoWhitelist, so the response
-    // reflects the canonical forms, not the raw config strings.
-    let app = app_with_repo_whitelist(
-        db,
-        vec!["Alice".to_string()],
-        vec!["Bob".to_string(), "carol".to_string()],
-        crate::issues::repo_ref::RepoWhitelist::new(vec!["NeuralMagic".to_string()], vec![]),
-    );
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/access").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["admins"], serde_json::json!(["alice"]));
-    assert_eq!(v["operators"], serde_json::json!(["bob", "carol"]));
-    assert_eq!(v["allowed_orgs"], serde_json::json!(["neuralmagic"]));
-    Ok(())
-}
-
-/// The complete 403 matrix for every operator-gated route (park/unpark/bump): a viewer is
-/// refused, an operator passes, and an admin passes too (admin implies operator).
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn operator_guard_covers_park_unpark_bump_for_every_tier(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-
-    let routes: [(&str, &str); 3] = [
-        ("/api/issues/owner%2Frepo%231/park", r#"{"reason":"r"}"#),
-        ("/api/issues/owner%2Frepo%231/unpark", r#"{}"#),
-        ("/api/issues/owner%2Frepo%231/bump", r#"{"priority":1}"#),
-    ];
-
-    for (path, body) in routes {
-        // Viewer (unknown login): 403.
-        let app = app_with_roles(
-            db.clone(),
-            vec!["alice".to_string()],
-            vec!["bob".to_string()],
-        );
-        let res = app
-            .oneshot(
-                HttpRequest::post(path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-auth-request-user", "mallory")
-                    .body(Body::from(body))?,
-            )
-            .await?;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN, "viewer on {path}");
-
-        // Operator: passes.
-        let app = app_with_roles(
-            db.clone(),
-            vec!["alice".to_string()],
-            vec!["bob".to_string()],
-        );
-        let res = app
-            .oneshot(
-                HttpRequest::post(path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-auth-request-user", "bob")
-                    .body(Body::from(body))?,
-            )
-            .await?;
-        assert_eq!(res.status(), StatusCode::ACCEPTED, "operator on {path}");
-
-        // Admin: passes too (admin implies operator).
-        let app = app_with_roles(
-            db.clone(),
-            vec!["alice".to_string()],
-            vec!["bob".to_string()],
-        );
-        let res = app
-            .oneshot(
-                HttpRequest::post(path)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-auth-request-user", "alice")
-                    .body(Body::from(body))?,
-            )
-            .await?;
-        assert_eq!(res.status(), StatusCode::ACCEPTED, "admin on {path}");
-    }
-    Ok(())
-}
-
-/// Empty operator + admin lists lock every operator-gated route closed, even for a caller
-/// with a plausible-looking identity.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn empty_operator_list_locks_closed(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let app = app_with_roles(db, vec![], vec![]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/park")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "alice")
-                .body(Body::from(r#"{"reason":"r"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    Ok(())
-}
-
-/// ScopeNow and the autopilot kill switch stay admin-only: an operator who isn't an admin
-/// still gets 403.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn operator_alone_cannot_scope_now_or_set_autopilot(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let app = app_with_roles(db, vec![], vec!["bob".to_string()]);
-
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/issues/owner%2Frepo%231/scope")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "bob")
-                .body(Body::from(r#"{"justification":"nope"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/autopilot")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "bob")
-                .body(Body::from(r#"{"enabled":false,"reason":"nope"}"#))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
     Ok(())
 }
 
@@ -4261,13 +1175,6 @@ async fn get_config_lists_every_knob_with_source(pool: PgPool) -> Result<()> {
         .expect("daily_cost_ceiling");
     assert_eq!(dcc["source"], "default");
     assert_eq!(dcc["value"], 50.0);
-    // allowed_tiers is exposed too, defaulting to t0,t1.
-    let at = knobs
-        .iter()
-        .find(|k| k["name"] == "allowed_tiers")
-        .expect("allowed_tiers");
-    assert_eq!(at["source"], "default");
-    assert_eq!(at["value"], serde_json::json!(["t0", "t1"]));
     Ok(())
 }
 
@@ -4385,24 +1292,6 @@ async fn put_config_overrides_rejects_bad_values(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn put_config_overrides_rejects_a_garbage_tier(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_config(db, vec!["wren".to_string()], test_store());
-    let res = app
-        .oneshot(
-            HttpRequest::put("/api/config/overrides")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"allowed_tiers":["t0","t9"],"justification":"oops"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn put_config_overrides_requires_justification(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
     let app = app_with_config(db, vec!["wren".to_string()], test_store());
@@ -4431,7 +1320,7 @@ async fn put_config_overrides_writes_and_audits(pool: PgPool) -> Result<()> {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("x-auth-request-user", "wren")
                 .body(Body::from(
-                    r#"{"max_concurrent_pods":4,"allow_t3":true,"justification":"scale up for the sprint"}"#,
+                    r#"{"max_concurrent_pods":4,"failed_pod_keep":3,"justification":"scale up for the sprint"}"#,
                 ))?,
         )
         .await?;
@@ -4449,7 +1338,7 @@ async fn put_config_overrides_writes_and_audits(pool: PgPool) -> Result<()> {
     assert_eq!(mcp["source"], "override");
     // The store's effective config reflects the write.
     assert_eq!(store.effective().max_concurrent_pods, 4);
-    assert!(store.effective().allow_t3);
+    assert_eq!(store.effective().failed_pod_keep, 3);
 
     // The audit event names the actor, justification, and changed keys.
     let events = db.events().read_for_key("config").await?;
@@ -4457,518 +1346,12 @@ async fn put_config_overrides_writes_and_audits(pool: PgPool) -> Result<()> {
     assert_eq!(events[0].actor.as_deref(), Some("wren"));
     let reason = events[0].reason.as_deref().unwrap_or_default();
     assert!(reason.contains("scale up for the sprint"), "{reason}");
-    assert!(reason.contains("allow_t3"), "{reason}");
+    assert!(reason.contains("failed_pod_keep"), "{reason}");
     assert!(reason.contains("max_concurrent_pods"), "{reason}");
     Ok(())
 }
 
 // --- scenario adopt + approve (Phase 4) ---------------------------------------
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_requires_admin(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "mallory")
-                .body(Body::from(
-                    r#"{"title":"t","body":"b","affected_repos":["owner/repo"],"justification":"j"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_rejects_blank_fields(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"","body":"b","affected_repos":["owner/repo"],"justification":"j"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_rejects_empty_repo_list(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"t","body":"b","affected_repos":[],"justification":"j"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_rejects_blank_repo_entry(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"t","body":"b","affected_repos":["owner/repo","   "],"justification":"j"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    Ok(())
-}
-
-/// The happy path: an admin's adopt POST mints an `issues` row (`input_kind='scenario'`, `new`,
-/// a preset tier) plus its `scenarios` sidecar in one transaction, and a ledger event names the
-/// actor + justification.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_creates_issue_scenario_row_and_ledger_event(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"faster p99","body":"cut p99 latency under load","affected_repos":["owner/repo"],"justification":"customer ask"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    let key = v["key"].as_str().expect("key").to_string();
-    assert!(key.starts_with("scenario:"), "{key}");
-    assert_eq!(v["affected_repos"], serde_json::json!(["owner/repo"]));
-    assert_eq!(v["actor"], "wren");
-
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue row created");
-    assert_eq!(issue.status, Status::New);
-    assert_eq!(issue.repo, "owner/repo");
-    assert!(
-        matches!(&issue.kind, InputKind::Scenario { id } if key == format!("scenario:{id}")),
-        "input_kind decodes back to Scenario with the minted id"
-    );
-    assert!(
-        issue.tier.is_some(),
-        "a preset tier, not NULL like a GitHub row awaiting the ranker"
-    );
-
-    let scenario = crate::issues::store::get_scenario(db.pool(), &key)
-        .await?
-        .expect("scenarios sidecar row created");
-    assert_eq!(scenario.body, "cut p99 latency under load");
-    assert!(
-        !scenario.authoritative,
-        "an omitted authoritative field defaults to false"
-    );
-
-    let events = db.events().read_for_key(&key).await?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].actor.as_deref(), Some("wren"));
-    assert!(
-        events[0]
-            .reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("customer ask")
-    );
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn direct_pack_launch_freezes_an_approved_autoresearch_scope(pool: PgPool) -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let repo = dir.path().join("repo");
-    std::fs::create_dir_all(repo.join("examples/selfhost"))?;
-    std::fs::write(
-        repo.join("examples/selfhost/crucible.toml"),
-        "[repo]\nurl = \"https://github.com/owner/repo\"\n\n[agent]\nbackend = \"openshell\"\n\n[judge]\nmeasure_cmd = \"bench\"\ndirection = \"higher\"\nobjective = \"score\"\n\n[workflow]\ntype = \"autoresearch\"\nfile = \"workflow.star\"\n",
-    )?;
-    std::fs::write(
-        repo.join("examples/selfhost/workflow.star"),
-        concat!(
-            "params = {}\n",
-            "solver = session(name = \"solver\")\n",
-            "candidate = propose(name = \"propose\", session = solver)\n",
-            "applied = apply(name = \"apply\", depends_on = [candidate])\n",
-            "score = evaluate(name = \"score\", run = \"./measure.sh\", depends_on = [applied], isolated = True, emits = [\"score\", \"pass\"])\n",
-            "measurement = grade(name = \"grade\", evidence = [score], score = score)\n",
-            "decision = decide(name = \"decide\", measurement = measurement)\n",
-            "workflow(type = \"autoresearch\", tasks = [candidate, applied, score, measurement, decision], result = decision)\n",
-        ),
-    )?;
-    for args in [
-        vec!["init", "-q"],
-        vec!["add", "."],
-        vec![
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "-qm",
-            "pack",
-        ],
-    ] {
-        let status = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()?;
-        assert!(status.success());
-    }
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-    let repo_text = repo.to_string_lossy().to_string();
-
-    let (status, ack) = post_admin(
-        &app,
-        "/api/packs/launch",
-        serde_json::json!({
-            "repo": repo_text,
-            "path": "examples/selfhost",
-            "justification": "known reviewed pack"
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    let key = ack["key"].as_str().expect("launch key");
-    assert_eq!(ack["status"], "awaiting-approval");
-
-    let issue = crate::issues::store::get_issue(db.pool(), key)
-        .await?
-        .expect("direct launch issue");
-    assert_eq!(issue.status, Status::AwaitingApproval);
-    let scope = crate::issues::store::latest_scope_for_issue(db.pool(), key)
-        .await?
-        .expect("approved frozen scope");
-    assert_eq!(scope.check_outcome.as_deref(), Some("DIRECT"));
-    assert_eq!(scope.approved_by.as_deref(), Some("wren"));
-    assert!(scope.is_approved());
-    assert!(
-        crate::playbooks::packs::materialize_pack(db.pool(), key)
-            .await?
-            .is_some()
-    );
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_authoritative_scenario_persists_the_flag(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"trace-derived plan","body":"pooled arena for the hot path","affected_repos":["owner/repo"],"justification":"profiler brief","authoritative":true}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    let key = v["key"].as_str().expect("key").to_string();
-
-    let scenario = crate::issues::store::get_scenario(db.pool(), &key)
-        .await?
-        .expect("scenarios sidecar row created");
-    assert!(
-        scenario.authoritative,
-        "authoritative:true must persist through the adopt endpoint"
-    );
-
-    // The detail DTO carries the flag out to the SPA.
-    let detail = crate::api::dto::issue_detail(&db, &key, false)
-        .await?
-        .expect("issue detail");
-    assert!(
-        detail.scenario.expect("scenario detail").authoritative,
-        "the detail DTO must expose the authoritative flag"
-    );
-    Ok(())
-}
-
-/// A valid `git_ref` lands on the issue row (where the turn dispatch reads it) and is echoed on the
-/// ack. The `scenarios` sidecar does NOT carry it: the ref pins the CLONE, and the clone target is
-/// an `issues` column.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_persists_a_valid_git_ref(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"t","body":"b","affected_repos":["owner/repo"],"justification":"j","git_ref":"  nv_dev  "}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["git_ref"], "nv_dev", "the ack echoes the trimmed ref");
-    let key = v["key"].as_str().expect("key").to_string();
-
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue row created");
-    assert_eq!(issue.git_ref.as_deref(), Some("nv_dev"));
-
-    // …and it is readable afterwards. The ack used to be the only place the ref was ever visible,
-    // which left no way to check what an adopted issue is actually pointed at.
-    let res = app_with_admins(db.clone(), vec!["wren".to_string()])
-        .oneshot(HttpRequest::get("/api/issues").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let rows: serde_json::Value = serde_json::from_slice(&body)?;
-    let row = rows
-        .as_array()
-        .expect("a list")
-        .iter()
-        .find(|r| r["key"] == key.as_str())
-        .expect("the adopted issue is listed");
-    assert_eq!(row["git_ref"], "nv_dev");
-    assert_eq!(
-        row["codegen_contract"],
-        serde_json::Value::Null,
-        "omitted at adopt, so null rather than absent"
-    );
-    Ok(())
-}
-
-/// An omitted `git_ref` leaves the column NULL — the default branch, exactly as before this existed.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_without_a_git_ref_leaves_it_null(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"t","body":"b","affected_repos":["owner/repo"],"justification":"j"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(v["git_ref"].is_null(), "no ref asked for, none reported");
-    let key = v["key"].as_str().expect("key").to_string();
-
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue row created");
-    assert!(issue.git_ref.is_none());
-    Ok(())
-}
-
-/// The ref ends up in a turn pod's argv, so the grammar is deliberately narrow: flag injection, git
-/// rev-range/traversal syntax, shell metacharacters, whitespace, and a present-but-blank value are
-/// all 422s, not sanitized-and-accepted.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_rejects_a_malformed_git_ref(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let long = "a".repeat(129);
-    for bad in [
-        "",
-        "   ",
-        "--upload-pack=evil",
-        "-nv_dev",
-        "refs/../../etc/passwd",
-        "main..dev",
-        "release branch",
-        "main;rm -rf /",
-        "main^{}",
-        "feat/été",
-        long.as_str(),
-    ] {
-        let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-        let payload = serde_json::json!({
-            "title": "t",
-            "body": "b",
-            "affected_repos": ["owner/repo"],
-            "justification": "j",
-            "git_ref": bad,
-        });
-        let res = app
-            .oneshot(
-                HttpRequest::post("/api/scenarios")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-auth-request-user", "wren")
-                    .body(Body::from(serde_json::to_vec(&payload)?))?,
-            )
-            .await?;
-        assert_eq!(
-            res.status(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "git_ref {bad:?} must be rejected"
-        );
-        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-        let v: serde_json::Value = serde_json::from_slice(&body)?;
-        assert!(
-            v["error"].as_str().unwrap_or_default().contains("git_ref"),
-            "the 422 must name the offending field: {v}"
-        );
-    }
-    Ok(())
-}
-
-/// A configured contract name lands on the issue row (where both dispatches read it) and is echoed
-/// on the ack. The NAME is what persists — the JSON is resolved from config at each dispatch.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_persists_a_configured_codegen_contract(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_contracts(db.clone(), vec!["wren".to_string()], test_contracts());
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"t","body":"b","affected_repos":["owner/repo"],"justification":"j","codegen_contract":"  deepgemm  "}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(
-        v["codegen_contract"], "deepgemm",
-        "the ack echoes the trimmed name"
-    );
-    let key = v["key"].as_str().expect("key").to_string();
-
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue row created");
-    assert_eq!(issue.codegen_contract.as_deref(), Some("deepgemm"));
-    Ok(())
-}
-
-/// An omitted contract leaves the column NULL — local measure, exactly as before this existed.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_without_a_codegen_contract_leaves_it_null(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_contracts(db.clone(), vec!["wren".to_string()], test_contracts());
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"title":"t","body":"b","affected_repos":["owner/repo"],"justification":"j"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(v["codegen_contract"].is_null());
-    let key = v["key"].as_str().expect("key").to_string();
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue row created");
-    assert!(issue.codegen_contract.is_none());
-    Ok(())
-}
-
-/// A name the deploy does not configure is a 422 at adoption, not a row that parks hours later at
-/// its first run dispatch. Present-but-blank is a caller mistake, not "local measure".
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_rejects_an_unconfigured_codegen_contract(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    for (contracts, bad) in [
-        (test_contracts(), "vllm"),
-        (test_contracts(), "DeepGEMM"),
-        (test_contracts(), "   "),
-        // Nothing configured at all: every name is unknown, and the error says so.
-        (crate::config::BrokerContracts::default(), "deepgemm"),
-    ] {
-        let app = app_with_contracts(db.clone(), vec!["wren".to_string()], contracts);
-        let payload = serde_json::json!({
-            "title": "t",
-            "body": "b",
-            "affected_repos": ["owner/repo"],
-            "justification": "j",
-            "codegen_contract": bad,
-        });
-        let res = app
-            .oneshot(
-                HttpRequest::post("/api/scenarios")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-auth-request-user", "wren")
-                    .body(Body::from(serde_json::to_vec(&payload)?))?,
-            )
-            .await?;
-        assert_eq!(
-            res.status(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "codegen_contract {bad:?} must be rejected"
-        );
-        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-        let v: serde_json::Value = serde_json::from_slice(&body)?;
-        assert!(
-            v["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("codegen_contract"),
-            "the 422 must name the offending field: {v}"
-        );
-    }
-    Ok(())
-}
 
 /// The form's select source: names only, sorted, and an empty list when nothing is configured (the
 /// form then offers local measure alone). Contract BODIES are never served — they carry base images
@@ -5001,517 +1384,14 @@ async fn broker_contracts_endpoint_lists_the_configured_names(pool: PgPool) -> R
     Ok(())
 }
 
-/// Unconfigured Jira: the adopt endpoint answers a clean 503 instead of issuing a broken fetch.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_jira_unconfigured_returns_503(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins_and_jira(db, vec!["wren".to_string()], None);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/jira")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"issue_key":"ACME-1234","affected_repos":["owner/repo"],"justification":"customer ask"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-    Ok(())
-}
-
-/// Non-admins can't adopt a Jira issue even when Jira is configured.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_jira_requires_admin(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let jira = crate::launches::jira::JiraConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
-        email: "e".to_string(),
-        api_token: "t".to_string(),
-    };
-    let app = app_with_admins_and_jira(db, vec!["wren".to_string()], Some(jira));
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/jira")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "mallory")
-                .body(Body::from(
-                    r#"{"issue_key":"ACME-1234","affected_repos":["owner/repo"],"justification":"j"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    Ok(())
-}
-
-/// A malformed issue key is a 422 (request error), never a silent `Unknown` row.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_jira_rejects_malformed_key(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let jira = crate::launches::jira::JiraConfig {
-        base_url: "http://127.0.0.1:1".to_string(),
-        email: "e".to_string(),
-        api_token: "t".to_string(),
-    };
-    let app = app_with_admins_and_jira(db, vec!["wren".to_string()], Some(jira));
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/jira")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"issue_key":"NOHYPHEN","affected_repos":["owner/repo"],"justification":"j"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    Ok(())
-}
-
-/// The happy path: an admin adopts a Jira issue by key; the controller fetches its title/body from
-/// (a mock) Jira Cloud and mints an `issues` row (`input_kind='jira'`, key `jira:{site}:{PROJ-N}`,
-/// `new`, preset tier) plus its body sidecar, with a ledger event naming the actor + justification.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_jira_fetches_and_creates_issue_row_and_ledger_event(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let (base_url, server) = spawn_mock_jira("Fix the router", "steps to repro").await;
-    let jira = crate::launches::jira::JiraConfig {
-        base_url,
-        email: "me@example.com".to_string(),
-        api_token: "tok".to_string(),
-    };
-    let app = app_with_admins_and_jira(db.clone(), vec!["wren".to_string()], Some(jira));
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/jira")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"issue_key":"ACME-1234","affected_repos":["owner/repo"],"justification":"customer escalation"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    let key = v["key"].as_str().expect("key").to_string();
-    // Site defaults to the base URL host label (a 127.0.0.1 mock -> "127").
-    assert_eq!(key, "jira:127:ACME-1234");
-    assert_eq!(v["issue_key"], "ACME-1234");
-    assert_eq!(v["title"], "Fix the router");
-    assert_eq!(v["actor"], "wren");
-
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue row created");
-    assert_eq!(issue.status, Status::New);
-    assert_eq!(issue.repo, "owner/repo");
-    assert!(
-        matches!(
-            &issue.kind,
-            InputKind::Jira { project, number, .. } if project == "ACME" && *number == 1234
-        ),
-        "input_kind decodes back to Jira"
-    );
-    assert!(issue.tier.is_some(), "a preset tier, not NULL");
-
-    // The fetched body is stored like a scenario's, so the scope path picks it up unchanged.
-    let stored = crate::issues::store::get_scenario(db.pool(), &key)
-        .await?
-        .expect("body sidecar row created");
-    assert_eq!(stored.title, "Fix the router");
-    assert_eq!(stored.body, "steps to repro");
-
-    let events = db.events().read_for_key(&key).await?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].actor.as_deref(), Some("wren"));
-    assert!(
-        events[0]
-            .reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("customer escalation")
-    );
-    server.await.expect("mock jira server task");
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn approve_scenario_requires_admin(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db, vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios/scenario%3Afoo/approve")
-                .header("x-auth-request-user", "mallory")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn approve_scenario_404s_with_no_pending_scope(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("scenario:no-scope")).await?;
-    sqlx::query("UPDATE issues SET input_kind = 'scenario' WHERE key = $1")
-        .bind("scenario:no-scope")
-        .execute(db.pool())
-        .await?;
-    let app = app_with_admins(db, vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios/scenario%3Ano-scope/approve")
-                .header("x-auth-request-user", "wren")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-/// The approve endpoint stamps `approved_at` on the scenario's latest scope — the same
-/// `is_approved()` signal the draft-PR poll flips for a GitHub issue — fed from the UI instead.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn approve_scenario_stamps_approved_at(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("scenario:approve-1")).await?;
-    sqlx::query("UPDATE issues SET input_kind = 'scenario' WHERE key = $1")
-        .bind("scenario:approve-1")
-        .execute(db.pool())
-        .await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "scenario:approve-1".to_string(),
-            pack_digest: Some("v1:deadbeef".to_string()),
-            check_outcome: Some("OK".to_string()),
-        },
-    )
-    .await?;
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios/scenario%3Aapprove-1/approve")
-                .header("x-auth-request-user", "wren")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["scope_id"], scope_id);
-    assert_eq!(v["approved_by"], "wren");
-    assert!(v["approved_at"].as_str().is_some());
-
-    let scope = crate::issues::store::latest_scope_for_issue(db.pool(), "scenario:approve-1")
-        .await?
-        .expect("scope");
-    assert!(scope.is_approved());
-    assert_eq!(scope.approved_by.as_deref(), Some("wren"));
-
-    let events = db.events().read_for_key("scenario:approve-1").await?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].actor.as_deref(), Some("wren"));
-    let requested: Option<String> =
-        sqlx::query_scalar("SELECT dispatch_requested_by FROM issues WHERE key = $1")
-            .bind("scenario:approve-1")
-            .fetch_one(db.pool())
-            .await?;
-    assert_eq!(
-        requested, None,
-        "without the agent token issuer an approval records no dispatcher"
-    );
-    Ok(())
-}
-
-/// With the agent token issuer configured, the approval's dispatch acts for the approver.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn with_the_issuer_an_approval_dispatches_for_the_approver(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("scenario:approve-1")).await?;
-    sqlx::query("UPDATE issues SET input_kind = 'scenario' WHERE key = $1")
-        .bind("scenario:approve-1")
-        .execute(db.pool())
-        .await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "scenario:approve-1".to_string(),
-            pack_digest: Some("v1:deadbeef".to_string()),
-            check_outcome: Some("OK".to_string()),
-        },
-    )
-    .await?;
-    let app = router(ApiState {
-        roles: crate::identity::auth::Roles::new(vec!["wren".to_string()], vec![], vec![]),
-        agent_tools: true,
-        ..ApiState::test(db.clone())
-    });
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios/scenario%3Aapprove-1/approve")
-                .header("x-auth-request-user", "wren")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["scope_id"], scope_id);
-    assert_eq!(v["approved_by"], "wren");
-    assert!(v["approved_at"].as_str().is_some());
-
-    let scope = crate::issues::store::latest_scope_for_issue(db.pool(), "scenario:approve-1")
-        .await?
-        .expect("scope");
-    assert!(scope.is_approved());
-    assert_eq!(scope.approved_by.as_deref(), Some("wren"));
-
-    let events = db.events().read_for_key("scenario:approve-1").await?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].actor.as_deref(), Some("wren"));
-    let requested: Option<String> =
-        sqlx::query_scalar("SELECT dispatch_requested_by FROM issues WHERE key = $1")
-            .bind("scenario:approve-1")
-            .fetch_one(db.pool())
-            .await?;
-    assert_eq!(
-        requested.as_deref(),
-        Some("user:wren"),
-        "the approval's dispatch acts for the approver"
-    );
-    Ok(())
-}
-
-/// A second approve on an already-approved scope must not overwrite the ledgered stamp or emit a
-/// second audit event; it reports the stamp that actually landed with a 409.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn approve_scenario_conflicts_on_already_approved_scope(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("scenario:approve-2")).await?;
-    sqlx::query("UPDATE issues SET input_kind = 'scenario' WHERE key = $1")
-        .bind("scenario:approve-2")
-        .execute(db.pool())
-        .await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "scenario:approve-2".to_string(),
-            pack_digest: Some("v1:deadbeef".to_string()),
-            check_outcome: Some("OK".to_string()),
-        },
-    )
-    .await?;
-    crate::issues::store::record_approval(db.pool(), scope_id, "admin-a", "2026-01-01T00:00:00Z")
-        .await?;
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/scenarios/scenario%3Aapprove-2/approve")
-                .header("x-auth-request-user", "wren")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["approved_by"], "admin-a");
-    assert_eq!(v["approved_at"], "2026-01-01T00:00:00Z");
-
-    let scope = crate::issues::store::latest_scope_for_issue(db.pool(), "scenario:approve-2")
-        .await?
-        .expect("scope");
-    assert_eq!(
-        scope.approved_by.as_deref(),
-        Some("admin-a"),
-        "the original stamp survives the second caller's attempt"
-    );
-
-    let events = db.events().read_for_key("scenario:approve-2").await?;
-    assert!(
-        events.iter().all(|e| e.actor.as_deref() != Some("wren")),
-        "the rejected re-approve must not append a misleading audit event"
-    );
-    Ok(())
-}
-
-// --- external-run emission (`POST /api/emissions/run`) ---------------------------------------
-
-/// A real in-memory emitter for the endpoint tests: records creates, mints sequential ids.
-#[derive(Default)]
-struct MemEmitter {
-    created: std::sync::Mutex<Vec<crate::launches::tracker::NewTrackerIssue>>,
-}
-
-impl crate::launches::tracker::IssueEmitter for MemEmitter {
-    fn create_issue(
-        &self,
-        issue: crate::launches::tracker::NewTrackerIssue,
-    ) -> crate::daemon::queue::BoxFuture<anyhow::Result<String>> {
-        let mut created = self.created.lock().unwrap();
-        created.push(issue);
-        let id = format!("EMIT-{}", created.len());
-        Box::pin(async move { Ok(id) })
-    }
-
-    fn update_issue(
-        &self,
-        _id: &str,
-        _issue: crate::launches::tracker::NewTrackerIssue,
-    ) -> crate::daemon::queue::BoxFuture<anyhow::Result<()>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn add_web_link(
-        &self,
-        _id: &str,
-        _url: &str,
-        _title: &str,
-    ) -> crate::daemon::queue::BoxFuture<anyhow::Result<()>> {
-        Box::pin(async move { Ok(()) })
-    }
-}
-
-fn app_with_emission(db: Db, admins: Vec<String>, emitter: Option<Arc<MemEmitter>>) -> Router {
-    router(ApiState {
-        roles: crate::identity::auth::Roles::new(admins, vec![], vec![]),
-        emission: emitter.map(|e| crate::launches::emission::EmissionCtx {
-            emitter: e,
-            labels: vec!["agentops".to_string()],
-            public_url: None,
-        }),
-        ..ApiState::test(db)
-    })
-}
-
-const EMIT_BODY: &str = r#"{
-    "issue_key": "jira:example:ACME-9093",
-    "pack_digest": "sha256:abc",
-    "run_id": "run-42",
-    "prs": [{"url": "https://gh/pr/1", "repo": "o/r", "branch": "autoresearch/run-42/a"}],
-    "justification": "deepgemm harness run"
-}"#;
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn emit_run_unconfigured_returns_503(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_emission(db, vec!["wren".to_string()], None);
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/emissions/run")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(EMIT_BODY))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn emit_run_requires_admin(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let emitter = Arc::new(MemEmitter::default());
-    let app = app_with_emission(db, vec!["wren".to_string()], Some(emitter.clone()));
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/emissions/run")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "mallory")
-                .body(Body::from(EMIT_BODY))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    assert!(emitter.created.lock().unwrap().is_empty());
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn emit_run_files_trail_idempotently_and_ledgers_the_actor(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let emitter = Arc::new(MemEmitter::default());
-    let app = app_with_emission(db.clone(), vec!["wren".to_string()], Some(emitter.clone()));
-
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::post("/api/emissions/run")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(EMIT_BODY))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let v: serde_json::Value =
-        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
-    assert_eq!(v["issues_created"], 2, "container + task");
-    assert_eq!(v["issues_updated"], 0);
-    {
-        let created = emitter.created.lock().unwrap();
-        assert_eq!(created.len(), 2, "container + task");
-        assert_eq!(created[1].parent.as_deref(), Some("EMIT-1"));
-        assert!(created[1].body.contains("https://gh/pr/1"));
-    }
-
-    // Replay: nothing new filed, both issues patched in place, still 201.
-    let res = app
-        .oneshot(
-            HttpRequest::post("/api/emissions/run")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(EMIT_BODY))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let v: serde_json::Value =
-        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
-    assert_eq!(v["issues_created"], 0, "replay files nothing new");
-    assert_eq!(v["issues_updated"], 2, "replay patches both in place");
-    assert_eq!(emitter.created.lock().unwrap().len(), 2);
-
-    let events = db.events().read_for_key("jira:example:ACME-9093").await?;
-    assert!(
-        events.iter().any(|e| e.actor.as_deref() == Some("wren")
-            && e.reason.as_deref().unwrap_or_default().contains("run-42")),
-        "audit event names the actor + run"
-    );
-    Ok(())
-}
-
 const EXTERNAL_SESSION: &str = r#"{"v":1,"kind":"identity","identity":{"digest":"v1:feed"}}
-{"v":1,"kind":"row","row":{"iter":0,"decision":"baseline","score":300.0},"solved":false}
-{"v":1,"kind":"row","row":{"iter":1,"decision":"keep","score":250.0},"solved":false}
 {"v":1,"kind":"budget","spent":1.5,"elapsed_secs":200}
-{"v":1,"kind":"summary","rows":[],"gate":"bench","best_score":250.0}
-{"v":1,"kind":"pr_links","links":[{"url":"https://gh/pr/7","repo":"o/r","name":"","branch":"autoresearch/x/0"}]}
 {"v":1,"kind":"shutdown","outcome":"finished","reason":"done"}"#;
 
-/// The external-run approval: PUT ingests a scope-less run so the SPA renders it; a re-PUT REPLACES
-/// the row (patch-not-skip, same stance as emissions); a dispatched (scoped) run is refused.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn external_run_session_ingests_replaces_and_refuses_scoped(pool: PgPool) -> Result<()> {
+async fn external_run_session_ingests_replaces_and_refuses_dispatched(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
-    let app = app_with_emission(db.clone(), vec!["wren".to_string()], None);
+    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
 
     let put = |body: &'static str| {
         HttpRequest::put("/api/runs/run-ext-1/session?justification=integration+test")
@@ -5526,12 +1406,11 @@ async fn external_run_session_ingests_replaces_and_refuses_scoped(pool: PgPool) 
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
     assert_eq!(v["replaced"], false);
     assert_eq!(v["status"], "finished");
-    assert_eq!(v["pr_links"], 1);
     let run = crate::runs::store::get_run(db.pool(), "run-ext-1")
         .await?
         .expect("runs row folded");
-    assert_eq!(run.scope, None, "external runs carry no scope");
-    assert_eq!(run.best_score, Some(250.0));
+    assert_eq!(run.pod, None, "external runs carry no pod");
+    assert_eq!(run.cost_usd, Some(1.5));
 
     // Re-upload: replaced in place, not duplicated, not skipped.
     let res = app.clone().oneshot(put(EXTERNAL_SESSION)?).await?;
@@ -5540,42 +1419,15 @@ async fn external_run_session_ingests_replaces_and_refuses_scoped(pool: PgPool) 
         serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await?)?;
     assert_eq!(v["replaced"], true);
 
-    // A scoped (dispatched) run refuses external replace.
-    crate::issues::store::upsert_issue(
-        db.pool(),
-        &crate::issues::model::NewIssue {
-            key: "o/r#1".into(),
-            repo: "o/r".into(),
-            priority: 0,
-            evidence_url: None,
-            title: Some("t".into()),
-            author: None,
-            body: None,
-            labels: vec![],
-            upstream_updated_at: None,
-        },
-    )
-    .await?;
-    let scope_id = crate::issues::store::insert_scope(
-        db.pool(),
-        &crate::issues::model::NewScope {
-            issue: "o/r#1".into(),
-            pack_digest: None,
-            check_outcome: None,
-        },
-    )
-    .await?;
     crate::runs::store::insert_run(
         db.pool(),
         &crate::runs::model::NewRun {
             run_id: "run-scoped-1".into(),
-            scope: Some(scope_id),
             issue: None,
             identity_digest: None,
             status: "running".into(),
-            pod: None,
+            pod: Some("crucible-run-scoped-1".into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -5589,262 +1441,6 @@ async fn external_run_session_ingests_replaces_and_refuses_scoped(pool: PgPool) 
         )
         .await?;
     assert_eq!(res.status(), StatusCode::CONFLICT);
-    Ok(())
-}
-
-// --- span-enriched flow ------------------------------------------------------
-
-/// A run whose `session_uri` points at a real `session.jsonl` in `dir`.
-async fn insert_flow_run(db: &Db, run_id: &str, dir: &std::path::Path) -> Result<()> {
-    std::fs::write(dir.join("session.jsonl"), "{\"turn\":1}\n")?;
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: run_id.to_string(),
-            scope: None,
-            issue: None,
-            identity_digest: None,
-            status: "done".to_string(),
-            pod: None,
-            session_uri: Some(dir.join("session.jsonl").to_string_lossy().to_string()),
-            best_score: None,
-            cost_usd: None,
-        },
-    )
-    .await?;
-    Ok(())
-}
-
-/// A Datadog spans API that answers every search with one page of `spans`, at `DD_API_URL`.
-async fn mount_datadog(spans: serde_json::Value) -> wiremock::MockServer {
-    let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path("/api/v2/spans/events/search"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": spans})),
-        )
-        .mount(&server)
-        .await;
-    server
-}
-
-/// Point the flow render at `server` with dummy DD creds. No restore: every flow test sets its
-/// own values and holds the crate-wide `ENV_LOCK` for its whole body.
-fn set_flow_env(server: &wiremock::MockServer) {
-    unsafe {
-        std::env::set_var("DD_API_URL", server.uri());
-        std::env::set_var("DD_API_KEY", "dummy-api");
-        std::env::set_var("DD_APP_KEY", "dummy-app");
-    }
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn flow_enriched_renders_caches_and_serves(pool: PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let (db, _d) = db_with(pool);
-    let dir = tempfile::tempdir()?;
-    insert_flow_run(&db, "run-1", dir.path()).await?;
-    let server = mount_datadog(serde_json::json!([{"attributes": {"service": "crucible"}}])).await;
-    set_flow_env(&server);
-    let state_dir = dir.path().join("state");
-    let app = app_with_scratch_dir(db, state_dir.clone());
-
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::get("/api/runs/run-1/flow-enriched?trace_id=deadbeef")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(
-        res.headers().get(header::CONTENT_TYPE).unwrap(),
-        "text/html; charset=utf-8"
-    );
-    assert_eq!(
-        res.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
-        "sandbox allow-scripts"
-    );
-    assert_eq!(
-        res.headers().get(header::CACHE_CONTROL).unwrap(),
-        "public, max-age=31536000, immutable"
-    );
-    let etag = res.headers().get(header::ETAG).unwrap().clone();
-    assert_eq!(etag, "\"run-1/flow-enriched/deadbeef\"");
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    assert!(
-        body.starts_with(b"<!"),
-        "a rendered page: {:.60}",
-        String::from_utf8_lossy(&body)
-    );
-    let cached = state_dir.join("flow-cache").join("run-1--deadbeef.html");
-    assert!(cached.is_file(), "render published into the cache");
-    assert_eq!(
-        std::fs::read(&cached)?,
-        body,
-        "the cache holds the served page"
-    );
-    assert_eq!(
-        server.received_requests().await.map(|r| r.len()),
-        Some(1),
-        "one span search per render"
-    );
-
-    // Second GET: served off the cache, Datadog is never asked again.
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::get("/api/runs/run-1/flow-enriched?trace_id=deadbeef")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let again = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    assert_eq!(again, body);
-    assert_eq!(
-        server.received_requests().await.map(|r| r.len()),
-        Some(1),
-        "cache hit must not re-fetch the spans"
-    );
-
-    // If-None-Match on the returned ETag short-circuits to 304.
-    let res = app
-        .oneshot(
-            HttpRequest::get("/api/runs/run-1/flow-enriched?trace_id=deadbeef")
-                .header(header::IF_NONE_MATCH, etag)
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn flow_enriched_rejects_a_bad_trace_id(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app(db);
-    for uri in [
-        "/api/runs/run-1/flow-enriched?trace_id=abc%2F..%2Fx",
-        "/api/runs/run-1/flow-enriched?trace_id=",
-        "/api/runs/run-1/flow-enriched",
-    ] {
-        let res = app
-            .clone()
-            .oneshot(HttpRequest::get(uri).body(Body::empty())?)
-            .await?;
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "for {uri}");
-    }
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn flow_enriched_404s_without_run_or_evidence_or_session(pool: PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let (db, _d) = db_with(pool);
-    let dir = tempfile::tempdir()?;
-    let server = mount_datadog(serde_json::json!([])).await;
-    set_flow_env(&server);
-
-    // A run with no session evidence, and one whose session.jsonl is gone from the prefix.
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: "run-noev".to_string(),
-            scope: None,
-            issue: None,
-            identity_digest: None,
-            status: "done".to_string(),
-            pod: None,
-            session_uri: None,
-            best_score: None,
-            cost_usd: None,
-        },
-    )
-    .await?;
-    let gone = tempfile::tempdir()?;
-    insert_flow_run(&db, "run-gone", gone.path()).await?;
-    std::fs::remove_file(gone.path().join("session.jsonl"))?;
-    let app = app_with_scratch_dir(db, dir.path().join("state"));
-
-    for run in ["nope", "run-noev", "run-gone"] {
-        let res = app
-            .clone()
-            .oneshot(
-                HttpRequest::get(format!("/api/runs/{run}/flow-enriched?trace_id=abc"))
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(res.status(), StatusCode::NOT_FOUND, "for run {run}");
-    }
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn flow_enriched_502_hides_the_dd_error_and_leaves_no_cache(pool: PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let (db, _d) = db_with(pool);
-    let dir = tempfile::tempdir()?;
-    insert_flow_run(&db, "run-1", dir.path()).await?;
-    let server = wiremock::MockServer::start().await;
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(403).set_body_string("{\"errors\": [\"Forbidden\"]}"),
-        )
-        .mount(&server)
-        .await;
-    set_flow_env(&server);
-    let state_dir = dir.path().join("state");
-    let app = app_with_scratch_dir(db, state_dir.clone());
-
-    let res = app
-        .oneshot(
-            HttpRequest::get("/api/runs/run-1/flow-enriched?trace_id=deadbeef")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    // Generic body only: the DD error (which can echo the request) stays server-side.
-    assert_eq!(v["error"], "flow render failed");
-    assert!(
-        !state_dir
-            .join("flow-cache")
-            .join("run-1--deadbeef.html")
-            .exists(),
-        "failed render must not publish a cache entry"
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn flow_enriched_503s_without_dd_creds_and_never_fetches(pool: PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let (db, _d) = db_with(pool);
-    let dir = tempfile::tempdir()?;
-    insert_flow_run(&db, "run-1", dir.path()).await?;
-    let server = mount_datadog(serde_json::json!([])).await;
-    unsafe {
-        std::env::set_var("DD_API_URL", server.uri());
-        std::env::remove_var("DD_API_KEY");
-        std::env::set_var("DD_APP_KEY", "dummy-app");
-    }
-    let app = app_with_scratch_dir(db, dir.path().join("state"));
-
-    let res = app
-        .oneshot(
-            HttpRequest::get("/api/runs/run-1/flow-enriched?trace_id=abc").body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(v["error"].as_str().unwrap().contains("DD_API_KEY"));
-    assert_eq!(
-        server.received_requests().await.map(|r| r.len()),
-        Some(0),
-        "Datadog must never have been asked"
-    );
     Ok(())
 }
 
@@ -8017,173 +3613,6 @@ fn one_shot_body(fire_at: &str) -> serde_json::Value {
     })
 }
 
-/// A cancel is queued as an override for the daemon by whoever may update the launch's run: its
-/// owner or an administrator. Anyone else does not learn the launch is there.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn a_launch_is_cancelled_by_its_owner_or_an_administrator_and_no_one_else(
-    pool: PgPool,
-) -> Result<()> {
-    let (db, dir) = db_with(pool);
-    let sink = test_sink(&db);
-    let app = app_with_sink(
-        db.clone(),
-        sink.clone(),
-        vec!["wren".to_string()],
-        vec!["olive".to_string()],
-    );
-    register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
-    let (status, ack) = post_launch(
-        &app,
-        "survey",
-        serde_json::json!({"params": {"topic": "t", "depth": "deep"}, "max_cost": 1.0, "max_time": "30m"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    let key = ack["key"].as_str().expect("key").to_string();
-    sqlx::query(
-        "UPDATE playbook_launches SET created_by = 'alice', owner = 'user:alice' WHERE key = $1",
-    )
-    .bind(&key)
-    .execute(db.pool())
-    .await?;
-    let cancel = format!("/api/playbook-runs/{}/cancel", urlencoding_encode(&key));
-
-    let (status, _) = send(&app, "POST", &cancel, "mallory", None).await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "a stranger may not cancel, nor learn the launch is there"
-    );
-    assert!(sink.pending().await?.is_empty());
-
-    let (status, body) = send(&app, "POST", &cancel, "alice", None).await;
-    assert_eq!(
-        status,
-        StatusCode::ACCEPTED,
-        "the launcher may: {}",
-        String::from_utf8_lossy(&body)
-    );
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["reason"], "cancelled by alice");
-    let calls = sink.pending().await?;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].key.0, key);
-    assert_eq!(calls[0].kind, crate::daemon::queue::OverrideKind::Cancel);
-    assert_eq!(calls[0].actor.as_deref(), Some("alice"));
-
-    let (status, _) = send(&app, "POST", &cancel, "wren", None).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "an administrator may");
-    assert_eq!(sink.pending().await?[0].actor.as_deref(), Some("wren"));
-
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue");
-    assert_ne!(
-        issue.status,
-        crate::model::Status::Parked,
-        "the request writes nothing itself"
-    );
-
-    let (status, _) = send(
-        &app,
-        "POST",
-        "/api/playbook-runs/playbook%3Asurvey%3Anope/cancel",
-        "olive",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-/// Parking a playbook launch admits whoever may cancel it, and a platform operator as for any
-/// issue. Anyone else does not learn the launch is there, and an issue that is not a launch
-/// stays operator-only.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn a_launch_is_parked_by_its_owner_or_an_operator_and_no_one_else(
-    pool: PgPool,
-) -> Result<()> {
-    let (db, dir) = db_with(pool);
-    let sink = test_sink(&db);
-    let app = app_with_sink(
-        db.clone(),
-        sink.clone(),
-        vec!["wren".to_string()],
-        vec!["olive".to_string()],
-    );
-    register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
-    let (status, ack) = post_launch(
-        &app,
-        "survey",
-        serde_json::json!({"params": {"topic": "t", "depth": "deep"}, "max_cost": 1.0, "max_time": "30m"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    let key = ack["key"].as_str().expect("key").to_string();
-    sqlx::query(
-        "UPDATE playbook_launches SET created_by = 'alice', owner = 'user:alice' WHERE key = $1",
-    )
-    .bind(&key)
-    .execute(db.pool())
-    .await?;
-    let park = format!("/api/issues/{}/park", urlencoding_encode(&key));
-    let reason = || Some(serde_json::json!({"reason": "stop"}));
-
-    let (status, _) = send(&app, "POST", &park, "mallory", reason()).await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "a stranger may not park, nor learn the launch is there"
-    );
-    assert!(sink.pending().await?.is_empty());
-
-    let (status, body) = send(&app, "POST", &park, "alice", reason()).await;
-    assert_eq!(
-        status,
-        StatusCode::ACCEPTED,
-        "the launcher may: {}",
-        String::from_utf8_lossy(&body)
-    );
-    let calls = sink.pending().await?;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].key.0, key);
-    assert_eq!(calls[0].kind, OverrideKind::Park);
-    assert_eq!(calls[0].actor.as_deref(), Some("alice"));
-
-    for (user, role) in [("olive", "an operator"), ("wren", "an administrator")] {
-        let (status, _) = send(&app, "POST", &park, user, reason()).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{role} may");
-        assert_eq!(sink.pending().await?[0].actor.as_deref(), Some(user));
-    }
-    let denials: Vec<String> =
-        sqlx::query_scalar("SELECT actor FROM authz_audit WHERE decision = 'deny' ORDER BY id")
-            .fetch_all(db.pool())
-            .await?;
-    assert_eq!(
-        denials,
-        ["user:mallory"],
-        "an operator's park of another's launch is not recorded as a denial"
-    );
-
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-    let (status, _) = send(
-        &app,
-        "POST",
-        "/api/issues/owner%2Frepo%231/park",
-        "alice",
-        reason(),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "an issue that is not a launch stays operator-only"
-    );
-    Ok(())
-}
-
 /// The runs section is the relaunch source: every launch, a schedule's firings included, with the
 /// values and ceilings it froze, its outcome, and its cost.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
@@ -8354,13 +3783,11 @@ async fn a_launch_reads_back_its_dispatch_state_and_runs(pool: PgPool) -> Result
         db.pool(),
         &NewRun {
             run_id: run_id.clone(),
-            scope: None,
             issue: Some(key.clone()),
             identity_digest: None,
             status: "running".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: Some(0.67),
         },
     )
@@ -11390,13 +6817,11 @@ async fn evidence_rig(db: &Db, scratch: &std::path::Path) -> Result<()> {
         db.pool(),
         &NewRun {
             run_id: "run-ev".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "succeeded".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: Some(1.5),
         },
     )
@@ -11504,13 +6929,11 @@ async fn run_graph_and_evidence_serve_each_attempts_output(pool: PgPool) -> Resu
         db.pool(),
         &NewRun {
             run_id: "run-out".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "succeeded".to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -11641,13 +7064,11 @@ async fn a_run_lists_and_serves_the_files_its_tasks_captured(pool: PgPool) -> Re
         db.pool(),
         &NewRun {
             run_id: "run-pod".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-abc".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -11724,13 +7145,11 @@ async fn task_evidence_serves_a_pod_runs_files_from_its_stored_bundle(pool: PgPo
         db.pool(),
         &NewRun {
             run_id: "run-pod".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "done".to_string(),
             pod: Some("loop-abc".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -11827,13 +7246,11 @@ async fn slash_instance_run(db: &Db, run_id: &str, pod: Option<&str>) -> Result<
         db.pool(),
         &NewRun {
             run_id: run_id.to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "succeeded".to_string(),
             pod: pod.map(str::to_string),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -11886,13 +7303,9 @@ async fn an_instance_whose_key_holds_a_slash_uploads_lists_and_serves_its_eviden
     slash_instance_run(&db, "run-local", None).await?;
     let app = human_app_over(db, pool.clone(), dir.path()).await;
 
-    let token = crate::runs::pod_token::mint(
-        &pool,
-        &crate::runs::pod_token::Subject::Run("run-pod".to_string()),
-        None,
-        std::time::Duration::from_secs(3600),
-    )
-    .await?;
+    let token =
+        crate::runs::pod_token::mint(&pool, "run-pod", None, std::time::Duration::from_secs(3600))
+            .await?;
     let upload = HttpRequest::put("/api/evidence/runs/run-pod/run-files")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::from(run_files_bundle(&[(
@@ -11970,13 +7383,11 @@ async fn run_log_serves_local_output_and_points_a_pod_run_at_its_pod(pool: PgPoo
         db.pool(),
         &NewRun {
             run_id: "run-pod".to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "running".to_string(),
             pod: Some("loop-abc".to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )
@@ -12301,7 +7712,7 @@ async fn the_mcp_surface_speaks_mcp_to_a_key_and_nothing_to_anyone_else(
     assert_eq!(listed.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(listed.into_body(), usize::MAX).await?;
     let tools = String::from_utf8_lossy(&bytes);
-    assert!(tools.contains("crucible_issues"), "{tools}");
+    assert!(!tools.contains("crucible_issues"), "{tools}");
     assert!(tools.contains("crucible_whoami"), "{tools}");
     // The launching half: an agent that can only read is not one that can drive the controller.
     assert!(tools.contains("crucible_launch"), "{tools}");
@@ -12469,7 +7880,6 @@ async fn config_providers_lists_enabled_providers_and_the_defaults(pool: PgPool)
         &crate::playbooks::providers::DispatchDefault {
             scope_kind: crate::playbooks::providers::DefaultScope::Platform,
             scope_ref: String::new(),
-            workload_class: crate::playbooks::providers::WorkloadClass::Autoresearch,
             role: crate::playbooks::providers::ModelRole::Agent,
             provider_id: "plat-openai".to_string(),
             model: Some("gpt-5.6-sol".to_string()),
@@ -12510,7 +7920,6 @@ async fn config_providers_lists_enabled_providers_and_the_defaults(pool: PgPool)
     let defaults = v["defaults"].as_array().expect("defaults");
     assert_eq!(defaults.len(), 1);
     assert_eq!(defaults[0]["scope_kind"], "platform");
-    assert_eq!(defaults[0]["workload_class"], "autoresearch");
     assert_eq!(defaults[0]["provider"], "plat-openai");
     assert_eq!(defaults[0]["model"], "gpt-5.6-sol");
     Ok(())
@@ -12884,15 +8293,12 @@ async fn a_non_admin_owns_what_they_register_and_changes_nothing_else(pool: PgPo
             "/api/config/dispatch-defaults",
             serde_json::json!({
                 "scope_kind": "platform",
-                "workload_class": "playbook",
                 "provider": "plat-openai",
             }),
         )?,
-        HttpRequest::delete(
-            "/api/config/dispatch-defaults?scope_kind=platform&workload_class=playbook",
-        )
-        .header("x-auth-request-user", "mallory")
-        .body(Body::empty())?,
+        HttpRequest::delete("/api/config/dispatch-defaults?scope_kind=platform")
+            .header("x-auth-request-user", "mallory")
+            .body(Body::empty())?,
     ];
     for req in requests {
         let (method, uri) = (req.method().clone(), req.uri().clone());
@@ -13131,7 +8537,6 @@ async fn an_admin_sets_and_clears_a_dispatch_default(pool: PgPool) -> Result<()>
             serde_json::json!({
                 "scope_kind": "domain",
                 "scope_ref": "org/vllm",
-                "workload_class": "autoresearch",
                 "provider": "plat-openai",
                 "model": "gpt-5.6-sol",
             }),
@@ -13142,23 +8547,18 @@ async fn an_admin_sets_and_clears_a_dispatch_default(pool: PgPool) -> Result<()>
     assert_eq!(v["scope_ref"], "org/vllm");
     assert_eq!(v["provider"], "plat-openai");
     assert_eq!(
-        crate::playbooks::providers::resolve_dispatch(
-            db.pool(),
-            None,
-            Some("org/vllm"),
-            crate::playbooks::providers::WorkloadClass::Autoresearch,
-        )
-        .await?
-        .expect("the default resolves")
-        .model,
+        crate::playbooks::providers::resolve_dispatch(db.pool(), None, Some("org/vllm"))
+            .await?
+            .expect("the default resolves")
+            .model,
         "gpt-5.6-sol"
     );
 
     for bad in [
-        serde_json::json!({"scope_kind": "domain", "workload_class": "playbook", "provider": "plat-openai"}),
-        serde_json::json!({"scope_kind": "platform", "scope_ref": "org/vllm", "workload_class": "playbook", "provider": "plat-openai"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "provider": "retired"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "provider": "never-registered"}),
+        serde_json::json!({"scope_kind": "domain", "provider": "plat-openai"}),
+        serde_json::json!({"scope_kind": "platform", "scope_ref": "org/vllm", "provider": "plat-openai"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "retired"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "never-registered"}),
     ] {
         let res = app
             .clone()
@@ -13181,7 +8581,7 @@ async fn an_admin_sets_and_clears_a_dispatch_default(pool: PgPool) -> Result<()>
         .clone()
         .oneshot(
             HttpRequest::delete(
-                "/api/config/dispatch-defaults?scope_kind=domain&scope_ref=org%2Fvllm&workload_class=autoresearch",
+                "/api/config/dispatch-defaults?scope_kind=domain&scope_ref=org%2Fvllm",
             )
             .header("x-auth-request-user", "wren")
             .body(Body::empty())?,
@@ -13197,7 +8597,7 @@ async fn an_admin_sets_and_clears_a_dispatch_default(pool: PgPool) -> Result<()>
     let res = app
         .oneshot(
             HttpRequest::delete(
-                "/api/config/dispatch-defaults?scope_kind=domain&scope_ref=org%2Fvllm&workload_class=autoresearch",
+                "/api/config/dispatch-defaults?scope_kind=domain&scope_ref=org%2Fvllm",
             )
             .header("x-auth-request-user", "wren")
             .body(Body::empty())?,
@@ -13241,7 +8641,6 @@ async fn an_admin_sets_a_dispatch_default_with_a_fallback(pool: PgPool) -> Resul
             "/api/config/dispatch-defaults",
             serde_json::json!({
                 "scope_kind": "platform",
-                "workload_class": "autoresearch",
                 "provider": "pricetag",
                 "fallback_provider": "vertex",
                 "fallback_model": "claude-sonnet-5",
@@ -13253,13 +8652,7 @@ async fn an_admin_sets_a_dispatch_default_with_a_fallback(pool: PgPool) -> Resul
     assert_eq!(v["provider"], "pricetag");
     assert_eq!(v["fallback_provider"], "vertex");
     assert_eq!(v["fallback_model"], "claude-sonnet-5");
-    let chain = crate::playbooks::providers::resolve_chain(
-        db.pool(),
-        None,
-        None,
-        crate::playbooks::providers::WorkloadClass::Autoresearch,
-    )
-    .await?;
+    let chain = crate::playbooks::providers::resolve_chain(db.pool(), None, None).await?;
     assert_eq!(
         chain
             .iter()
@@ -13269,11 +8662,11 @@ async fn an_admin_sets_a_dispatch_default_with_a_fallback(pool: PgPool) -> Resul
     );
 
     for bad in [
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_provider": "retired"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_provider": "never-registered"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_model": "claude-sonnet-5"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_provider": "pricetag"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_provider": "vertex", "fallback_model": "bad model; rm"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_provider": "retired"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_provider": "never-registered"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_model": "claude-sonnet-5"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_provider": "pricetag"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_provider": "vertex", "fallback_model": "bad model; rm"}),
     ] {
         let res = app
             .clone()
@@ -13293,7 +8686,6 @@ async fn an_admin_sets_a_dispatch_default_with_a_fallback(pool: PgPool) -> Resul
             "/api/config/dispatch-defaults",
             serde_json::json!({
                 "scope_kind": "platform",
-                "workload_class": "autoresearch",
                 "provider": "pricetag",
             }),
         )?)
@@ -13332,8 +8724,8 @@ async fn an_admin_sets_a_decision_default_beside_the_agent_one(pool: PgPool) -> 
     let put = |body: serde_json::Value| admin_json("PUT", "/api/config/dispatch-defaults", body);
 
     for body in [
-        serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "provider": "anthropic"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "role": "decision", "provider": "openai"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "anthropic"}),
+        serde_json::json!({"scope_kind": "platform", "role": "decision", "provider": "openai"}),
     ] {
         let res = app.clone().oneshot(put(body.clone())?).await?;
         assert_eq!(res.status(), StatusCode::OK, "{body}");
@@ -13387,26 +8779,18 @@ async fn an_admin_sets_a_decision_default_beside_the_agent_one(pool: PgPool) -> 
             ),
         ]
     );
-    let decision = crate::playbooks::providers::resolve_decision(
-        db.pool(),
-        None,
-        crate::playbooks::providers::WorkloadClass::Playbook,
-    )
-    .await?
-    .expect("the decision default resolves");
+    let decision = crate::playbooks::providers::resolve_decision(db.pool(), None)
+        .await?
+        .expect("the decision default resolves");
     assert_eq!(decision.model, "gpt-6-luna");
 
     for (bad, why) in [
         (
-            serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "role": "decision", "provider": "anthropic"}),
+            serde_json::json!({"scope_kind": "platform", "role": "decision", "provider": "anthropic"}),
             "cannot serve the decision role",
         ),
         (
-            serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "role": "decision", "provider": "openai"}),
-            "runs no route task",
-        ),
-        (
-            serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "role": "decision", "provider": "openai", "fallback_provider": "anthropic"}),
+            serde_json::json!({"scope_kind": "platform", "role": "decision", "provider": "openai", "fallback_provider": "anthropic"}),
             "fallback_provider \"anthropic\" cannot serve the decision role",
         ),
     ] {
@@ -13422,10 +8806,7 @@ async fn an_admin_sets_a_decision_default_beside_the_agent_one(pool: PgPool) -> 
             .header("x-auth-request-user", "wren")
             .body(Body::empty())
     };
-    let res = app
-        .clone()
-        .oneshot(delete("scope_kind=platform&workload_class=playbook")?)
-        .await?;
+    let res = app.clone().oneshot(delete("scope_kind=platform")?).await?;
     assert_eq!(
         res.status(),
         StatusCode::NO_CONTENT,
@@ -13438,533 +8819,13 @@ async fn an_admin_sets_a_decision_default_beside_the_agent_one(pool: PgPool) -> 
     );
     let res = app
         .clone()
-        .oneshot(delete(
-            "scope_kind=platform&workload_class=playbook&role=decision",
-        )?)
+        .oneshot(delete("scope_kind=platform&role=decision")?)
         .await?;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     let res = app
-        .oneshot(delete(
-            "scope_kind=platform&workload_class=playbook&role=judge",
-        )?)
+        .oneshot(delete("scope_kind=platform&role=judge")?)
         .await?;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    Ok(())
-}
-
-/// A launch that picks a provider pins the pair on its issue row, where every later dispatch reads
-/// it, and echoes what it pinned.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_pins_the_provider_it_picked(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    seed_provider(
-        db.pool(),
-        "plat-openai",
-        crate::playbooks::providers::ProviderKind::OpenAi,
-        true,
-    )
-    .await;
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    let res = app
-        .oneshot(admin_json(
-            "POST",
-            "/api/scenarios",
-            serde_json::json!({
-                "title": "t",
-                "body": "b",
-                "affected_repos": ["owner/repo"],
-                "justification": "j",
-                "provider": " plat-openai ",
-                "model": " gpt-5.6-sol ",
-            }),
-        )?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let v = json_of(res).await?;
-    assert_eq!(
-        v["provider"], "plat-openai",
-        "the ack echoes the trimmed pair"
-    );
-    assert_eq!(v["model"], "gpt-5.6-sol");
-    let key = v["key"].as_str().expect("key").to_string();
-
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue row");
-    assert_eq!(issue.agent_provider.as_deref(), Some("plat-openai"));
-    assert_eq!(issue.agent_model.as_deref(), Some("gpt-5.6-sol"));
-    let resolved = crate::playbooks::providers::resolve_for_issue(
-        db.pool(),
-        &issue,
-        crate::playbooks::providers::WorkloadClass::Autoresearch,
-    )
-    .await?
-    .expect("the pin resolves");
-    assert_eq!(resolved.model, "gpt-5.6-sol");
-    Ok(())
-}
-
-/// Every launch surface that renders a picker pins the pair the same way: a playbook-class
-/// launch stores it on its row exactly as an autoresearch one does, and the run reaches the pod as
-/// `crucible plan run --harness/--model` replacing the pack manifest's `[agent]` table.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn every_launch_surface_agrees_on_what_a_provider_pin_means(pool: PgPool) -> Result<()> {
-    let (db, dir) = db_with(pool);
-    seed_provider(
-        db.pool(),
-        "plat-openai",
-        crate::playbooks::providers::ProviderKind::OpenAi,
-        true,
-    )
-    .await;
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-    let digest = register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
-
-    // The registered playbook launch.
-    let (status, ack) = post_launch(
-        &app,
-        "survey",
-        serde_json::json!({
-            "params": {"topic": "attention sinks", "depth": "deep"},
-            "max_cost": 3.5,
-            "max_time": "30m",
-            "schema_digest": digest,
-            "provider": "plat-openai",
-            "model": "gpt-5.6-luna",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    assert_eq!(ack["provider"], "plat-openai", "{ack}");
-    assert_eq!(ack["model"], "gpt-5.6-luna", "{ack}");
-    let issue = crate::issues::store::get_issue(db.pool(), ack["key"].as_str().expect("key"))
-        .await?
-        .expect("issue row");
-    assert_eq!(issue.agent_provider.as_deref(), Some("plat-openai"));
-    assert_eq!(issue.agent_model.as_deref(), Some("gpt-5.6-luna"));
-    let resolved = crate::playbooks::providers::resolve_for_issue(
-        db.pool(),
-        &issue,
-        crate::playbooks::providers::WorkloadClass::Playbook,
-    )
-    .await?
-    .expect("the pin resolves");
-    assert_eq!(resolved.harness, crucible::knobs::Harness::Codex);
-    assert_eq!(resolved.model, "gpt-5.6-luna");
-    let (status, view) = get_json_value(
-        &app,
-        &format!("/api/playbook-runs/{}", urlencoding_encode(&issue.key)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["launch"]["agent_provider"], "plat-openai", "{view}");
-    assert_eq!(view["launch"]["agent_model"], "gpt-5.6-luna", "{view}");
-    let (status, rows) = get_json_value(&app, "/api/playbook-runs").await;
-    assert_eq!(status, StatusCode::OK, "{rows}");
-    assert_eq!(rows[0]["agent_provider"], "plat-openai", "{rows}");
-    assert_eq!(rows[0]["agent_model"], "gpt-5.6-luna", "{rows}");
-
-    // The draft test-fire.
-    let created = post_admin(
-        &app,
-        "/api/playbook-drafts",
-        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
-    )
-    .await;
-    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
-    let mut files = draft_files();
-    files["workflow.star"] = serde_json::json!(LAUNCH_WORKFLOW);
-    let saved = post_admin(
-        &app,
-        "/api/playbook-drafts/studio/versions",
-        serde_json::json!({"files": files}),
-    )
-    .await;
-    assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
-    let (status, ack) = post_admin(
-        &app,
-        "/api/playbook-drafts/studio/launch",
-        serde_json::json!({
-            "params": {"topic": "attention", "depth": "deep"},
-            "max_cost": 2.5,
-            "max_time": "30m",
-            "schema_digest": saved.1["schema_digest"],
-            "provider": "plat-openai",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    assert_eq!(ack["provider"], "plat-openai", "{ack}");
-    assert!(
-        ack["model"].is_null(),
-        "no model pinned takes the provider's default: {ack}"
-    );
-    let issue = crate::issues::store::get_issue(db.pool(), ack["key"].as_str().expect("key"))
-        .await?
-        .expect("issue row");
-    assert_eq!(issue.agent_provider.as_deref(), Some("plat-openai"));
-    assert_eq!(issue.agent_model, None);
-    let (status, view) = get_json_value(
-        &app,
-        &format!("/api/playbook-runs/{}", urlencoding_encode(&issue.key)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["launch"]["agent_provider"], "plat-openai", "{view}");
-    assert!(view["launch"]["agent_model"].is_null(), "{view}");
-
-    // The schedule, whose every firing mints a launch carrying the pair.
-    let mut body = schedule_body("30 6 * * MON-FRI", "America/New_York");
-    body["provider"] = serde_json::json!("plat-openai");
-    let (status, ack) = send_json(&app, HttpRequest::post("/api/schedules"), body).await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    let schedules = crate::launches::schedules::ScheduleStore::new(db.clone())
-        .list(50)
-        .await?;
-    assert_eq!(schedules.len(), 1);
-    assert_eq!(schedules[0].agent_provider.as_deref(), Some("plat-openai"));
-
-    // The autoresearch surface.
-    let (status, ack) = post_admin(
-        &app,
-        "/api/scenarios",
-        serde_json::json!({
-            "title": "t",
-            "body": "b",
-            "affected_repos": ["owner/repo"],
-            "justification": "j",
-            "provider": "plat-openai",
-            "model": "gpt-5.6-sol",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    let issue = crate::issues::store::get_issue(db.pool(), ack["key"].as_str().expect("key"))
-        .await?
-        .expect("issue row");
-    assert_eq!(issue.agent_provider.as_deref(), Some("plat-openai"));
-    Ok(())
-}
-
-/// The same refusals on the playbook surfaces: a registered launch and a draft test-fire each
-/// refuse a disabled or unregistered provider, a model with no provider, a blank field, and a
-/// model name a shell would read, and each refusal adopts nothing.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn a_playbook_launch_refuses_a_pin_it_may_not_pick(pool: PgPool) -> Result<()> {
-    let (db, dir) = db_with(pool);
-    seed_provider(
-        db.pool(),
-        "retired",
-        crate::playbooks::providers::ProviderKind::Anthropic,
-        false,
-    )
-    .await;
-    seed_provider(
-        db.pool(),
-        "plat-openai",
-        crate::playbooks::providers::ProviderKind::OpenAi,
-        true,
-    )
-    .await;
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-    let digest = register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
-
-    let created = post_admin(
-        &app,
-        "/api/playbook-drafts",
-        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
-    )
-    .await;
-    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
-    let mut files = draft_files();
-    files["workflow.star"] = serde_json::json!(LAUNCH_WORKFLOW);
-    let saved = post_admin(
-        &app,
-        "/api/playbook-drafts/studio/versions",
-        serde_json::json!({"files": files}),
-    )
-    .await;
-    assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
-
-    let picks = [
-        (
-            serde_json::json!({"provider": "retired"}),
-            "provider",
-            "is disabled",
-        ),
-        (
-            serde_json::json!({"provider": "never-registered"}),
-            "provider",
-            "is not registered",
-        ),
-        (
-            serde_json::json!({"model": "gpt-5.6-sol"}),
-            "provider",
-            "no provider",
-        ),
-        (
-            serde_json::json!({"provider": "  "}),
-            "provider",
-            "non-empty",
-        ),
-        (
-            serde_json::json!({"provider": "plat-openai", "model": "  "}),
-            "model",
-            "non-empty",
-        ),
-        (
-            serde_json::json!({"provider": "plat-openai", "model": "gpt$(id)"}),
-            "model",
-            "model",
-        ),
-    ];
-    for (surface, path, mut payload) in [
-        (
-            "registered",
-            "/api/playbooks/survey/launch",
-            serde_json::json!({
-                "params": {"topic": "attention sinks", "depth": "deep"},
-                "max_cost": 3.5,
-                "max_time": "30m",
-                "schema_digest": digest,
-            }),
-        ),
-        (
-            "draft",
-            "/api/playbook-drafts/studio/launch",
-            serde_json::json!({
-                "params": {"topic": "attention", "depth": "deep"},
-                "max_cost": 2.5,
-                "max_time": "30m",
-                "schema_digest": saved.1["schema_digest"],
-            }),
-        ),
-    ] {
-        for (pick, field, expected) in &picks {
-            for (k, v) in pick.as_object().expect("object") {
-                payload[k] = v.clone();
-            }
-            let (status, refused) = post_admin(&app, path, payload.clone()).await;
-            assert_eq!(
-                status,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "{surface} {pick}: {refused}"
-            );
-            let fields = refused["fields"].as_array().expect("field list");
-            assert!(
-                fields.iter().any(|f| f["field"] == *field
-                    && f["message"].as_str().unwrap_or_default().contains(expected)),
-                "{surface} {pick}: {refused}"
-            );
-            for k in pick.as_object().expect("object").keys() {
-                payload.as_object_mut().expect("object").remove(k);
-            }
-        }
-    }
-    let issues =
-        crate::issues::store::list_issues_filtered(db.pool(), &IssueQuery::default()).await?;
-    assert!(issues.is_empty(), "a refused launch adopts nothing");
-    Ok(())
-}
-
-/// A model name is one argv word in the loop pod's `/bin/sh -c` wrapper, so the launch refuses
-/// anything a shell would read as syntax rather than as a model.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn a_launch_refuses_a_model_name_a_shell_would_read(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    seed_provider(
-        db.pool(),
-        "plat-openai",
-        crate::playbooks::providers::ProviderKind::OpenAi,
-        true,
-    )
-    .await;
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    for model in ["gpt-5.6-sol; touch /tmp/pwned", "gpt$(id)", "gpt luna"] {
-        let (status, refused) = post_admin(
-            &app,
-            "/api/scenarios",
-            serde_json::json!({
-                "title": "t",
-                "body": "b",
-                "affected_repos": ["owner/repo"],
-                "justification": "j",
-                "provider": "plat-openai",
-                "model": model,
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{model:?}");
-        assert!(
-            refused["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("model name"),
-            "{model:?}: {refused}"
-        );
-    }
-    let issues =
-        crate::issues::store::list_issues_filtered(db.pool(), &IssueQuery::default()).await?;
-    assert!(issues.is_empty(), "a refused launch adopts nothing");
-    Ok(())
-}
-
-/// A provider work still names cannot be deregistered: the pin would outlive the registration and
-/// every dispatch reading it would fail with no API left to clear it. Disabling is the retirement.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn deregistering_a_pinned_provider_is_refused(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    seed_provider(
-        db.pool(),
-        "plat-openai",
-        crate::playbooks::providers::ProviderKind::OpenAi,
-        true,
-    )
-    .await;
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-    let (status, ack) = post_admin(
-        &app,
-        "/api/scenarios",
-        serde_json::json!({
-            "title": "t",
-            "body": "b",
-            "affected_repos": ["owner/repo"],
-            "justification": "j",
-            "provider": "plat-openai",
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    let key = ack["key"].as_str().expect("key").to_string();
-
-    let res = app
-        .clone()
-        .oneshot(
-            HttpRequest::delete("/api/providers/plat-openai")
-                .header("x-auth-request-user", "wren")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::CONFLICT);
-    let v = json_of(res).await?;
-    assert!(
-        v["error"].as_str().unwrap_or_default().contains(&key),
-        "the refusal names what holds it: {v}"
-    );
-    assert!(
-        crate::playbooks::providers::get(db.pool(), "plat-openai")
-            .await?
-            .is_some()
-    );
-
-    crate::issues::store::set_agent_dispatch(db.pool(), &key, None, None).await?;
-    let res = app
-        .oneshot(
-            HttpRequest::delete("/api/providers/plat-openai")
-                .header("x-auth-request-user", "wren")
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    assert!(
-        crate::playbooks::providers::get(db.pool(), "plat-openai")
-            .await?
-            .is_none()
-    );
-    Ok(())
-}
-
-/// An adoption that picks nothing leaves both columns null, which is what keeps a deployment with
-/// no registry dispatching exactly as it did before one existed.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn adopt_scenario_without_a_provider_pins_nothing(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-    let res = app
-        .oneshot(admin_json(
-            "POST",
-            "/api/scenarios",
-            serde_json::json!({
-                "title": "t",
-                "body": "b",
-                "affected_repos": ["owner/repo"],
-                "justification": "j",
-            }),
-        )?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::CREATED);
-    let v = json_of(res).await?;
-    assert!(v["provider"].is_null());
-    assert!(v["model"].is_null());
-    let key = v["key"].as_str().expect("key").to_string();
-    let issue = crate::issues::store::get_issue(db.pool(), &key)
-        .await?
-        .expect("issue row");
-    assert!(issue.agent_provider.is_none());
-    assert!(issue.agent_model.is_none());
-    Ok(())
-}
-
-/// The ways a launch's provider choice is wrong: a provider nobody may pick, one that was never
-/// registered, a model with no provider to serve it, and a field sent blank. Each is refused at
-/// the launch, and nothing is adopted.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn a_launch_refuses_a_provider_it_may_not_pick(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    seed_provider(
-        db.pool(),
-        "retired",
-        crate::playbooks::providers::ProviderKind::Anthropic,
-        false,
-    )
-    .await;
-    let app = app_with_admins(db.clone(), vec!["wren".to_string()]);
-
-    for (pick, expected) in [
-        (serde_json::json!({"provider": "retired"}), "is disabled"),
-        (
-            serde_json::json!({"provider": "never-registered"}),
-            "is not registered",
-        ),
-        (serde_json::json!({"model": "gpt-5.6-sol"}), "no provider"),
-        (serde_json::json!({"provider": "  "}), "non-empty"),
-        (
-            serde_json::json!({"provider": "retired", "model": "  "}),
-            "non-empty",
-        ),
-    ] {
-        let mut payload = serde_json::json!({
-            "title": "t",
-            "body": "b",
-            "affected_repos": ["owner/repo"],
-            "justification": "j",
-        });
-        for (k, v) in pick.as_object().expect("object") {
-            payload[k] = v.clone();
-        }
-        let res = app
-            .clone()
-            .oneshot(admin_json("POST", "/api/scenarios", payload.clone())?)
-            .await?;
-        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{payload}");
-        let v = json_of(res).await?;
-        assert!(
-            v["error"].as_str().unwrap_or_default().contains(expected),
-            "{payload}: {v}"
-        );
-    }
-    let issues =
-        crate::issues::store::list_issues_filtered(db.pool(), &IssueQuery::default()).await?;
-    assert!(issues.is_empty(), "a refused launch adopts nothing");
     Ok(())
 }
 
@@ -16370,138 +11231,6 @@ async fn a_superseded_template_pin_names_its_replacement_only_to_a_reader(
     Ok(())
 }
 
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let (db, dir) = db_with(pool);
-    let sink = test_sink(&db);
-    let app = app_with_sink(
-        db.clone(),
-        sink,
-        vec!["wren".to_string()],
-        vec!["olive".to_string()],
-    );
-    register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
-    let (status, ack) = post_launch(
-        &app,
-        "survey",
-        serde_json::json!({"params": {"topic": "t", "depth": "deep"}, "max_cost": 1.0, "max_time": "30m"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{ack}");
-    let key = ack["key"].as_str().expect("key").to_string();
-    sqlx::query(
-        "UPDATE playbook_launches SET created_by = 'alice', owner = 'user:alice' WHERE key = $1",
-    )
-    .bind(&key)
-    .execute(db.pool())
-    .await?;
-
-    crate::runs::store::insert_run(
-        db.pool(),
-        &NewRun {
-            run_id: "run-rex-owned".to_string(),
-            scope: None,
-            issue: Some(key.clone()),
-            identity_digest: None,
-            status: "completed".to_string(),
-            pod: Some("loop-rex-1".to_string()),
-            session_uri: None,
-            best_score: None,
-            cost_usd: None,
-        },
-    )
-    .await?;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    async fn ws_upgrade_status(
-        addr: std::net::SocketAddr,
-        path: &str,
-        user: Option<&str>,
-        extra_headers: &[(&str, &str)],
-    ) -> Result<(u16, String)> {
-        let mut stream = tokio::net::TcpStream::connect(addr).await?;
-        let mut req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
-        );
-        if let Some(u) = user {
-            req.push_str(&format!("X-Auth-Request-User: {u}\r\n"));
-        }
-        for (name, val) in extra_headers {
-            req.push_str(&format!("{name}: {val}\r\n"));
-        }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await?;
-        let mut buf = [0u8; 512];
-        let n = stream.read(&mut buf).await?;
-        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
-        let code: u16 = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse().ok())
-            .expect("http status line");
-        Ok((code, head))
-    }
-
-    let (code, body) = ws_upgrade_status(addr, "/api/rex", Some("wren"), &[]).await?;
-    assert_eq!(code, 404, "/api/rex must not be exposed: {body}");
-
-    for path in [
-        "/api/runs/run-rex-owned/rex",
-        "/api/runs/run-rex-owned/attach",
-    ] {
-        for (user, expected) in [
-            (None, 403),
-            (Some("mallory"), 404),
-            (Some("olive"), 404),
-            (Some("wren"), 403),
-            (Some("alice"), 409),
-        ] {
-            let (code, body) = ws_upgrade_status(addr, path, user, &[]).await?;
-            assert_eq!(code, expected, "path={path} user={user:?}: {body}");
-        }
-
-        let (code, body) = ws_upgrade_status(
-            addr,
-            path,
-            Some("alice"),
-            &[("Origin", "https://evil.example")],
-        )
-        .await?;
-        assert_eq!(code, 403, "cross-origin must be refused: {body}");
-
-        let (code, body) = ws_upgrade_status(
-            addr,
-            path,
-            Some("alice"),
-            &[("Cookie", "crucible_session=abc")],
-        )
-        .await?;
-        assert_eq!(code, 403, "cookie without Origin must be refused: {body}");
-
-        let same_origin = format!("http://{addr}");
-        let (code, body) = ws_upgrade_status(
-            addr,
-            path,
-            Some("alice"),
-            &[("Origin", same_origin.as_str())],
-        )
-        .await?;
-        assert_eq!(code, 409, "same-origin must pass Origin check: {body}");
-    }
-
-    server.abort();
-    Ok(())
-}
-
 const BLOCKS_SESSION: &str = include_str!("../../../crucible/tests/fixtures/blocks-session.jsonl");
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
@@ -16511,7 +11240,6 @@ async fn a_real_blocks_run_serves_its_graph_evidence_and_crux_views(pool: PgPool
         &db,
         &crate::runs::ingest::IngestTarget {
             run_id: "run-blocks",
-            scope_id: None,
             issue: None,
             pod: None,
             session_uri: "s3://b/blocks",

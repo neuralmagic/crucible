@@ -317,9 +317,6 @@ mod tests {
         [agent]
         backend = "openshell"
         goal = "g"
-        [judge]
-        measure_cmd = "m"
-        direction = "higher"
     "#;
 
     fn load(extra: &str) -> Result<Manifest> {

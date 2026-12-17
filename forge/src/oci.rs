@@ -1,30 +1,13 @@
-//! Native-OCI image derivation: append a file-overlay layer onto a base image and push the result,
-//! WITHOUT a container runtime. The buildah-free half of the build machinery, for the case where the
-//! candidate is "the base image plus one or two edited files": the layer-append path for
-//! interpreted languages; compiled domains still go through buildah.
-//!
-//! ```text
-//!   pull base manifest+config  ->  build one tar+gzip overlay layer (the edited files)
-//!   copy base layers into the target repo: server-side MOUNT when registries match (instant),
-//!     else stream pull->push (low memory, never the whole layer in RAM)
-//!   push the overlay blob + the rewritten config (new diff_id) + the new manifest
-//!   -> target_repo@<digest>   (a real immutable image; set image, no runtime mount)
-//! ```
+//! OCI registry auth, client configuration, and digest pinning.
 
-use crate::layer::{BuiltLayer, LayerEntry, build_layer_tar};
 use anyhow::{Context, Result};
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::{Engine, alphabet};
-use futures_util::TryStreamExt;
 use oci_client::client::{ClientConfig, ClientProtocol, linux_amd64_resolver};
-use oci_client::errors::OciDistributionError;
-use oci_client::manifest::{OciDescriptor, OciImageManifest, OciManifest};
 use oci_client::secrets::RegistryAuth;
-use oci_client::{Client, Reference, RegistryOperation};
-use sha2::{Digest, Sha256};
+use oci_client::{Client, Reference};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 
 /// Authfile `auth` tokens are standard base64, but some writers omit padding; decode either.
 const AUTHFILE_B64: GeneralPurpose = GeneralPurpose::new(
@@ -61,64 +44,6 @@ where
             Err(e) => return Err(e.context(format!("{what} (after {} attempts)", attempt + 1))),
         }
     }
-}
-
-/// A file to bake into the overlay layer: its path INSIDE the image (no leading slash, e.g.
-/// `usr/local/lib/python3.12/dist-packages/app/metrics.py`) + its bytes.
-pub struct OverlayFile {
-    pub path: String,
-    pub contents: Vec<u8>,
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
-
-/// Build one deterministic layer holding `files` at their in-image paths (permissions 0644). The
-/// "base image + a couple edited files" case; the diff-capture path in [`crate::capture`] builds its
-/// [`BuiltLayer`] from a scanned overlayfs upperdir instead, then pushes through the same core.
-fn build_overlay_layer(files: &[OverlayFile]) -> Result<BuiltLayer> {
-    let entries: Vec<LayerEntry> = files
-        .iter()
-        .map(|f| LayerEntry::File {
-            path: f.path.clone(),
-            mode: 0o644,
-            uid: 0,
-            gid: 0,
-            contents: f.contents.clone(),
-        })
-        .collect();
-    let tar = build_layer_tar(&entries)?;
-    BuiltLayer::from_tar(&tar)
-}
-
-/// Append `diff_id` to the base config's `rootfs.diff_ids` (and a history breadcrumb carrying
-/// `comment`), so the config's layer chain matches the manifest's. Returns the serialized config bytes
-/// + its digest + size.
-fn rewrite_config(
-    config_json: &str,
-    diff_id: &str,
-    comment: &str,
-) -> Result<(Vec<u8>, String, i64)> {
-    let mut cfg: serde_json::Value =
-        serde_json::from_str(config_json).context("parsing base image config")?;
-    let diffs = cfg
-        .pointer_mut("/rootfs/diff_ids")
-        .and_then(|v| v.as_array_mut())
-        .context("base image config has no rootfs.diff_ids array")?;
-    diffs.push(serde_json::Value::String(diff_id.to_string()));
-    if let Some(history) = cfg.get_mut("history").and_then(|v| v.as_array_mut()) {
-        history.push(serde_json::json!({
-            "created_by": "forge::oci",
-            "comment": comment,
-        }));
-    }
-    let bytes = serde_json::to_vec(&cfg).context("serializing rewritten config")?;
-    let digest = format!("sha256:{}", sha256_hex(&bytes));
-    let size = bytes.len() as i64;
-    Ok((bytes, digest, size))
 }
 
 /// The authfile keys that may hold creds for `repository` on `registry`, most specific first. An
@@ -258,16 +183,6 @@ pub fn reference_of(image_ref: &str) -> Result<Reference> {
         .with_context(|| format!("parsing image ref {image_ref}"))
 }
 
-/// The tag of an image ref, parsed per the OCI spec (`registry/repo:tag` -> `tag`); `latest` when the ref
-/// carries no tag (e.g. a digest ref or a bare repo) or doesn't parse. Used to label a build's COMMIT_SHA.
-pub(crate) fn tag_of(image_ref: &str) -> String {
-    image_ref
-        .parse::<Reference>()
-        .ok()
-        .and_then(|r| r.tag().map(str::to_string))
-        .unwrap_or_else(|| "latest".to_string())
-}
-
 /// The operator's default registry authfile, the way docker/crane find it: `$REGISTRY_AUTH_FILE`, else
 /// `$DOCKER_CONFIG/config.json`, else `~/.docker/config.json`. `None` if none exists (anonymous pull).
 fn default_authfile() -> Option<PathBuf> {
@@ -284,29 +199,6 @@ fn default_authfile() -> Option<PathBuf> {
         });
     let p = docker_config.join("config.json");
     p.exists().then_some(p)
-}
-
-/// Derive `target_ref` = `base_ref` + an overlay layer of `files`, pushing the result and returning its
-/// digest-pinned ref. `base_auth` pulls the base (anonymous for a public upstream, real creds for a
-/// private base, including the same-registry mirror, where it matches `target_auth`). Async: the caller
-/// owns the runtime and drives this on it.
-pub async fn derive_layer(
-    base_ref: &str,
-    target_ref: &str,
-    files: &[OverlayFile],
-    base_auth: &RegistryAuth,
-    target_auth: &RegistryAuth,
-) -> Result<String> {
-    let layer = build_overlay_layer(files)?;
-    push_layer(
-        base_ref,
-        target_ref,
-        layer,
-        "agentic candidate file overlay",
-        base_auth,
-        target_auth,
-    )
-    .await
 }
 
 /// The OCI client config every registry call shares. The platform resolver always picks the
@@ -341,314 +233,11 @@ fn amd64_client() -> Client {
     Client::new(client_config())
 }
 
-/// Derive `target_ref` = `base_ref` + a single pre-built [`BuiltLayer`], pushing the result and
-/// returning its digest-pinned ref. The shared append-and-push core: the derive-file path and the
-/// diff-capture path both build a [`BuiltLayer`] their own way, then hand it here.
-pub(crate) async fn push_layer(
-    base_ref: &str,
-    target_ref: &str,
-    layer: BuiltLayer,
-    comment: &str,
-    base_auth: &RegistryAuth,
-    target_auth: &RegistryAuth,
-) -> Result<String> {
-    let base: Reference = base_ref
-        .parse()
-        .with_context(|| format!("parsing base ref {base_ref}"))?;
-    let target: Reference = target_ref
-        .parse()
-        .with_context(|| format!("parsing target ref {target_ref}"))?;
-    let client = amd64_client();
-    tracing::info!(
-        base = base_ref,
-        target = target_ref,
-        layer_bytes = layer.gzip.len(),
-        diff_id = layer.diff_id(),
-        "pushing derived image"
-    );
-
-    // 1. Base manifest + config, with the caller's base creds (resolved per-registry from the same
-    //    authfile as the push creds; identical to target_auth for the seed-and-mount mirror case).
-    let same_registry = base.registry() == target.registry();
-    let (manifest, _digest, config_json) = with_retry(
-        &format!("pulling base manifest/config for {base_ref}"),
-        &RETRY_DELAYS,
-        || async {
-            client
-                .pull_manifest_and_config(&base, base_auth)
-                .await
-                .map_err(anyhow::Error::from)
-        },
-    )
-    .await?;
-
-    // 2. Match the base layers' media type so the image stays internally consistent.
-    let layer_media = manifest
-        .layers
-        .last()
-        .map(|l| l.media_type.clone())
-        .unwrap_or_else(|| "application/vnd.oci.image.layer.v1.tar+gzip".to_string());
-
-    // Auth the target for push (the low-level blob/manifest calls use the stored token), and the base for
-    // pull when we have to stream across registries.
-    with_retry(
-        "authenticating to the target registry for push",
-        &RETRY_DELAYS,
-        || async {
-            client
-                .auth(&target, target_auth, RegistryOperation::Push)
-                .await
-                .map_err(anyhow::Error::from)
-        },
-    )
-    .await?;
-    if !same_registry {
-        with_retry(
-            "authenticating to the base registry for pull",
-            &RETRY_DELAYS,
-            || async {
-                client
-                    .auth(&base, base_auth, RegistryOperation::Pull)
-                    .await
-                    .map_err(anyhow::Error::from)
-            },
-        )
-        .await?;
-    }
-
-    // 3. Get the base layer blobs into the target repo: server-side MOUNT when registries match (no
-    //    transfer), else stream pull->push (low memory). Registries dedup by digest, so re-runs skip
-    //    them, which also makes retrying a whole cross-registry copy safe (a half-pushed blob is
-    //    simply re-uploaded).
-    for l in &manifest.layers {
-        if same_registry {
-            with_retry(
-                &format!("mounting base layer {}", l.digest),
-                &RETRY_DELAYS,
-                || async {
-                    client
-                        .mount_blob(&target, &base, &l.digest)
-                        .await
-                        .map_err(anyhow::Error::from)
-                },
-            )
-            .await?;
-        } else {
-            with_retry(
-                &format!("copying base layer {} to the target repo", l.digest),
-                &RETRY_DELAYS,
-                || async {
-                    let sized = client
-                        .pull_blob_stream(&base, l)
-                        .await
-                        .context("streaming from the base repo")?;
-                    // SizedStream yields io::Error; push_blob_stream wants the oci error, so map it across.
-                    let stream = sized
-                        .stream
-                        .map_err(|e| OciDistributionError::GenericError(Some(e.to_string())));
-                    client
-                        .push_blob_stream(&target, stream, &l.digest, u64::try_from(l.size).ok())
-                        .await
-                        .context("pushing to the target repo")?;
-                    Ok(())
-                },
-            )
-            .await?;
-        }
-    }
-
-    // 4. Push the overlay blob + the rewritten config blob.
-    let (config_bytes, config_digest, config_size) =
-        rewrite_config(&config_json, &layer.diff_id, comment)?;
-    let config_media = manifest.config.media_type.clone();
-    with_retry("pushing the overlay layer blob", &RETRY_DELAYS, || async {
-        client
-            .push_blob(&target, layer.gzip.clone(), &layer.blob_digest)
-            .await
-            .map_err(anyhow::Error::from)
-    })
-    .await?;
-    with_retry(
-        "pushing the rewritten config blob",
-        &RETRY_DELAYS,
-        || async {
-            client
-                .push_blob(&target, config_bytes.clone(), &config_digest)
-                .await
-                .map_err(anyhow::Error::from)
-        },
-    )
-    .await?;
-
-    // 5. Assemble + push the new manifest: base layers + the overlay, pointing at the rewritten config.
-    let mut new_manifest: OciImageManifest = manifest.clone();
-    new_manifest.config = OciDescriptor {
-        media_type: config_media,
-        digest: config_digest,
-        size: config_size,
-        ..Default::default()
-    };
-    new_manifest.layers.push(OciDescriptor {
-        media_type: layer_media,
-        digest: layer.blob_digest.clone(),
-        size: layer.size,
-        ..Default::default()
-    });
-    let to_push = OciManifest::Image(new_manifest);
-    let pushed = with_retry("pushing the derived manifest", &RETRY_DELAYS, || async {
-        client
-            .push_manifest(&target, &to_push)
-            .await
-            .map_err(anyhow::Error::from)
-    })
-    .await?;
-
-    // push_manifest returns the manifest URL (…/manifests/sha256:…); pull the digest out for a clean ref.
-    let digest = pushed
-        .rsplit_once("sha256:")
-        .map(|(_, hex)| format!("sha256:{hex}"))
-        .unwrap_or(pushed);
-    let pinned = format!("{}/{}@{}", target.registry(), target.repository(), digest);
-    tracing::info!(pinned, "derived image pushed");
-    Ok(pinned)
-}
-
-/// The base image's own environment (`config.Env`, each `K=V`), so a captured command runs under the
-/// image's PATH / VIRTUAL_ENV / etc. rather than an empty chroot environment. Empty when the image
-/// declares none.
-pub(crate) async fn image_env(
-    base_ref: &str,
-    auth: &RegistryAuth,
-) -> Result<Vec<(String, String)>> {
-    let reference: Reference = base_ref
-        .parse()
-        .with_context(|| format!("parsing base ref {base_ref}"))?;
-    let client = amd64_client();
-    let (_manifest, _digest, config_json) = with_retry(
-        &format!("pulling base config for {base_ref}"),
-        &RETRY_DELAYS,
-        || async {
-            client
-                .pull_manifest_and_config(&reference, auth)
-                .await
-                .map_err(anyhow::Error::from)
-        },
-    )
-    .await?;
-    let cfg: serde_json::Value =
-        serde_json::from_str(&config_json).context("parsing base image config")?;
-    let mut env = Vec::new();
-    if let Some(list) = cfg.pointer("/config/Env").and_then(|v| v.as_array()) {
-        for item in list {
-            if let Some(s) = item.as_str()
-                && let Some((k, v)) = s.split_once('=')
-            {
-                env.push((k.to_string(), v.to_string()));
-            }
-        }
-    }
-    Ok(env)
-}
-
-/// The linux/amd64 manifest digest of `base_ref` (`sha256:…`), resolving a manifest list to its amd64
-/// entry. Cheap (one manifest fetch, no blobs), so it's the cache key a rootfs unpack is stored under.
-pub(crate) async fn resolve_platform_digest(base_ref: &str, auth: &RegistryAuth) -> Result<String> {
-    let reference: Reference = base_ref
-        .parse()
-        .with_context(|| format!("parsing base ref {base_ref}"))?;
-    let client = amd64_client();
-    let (_manifest, digest) = with_retry(
-        &format!("resolving the amd64 manifest digest for {base_ref}"),
-        &RETRY_DELAYS,
-        || async {
-            client
-                .pull_manifest(&reference, auth)
-                .await
-                .map_err(anyhow::Error::from)
-        },
-    )
-    .await?;
-    Ok(digest)
-}
-
-/// Unpack `base_ref`'s linux/amd64 layers into `dest`, stacking them lowest-to-highest and honoring the
-/// OCI whiteouts between them, so `dest` ends up as the image's flattened root filesystem. Each layer
-/// blob is streamed to a scratch file (never held whole in RAM) then applied. `dest` is created if
-/// absent; the caller keys it by [`resolve_platform_digest`] and marks completion.
-pub(crate) async fn unpack_rootfs(base_ref: &str, dest: &Path, auth: &RegistryAuth) -> Result<()> {
-    let reference: Reference = base_ref
-        .parse()
-        .with_context(|| format!("parsing base ref {base_ref}"))?;
-    let client = amd64_client();
-    let (manifest, _digest, _config) = with_retry(
-        &format!("pulling base manifest for {base_ref}"),
-        &RETRY_DELAYS,
-        || async {
-            client
-                .pull_manifest_and_config(&reference, auth)
-                .await
-                .map_err(anyhow::Error::from)
-        },
-    )
-    .await?;
-    std::fs::create_dir_all(dest).with_context(|| format!("creating rootfs dir {dest:?}"))?;
-
-    for (i, l) in manifest.layers.iter().enumerate() {
-        tracing::info!(
-            layer = i + 1,
-            of = manifest.layers.len(),
-            digest = l.digest,
-            bytes = l.size,
-            "unpacking base layer"
-        );
-        let scratch =
-            std::env::temp_dir().join(format!("forge-rootfs-{}-{}.tar.gz", std::process::id(), i));
-        with_retry(
-            &format!(
-                "downloading base layer {} ({}/{})",
-                l.digest,
-                i + 1,
-                manifest.layers.len()
-            ),
-            &RETRY_DELAYS,
-            || async {
-                let sized = client
-                    .pull_blob_stream(&reference, l)
-                    .await
-                    .context("opening the base layer blob stream")?;
-                let mut file = tokio::fs::File::create(&scratch)
-                    .await
-                    .with_context(|| format!("creating scratch {scratch:?}"))?;
-                let mut stream = std::pin::pin!(sized.stream);
-                while let Some(chunk) =
-                    stream.try_next().await.context("streaming a layer chunk")?
-                {
-                    file.write_all(&chunk)
-                        .await
-                        .context("writing a layer chunk")?;
-                }
-                file.flush().await.context("flushing the scratch layer")?;
-                Ok(())
-            },
-        )
-        .await?;
-
-        let f = std::fs::File::open(&scratch)
-            .with_context(|| format!("opening scratch {scratch:?}"))?;
-        let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(f));
-        crate::layer::apply_layer_reader(gz, dest)
-            .with_context(|| format!("applying base layer {}", l.digest))?;
-        let _ = std::fs::remove_file(&scratch);
-    }
-    Ok(())
-}
-
 // The retry stubs below fail on purpose; a fake failure carries no error contract.
 #[cfg(test)]
 #[allow(clippy::disallowed_macros)]
 mod tests {
     use crate::oci::*;
-    use std::io::Read;
 
     #[test]
     fn only_listed_registries_use_plain_http() {
@@ -661,58 +250,6 @@ mod tests {
                 "kind-registry:5000".to_string()
             ])
         );
-    }
-
-    #[test]
-    fn overlay_layer_contains_the_file_and_is_deterministic() {
-        let files = vec![OverlayFile {
-            path: "usr/local/lib/python3.12/dist-packages/app/metrics.py".into(),
-            contents: b"# edited by the agent\n".to_vec(),
-        }];
-        let a = build_overlay_layer(&files).unwrap();
-        let b = build_overlay_layer(&files).unwrap();
-        // Deterministic (mtime zeroed): same edits => same blob digest.
-        assert_eq!(a.blob_digest, b.blob_digest);
-        assert!(a.blob_digest.starts_with("sha256:"));
-        // The compressed-blob digest and the uncompressed diff_id are necessarily different values.
-        assert_ne!(a.blob_digest, a.diff_id);
-        assert!(a.diff_id.starts_with("sha256:"));
-        assert_eq!(a.size as usize, a.gzip.len());
-
-        // The gzip really untars to the file at its in-image path with the right bytes.
-        let dec = flate2::read::GzDecoder::new(a.gzip.as_slice());
-        let mut ar = tar::Archive::new(dec);
-        let mut found = None;
-        for entry in ar.entries().unwrap() {
-            let mut entry = entry.unwrap();
-            let path = entry.path().unwrap().to_string_lossy().into_owned();
-            if path == "usr/local/lib/python3.12/dist-packages/app/metrics.py" {
-                let mut s = String::new();
-                entry.read_to_string(&mut s).unwrap();
-                found = Some(s);
-            }
-        }
-        assert_eq!(found.as_deref(), Some("# edited by the agent\n"));
-    }
-
-    #[test]
-    fn rewrite_config_appends_the_diff_id_and_a_history_entry() {
-        let base = r#"{"architecture":"amd64","os":"linux",
-            "rootfs":{"type":"layers","diff_ids":["sha256:aaa","sha256:bbb"]},
-            "history":[{"created_by":"base layer"}]}"#;
-        let (bytes, digest, size) = rewrite_config(base, "sha256:ccc", "test").unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let diffs = v["rootfs"]["diff_ids"].as_array().unwrap();
-        assert_eq!(diffs.len(), 3);
-        assert_eq!(diffs[2], "sha256:ccc");
-        assert_eq!(v["history"].as_array().unwrap().len(), 2);
-        assert!(digest.starts_with("sha256:"));
-        assert_eq!(size as usize, bytes.len());
-    }
-
-    #[test]
-    fn rewrite_config_errors_on_a_config_without_diff_ids() {
-        assert!(rewrite_config(r#"{"rootfs":{"type":"layers"}}"#, "sha256:x", "c").is_err());
     }
 
     #[test]
@@ -839,15 +376,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(err.to_string().contains("after 3 attempts"), "{err:#}");
-    }
-
-    #[test]
-    fn tag_of_parses_per_spec() {
-        assert_eq!(tag_of("quay.io/acme/candidate:abc"), "abc");
-        // A digest ref carries no tag -> latest; a bare repo -> latest.
-        let pinned = format!("quay.io/acme/candidate@sha256:{}", "a".repeat(64));
-        assert_eq!(tag_of(&pinned), "latest");
-        assert_eq!(tag_of("quay.io/acme/candidate"), "latest");
     }
 
     #[test]

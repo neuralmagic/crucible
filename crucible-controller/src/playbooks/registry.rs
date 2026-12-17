@@ -30,9 +30,6 @@ use std::path::{Component, Path, PathBuf};
 /// Upper bound on a registry id. It rides a launch key and a pod label hint, so it stays short.
 const ID_MAX_LEN: usize = 64;
 
-/// The manifest table name a registered pack must declare its graph in.
-const PLAYBOOK_WORKFLOW_TYPE: &str = "playbook";
-
 /// Why a registration was refused. The API maps [`Invalid`](RegisterError::Invalid) and
 /// [`Compile`](RegisterError::Compile) to 422 (the caller's pack or arguments), [`Fetch`] to 502
 /// (the git remote), [`Conflict`](RegisterError::Conflict) to 409, and anything else to 500.
@@ -495,7 +492,7 @@ pub(crate) fn enumerate_candidates(checkout: &Path) -> Vec<ImportCandidate> {
         if found.len() >= CANDIDATE_MAX {
             break;
         }
-        if let Ok(source) = workflow_source(&dir, None)
+        if let Ok(source) = workflow_source(&dir, None).map(|workflow| workflow.path)
             && let Ok(rel) = source.strip_prefix(&dir)
         {
             let path = dir
@@ -581,35 +578,13 @@ struct ManifestWorkflow {
 
 #[derive(Debug, Deserialize)]
 struct WorkflowTable {
-    #[serde(rename = "type")]
-    workflow_type: Option<String>,
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "crucible::plan::workflow::playbook_only"
+    )]
+    _declared_type: (),
     file: Option<String>,
-}
-
-/// The workflow family accepted at a pack boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PackWorkflowKind {
-    Playbook,
-    #[cfg(feature = "autoresearch")]
-    Autoresearch,
-}
-
-impl PackWorkflowKind {
-    fn declared_type(self) -> &'static str {
-        match self {
-            Self::Playbook => PLAYBOOK_WORKFLOW_TYPE,
-            #[cfg(feature = "autoresearch")]
-            Self::Autoresearch => "autoresearch",
-        }
-    }
-}
-
-/// The workflow source a registered pack declares, resolved against the pack root.
-pub(crate) fn workflow_source(
-    pack: &Path,
-    variant: Option<&VariantName>,
-) -> Result<PathBuf, RegisterError> {
-    workflow_source_for(pack, PackWorkflowKind::Playbook, variant).map(|source| source.path)
 }
 
 pub(crate) struct WorkflowSource {
@@ -617,10 +592,9 @@ pub(crate) struct WorkflowSource {
     pub edition: crucible::manifest::edition::Edition,
 }
 
-/// Resolve the workflow source while keeping the accepted family explicit at non-registry doors.
-pub(crate) fn workflow_source_for(
+/// The workflow source a registered pack declares, resolved against the pack root.
+pub(crate) fn workflow_source(
     pack: &Path,
-    kind: PackWorkflowKind,
     variant: Option<&VariantName>,
 ) -> Result<WorkflowSource, RegisterError> {
     let text = crate::playbooks::packs::manifest_text(pack, variant)
@@ -630,14 +604,6 @@ pub(crate) fn workflow_source_for(
     let workflow = parsed.workflow.ok_or_else(|| {
         RegisterError::Invalid("the pack declares no [workflow] table".to_string())
     })?;
-    let declared_type = workflow.workflow_type.as_deref().unwrap_or_default();
-    let expected = kind.declared_type();
-    if declared_type != expected {
-        return Err(RegisterError::Invalid(format!(
-            "this operation takes [workflow] type = \"{expected}\" packs; \
-             this one declares {declared_type:?}"
-        )));
-    }
     let file = workflow.file.filter(|f| !f.is_empty()).ok_or_else(|| {
         RegisterError::Invalid(
             "the pack's [workflow] declares no `file`, so it has no source to extract params from"
@@ -667,7 +633,7 @@ fn extract_params_schema(
     pack: &Path,
     variant: Option<&VariantName>,
 ) -> Result<(serde_json::Value, String), RegisterError> {
-    let workflow = workflow_source_for(pack, PackWorkflowKind::Playbook, variant)?;
+    let workflow = workflow_source(pack, variant)?;
     let source = workflow.path;
     let text = std::fs::read_to_string(&source)
         .with_context(|| format!("reading {}", source.display()))
@@ -695,8 +661,7 @@ pub(crate) fn compiled_plan(
     params: &std::collections::BTreeMap<String, String>,
     variant: Option<&VariantName>,
 ) -> Result<crucible::plan::ir::ValidPlan, String> {
-    let workflow = workflow_source_for(root, PackWorkflowKind::Playbook, variant)
-        .map_err(|e| e.to_string())?;
+    let workflow = workflow_source(root, variant).map_err(|e| e.to_string())?;
     let source = workflow.path;
     let context = crucible::plan::starlark::CompileRoot {
         directory: root,
@@ -2711,7 +2676,7 @@ workflow(type = "playbook", tasks = [seed, options])
             (
                 "wrong-type",
                 "[workflow]\ntype = \"autoresearch\"\nfile = \"workflow.star\"\n",
-                "takes [workflow] type = \"playbook\"",
+                "workflow type \"autoresearch\" is gone",
             ),
         ] {
             let case = dir.path().join(name);

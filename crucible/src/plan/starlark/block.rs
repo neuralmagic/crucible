@@ -15,9 +15,6 @@ use crate::plan::starlark::state::{
 use crate::plan::starlark::values::{Selection, Subject, WhenSpec, resolve_output};
 use crate::plan::starlark::when::field_predicate;
 
-#[cfg(test)]
-pub(crate) use crate::plan::starlark::state::PLAYBOOK_FUNCTIONS;
-
 pub(crate) fn block_kind(named: &mut BTreeMap<String, Value>) -> Result<(TaskName, TaskKind)> {
     let known = known_kwargs("block");
     if let Some(unknown) = named.keys().find(|key| !known.contains(&key.as_str())) {
@@ -677,24 +674,6 @@ workflow(type = "playbook", tasks = [block(name = "b", tasks = [inner, embedded,
             dropped.contains("\"lost\"") && !dropped.contains("\"x\""),
             "{dropped}"
         );
-
-        for lane in ["custom", "autoresearch"] {
-            assert_refused(
-                &format!(
-                    "x = command(name = \"x\", run = \"true\")\nworkflow(type = \"{lane}\", tasks = [block(name = \"b\", tasks = [x])])\n"
-                ),
-                "",
-                "block",
-            );
-            assert!(
-                crate::plan::starlark::dsl_functions(
-                    crate::plan::workflow::WorkflowType::parse(lane).expect("lane")
-                )
-                .iter()
-                .all(|name| !crate::plan::starlark::block::PLAYBOOK_FUNCTIONS.contains(name)),
-                "{lane}"
-            );
-        }
     }
     #[test]
     fn a_block_exports_typed_fields_from_multiple_body_tasks() {

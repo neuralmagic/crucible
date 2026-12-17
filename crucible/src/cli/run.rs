@@ -3,9 +3,8 @@
 
 use crate::cli::check;
 use crate::cli::init;
-use crate::cli::{Cli, Cmd, FlowArgs};
+use crate::cli::{Cli, Cmd};
 use crate::deploy;
-use crate::flow;
 use crate::manifest;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -21,11 +20,7 @@ pub(crate) enum RunError {
     PlaybookNeedsBudget,
     #[error("--rex-port requires --mux rex, got --mux {mux}")]
     RexPortRequiresRexMux { mux: &'static str },
-    #[cfg(not(feature = "autoresearch"))]
-    #[error(
-        "this crucible was built without the scored loop; rebuild with `--features autoresearch`, \
-         or run a playbook with `crucible plan run`"
-    )]
+    #[error("crucible runs playbooks; run one with `crucible plan run`")]
     ScoredLoopNotBuilt,
 }
 
@@ -77,36 +72,6 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         std::process::exit(1);
     }
 
-    #[cfg(feature = "autoresearch")]
-    if let Some(Cmd::Scope(args)) = cli.command {
-        // The engine runtime a `--propose` openshell turn runs on; held for the duration of
-        // `scope::run`.
-        let engine = crate::agent::engine::EngineCtx::new()?;
-        return crate::scope::run(args, engine.handle());
-    }
-
-    #[cfg(feature = "autoresearch")]
-    if let Some(Cmd::WatchPr {
-        pr,
-        control_addr,
-        reseed,
-        bot_user,
-        allow_user,
-        poll_secs,
-        once,
-    }) = cli.command
-    {
-        return crate::cli::scored::watch_pr(
-            &pr,
-            control_addr,
-            reseed,
-            bot_user,
-            allow_user,
-            poll_secs,
-            once,
-        );
-    }
-
     if let Some(Cmd::OpenshellGateway) = cli.command {
         return crate::openshell::gateway::serve();
     }
@@ -120,37 +85,10 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
     if let Some(Cmd::Build(args)) = cli.command {
         return crate::cli::build::run(args);
     }
-    // Pure file-to-file fold: no engine runtime, no workspace.
-    if let Some(Cmd::Flow(args)) = &cli.command {
-        return flow_cmd(args);
-    }
     if let Some(Cmd::Fetch { uri, out }) = &cli.command {
         // The engine runtime the S3 GetObject block_ons on (for `object_store::fetch_object`).
         let engine = crate::agent::engine::EngineCtx::new()?;
         return crate::object_store::fetch_object(uri, out, &engine.handle());
-    }
-
-    // One code-grounded ranking turn over an existing checkout. A cheap, checkout-backed agent turn
-    // that gates scope spend by confirming an API-tier verdict. Prints verdict JSON. The controller
-    // shells this from its escalation arm.
-    #[cfg(feature = "autoresearch")]
-    if let Some(Cmd::LoopStates { format }) = &cli.command {
-        print!(
-            "{}",
-            match format {
-                crate::cli::StatesFormat::Markdown => crate::runloop::machine::markdown(),
-                crate::cli::StatesFormat::Mermaid => crate::runloop::machine::mermaid(),
-                crate::cli::StatesFormat::Dot => crate::runloop::machine::dot(),
-            }
-        );
-        return Ok(());
-    }
-
-    #[cfg(feature = "autoresearch")]
-    if let Some(Cmd::RankGrounded(args)) = cli.command {
-        // The engine runtime an openshell grounded turn runs on.
-        let engine = crate::agent::engine::EngineCtx::new()?;
-        return crate::scope::rank_grounded::run(args, engine.handle());
     }
 
     if let Some(Cmd::Deps {
@@ -329,50 +267,9 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
     }
 
     if let Some(Cmd::Deploy { action }) = cli.command {
-        // The WorkPod turn renderer has no manifest/controller shape, so it dispatches before the
-        // render/apply split below.
-        if let crate::cli::DeployAction::RenderTurn(a) = action {
-            let kind = deploy::TurnKind::parse_cli(&a.turn_kind)?;
-            let goal_text = a
-                .goal_file
-                .as_ref()
-                .map(|f| {
-                    std::fs::read_to_string(f)
-                        .with_context(|| format!("reading --goal-file {}", f.display()))
-                })
-                .transpose()?;
-            return deploy::render_turn_cmd(
-                &a.profile,
-                &deploy::TurnOpts {
-                    kind,
-                    name: a.name,
-                    issue: a.issue,
-                    goal_text,
-                    repo_url: a.repo_url,
-                    repo_ref: a.repo_ref,
-                    sandbox_image: a.sandbox_image,
-                    max_cost: a.max_cost,
-                    digests: (!a.no_pin).then(|| {
-                        Arc::new(deploy::RegistryDigests) as Arc<dyn deploy::DigestResolver>
-                    }),
-                    tier: a.tier,
-                    gaming_refine_rounds: a.gaming_refine_rounds,
-                    skip_gaming_review: a.skip_gaming_review,
-                    authoritative: a.authoritative,
-                    harness: a.harness,
-                    model: a.model,
-                    pack_path: a
-                        .pack_path
-                        .as_deref()
-                        .map(deploy::PackPath::parse)
-                        .transpose()?,
-                },
-            );
-        }
         let (args, apply) = match action {
             crate::cli::DeployAction::Render(a) => (a, false),
             crate::cli::DeployAction::Apply(a) => (a, true),
-            crate::cli::DeployAction::RenderTurn(_) => unreachable!("handled above"),
         };
         let pack = args.pack.then(|| {
             // A hand render names the run and its CM after the pack dir; the controller passes
@@ -465,57 +362,10 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         };
     }
 
-    // One run path: a `crucible.toml` manifest builds the World + Judge and anchors every path.
-    // The engine runtime is created here, once, and its handle rides the run's Args to every async
-    // call site (the openshell turns, the swept S3 publish calls). Held to the end of the process
-    // (the loop exits via `process::exit`), so the runtime stays alive under the loop.
-    #[cfg(feature = "autoresearch")]
-    {
-        let engine = crate::agent::engine::EngineCtx::new()?;
-        let mut run = cli.run;
-        run.engine = Some(engine.handle());
-        crate::cli::scored::run_from_manifest(run)
-    }
-    #[cfg(not(feature = "autoresearch"))]
     {
         let _ = cli.run;
         Err(RunError::ScoredLoopNotBuilt.into())
     }
-}
-
-/// `crucible flow`: gather the inputs (the session log, the span export from a file or Datadog),
-/// render, and write `--out`.
-fn flow_cmd(args: &FlowArgs) -> Result<()> {
-    let session_log = std::fs::read_to_string(&args.session)
-        .with_context(|| format!("reading {}", args.session.display()))?;
-    // clap rejects --spans + --dd-trace together, so at most one arm produces spans.
-    let spans_json = match (&args.spans, &args.dd_trace) {
-        (Some(p), _) => {
-            Some(std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)
-        }
-        (None, Some(trace_id)) => Some(crate::report::flow_dd::fetch_trace_spans(
-            trace_id,
-            &args.dd_window,
-        )?),
-        (None, None) => None,
-    };
-    let ext = args
-        .out
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
-    let format = flow::FlowFormat::from_extension(ext)?;
-    let rendered = flow::render(
-        &flow::FlowInput {
-            session_log,
-            spans_json,
-        },
-        format,
-    )?;
-    std::fs::write(&args.out, rendered)
-        .with_context(|| format!("writing {}", args.out.display()))?;
-    println!("[crucible flow] wrote {}", args.out.display());
-    Ok(())
 }
 
 /// Fold `--playbook`'s flags into the renderer's launch knobs. clap enforces the flag

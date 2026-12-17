@@ -4,12 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   $api,
   fetchArtifact,
-  fetchArtifactOrNull,
-  fetchFlowEnriched,
   fetchRunFile,
   fetchRunFileBlob,
 } from '../api/client';
-import { flowEnrichedMessage, validTraceId } from './flowEnriched';
 import { MarkdownView } from './MarkdownView';
 import { flowThemeStyle, injectFlowTheme } from './flowTheme';
 import { AgentProviderTag } from './ProviderIcon';
@@ -29,14 +26,11 @@ import {
   cn,
   createDataColumnHelper,
   DataTable,
-  Delta,
   DetailHeader,
   Empty,
   Identifier,
   LoadingBlock,
   Mono,
-  PrLink,
-  Score,
   Section,
   SectionBody,
   SectionHeader,
@@ -52,19 +46,11 @@ import {
 import { CodeSurface } from '../editor/CodeSurface';
 import { AnsiText } from '../logs/AnsiText';
 import { LogView } from '../logs/LogView';
-import type { SpecItem, StatusTone } from '../ui';
+import type { SpecItem } from '../ui';
 import {
-  decisionTone,
   formatBytes,
   formatCost,
-  formatScore,
-  isBaseline,
-  parseUnifiedDiff,
   runCreatedFromId,
-  scoresImproveDownward,
-  type Candidate,
-  type DecisionTone,
-  type DiffFile,
   queuedLabel,
   transportLossLabel,
 } from './runReport';
@@ -75,7 +61,7 @@ import { RunTaskGraph, type RunGraph } from './RunTaskGraph';
 import { latestResults, toneOf } from './taskGraph';
 import { RunTaskGrid } from './RunTaskGrid';
 import { planOrder } from './runGrid';
-import { absoluteTime, relativeTime } from './journeyView';
+import { absoluteTime, relativeTime } from './time';
 import { detailPath, isLaunchKey, launchPath, launchVersion } from './launchView';
 import {
   downloadName,
@@ -95,13 +81,6 @@ import {
   type TextKind,
 } from './runFileView';
 
-const DECISION_TONE: Record<DecisionTone, StatusTone> = {
-  keep: 'green',
-  discard: 'red',
-  baseline: 'grey',
-  neutral: 'blue',
-};
-
 /// A personal target's name is an opaque secret id, so it is shown as what it is rather than as a
 /// cluster name a reader could go look up.
 function clusterLabel(cluster: string): string {
@@ -117,26 +96,12 @@ export function RunDetailPage() {
   const { pathname } = useLocation();
   const deepLinkedFile = parseRunFilePath(pathname)?.fileKey ?? null;
   const queryClient = useQueryClient();
-  // A playbook run has no scoring loop: no flow report, no iterations, no baseline. The whole
-  // score surface is off for it rather than rendered empty.
-  const isPlaybook = runId.startsWith('playbook_');
 
   const agentTools = useAgentTools() === true;
   const runDetail = $api.useQuery('get', '/api/runs/{run_id}', {
     params: { path: { run_id: runId } },
   });
-  const iterations = $api.useQuery(
-    'get',
-    '/api/runs/{run_id}/iterations',
-    { params: { path: { run_id: runId } } },
-    { enabled: !isPlaybook },
-  );
-  // Same key FlowSection uses, so this costs no extra fetch. The score curve and iterations
-  // table only render when the run has no flow report — the report subsumes both (all that's
-  // lost is inline diff hunks, still served at artifacts/diffs/iter-N.patch).
   const isLiveRun = runDetail.data?.run.status === 'running';
-  const flowProbe = useFlowArtifact(runId, runDetail.data !== undefined && !isLiveRun && !isPlaybook);
-  const flowAbsent = isLiveRun || flowProbe.isError || flowProbe.data === null;
   const launchKeyOfRun = runDetail.data?.run.issue_key ?? '';
   const launch = $api.useQuery(
     'get',
@@ -159,8 +124,7 @@ export function RunDetailPage() {
             typeof key[1] === 'string' &&
             (key[1] === '/api/runs' ||
               key[1] === '/api/runs/{run_id}' ||
-              key[1] === '/api/runs/{run_id}/graph' ||
-              key[1] === '/api/runs/{run_id}/iterations')
+              key[1] === '/api/runs/{run_id}/graph')
           );
         },
       });
@@ -182,37 +146,9 @@ export function RunDetailPage() {
   }
 
   const { run } = runDetail.data;
-  const candidates = iterations.data ?? [];
-  const prUrls = uniquePrUrls(candidates);
   const created = runCreatedFromId(runId);
-  const baseline = baselineScore(candidates);
-  const lowerIsBetter = improvesDownward(candidates, run.best_score);
-  const kept = candidates.filter((c) => !isBaseline(c) && decisionTone(c.decision) === 'keep').length;
-  const measured = candidates.filter((c) => !isBaseline(c)).length;
-
-  const vsBaseline = percentChange(run.best_score, baseline);
-  const improved = vsBaseline === null ? null : lowerIsBetter ? vsBaseline < 0 : vsBaseline > 0;
-
   const cost = run.cost_usd ?? launch?.cost_usd ?? null;
-  const specs: SpecItem[] = isPlaybook
-    ? cost !== null && cost > 0
-      ? [{ label: 'Cost', value: formatCost(cost) }]
-      : []
-    : [
-        {
-          label: 'Best score',
-          value: formatScore(run.best_score),
-          tone: improved === null ? 'default' : improved ? 'win' : 'bad',
-        },
-        {
-          label: 'vs baseline',
-          value:
-            vsBaseline === null ? '—' : `${vsBaseline > 0 ? '+' : ''}${vsBaseline.toFixed(1)}%`,
-          tone: improved === null ? 'default' : improved ? 'win' : 'bad',
-        },
-        { label: 'Cost', value: formatCost(run.cost_usd) },
-        { label: 'Kept', value: String(kept), note: `/ ${measured}` },
-      ];
+  const specs: SpecItem[] = cost !== null && cost > 0 ? [{ label: 'Cost', value: formatCost(cost) }] : [];
 
   return (
     <>
@@ -277,17 +213,6 @@ export function RunDetailPage() {
         aside={specs.length > 0 ? <Spec items={specs} /> : undefined}
       />
 
-      {prUrls.length > 0 && (
-        <Section>
-          <SectionHeader title="Pull requests" note={`${prUrls.length} opened`} />
-          <SectionBody className="flex flex-wrap gap-3.5">
-            {prUrls.map((url) => (
-              <PrLink key={url} url={url} />
-            ))}
-          </SectionBody>
-        </Section>
-      )}
-
       {agentTools ? <RunAgentTools tools={runDetail.data?.agent_tools ?? []} /> : null}
 
       {isLiveRun && (
@@ -303,708 +228,12 @@ export function RunDetailPage() {
 
       <RunTaskGrid runId={runId} />
 
-      {!isPlaybook && !isLiveRun && <FlowSection runId={runId} />}
-
-      {!isPlaybook && flowAbsent && (
-        <ScoreSection
-          candidates={candidates}
-          pending={iterations.isPending}
-          lowerIsBetter={lowerIsBetter}
-        />
-      )}
-
-      {!isPlaybook && flowAbsent && (
-        <Section>
-          <SectionHeader title="Iterations" note={`${measured} measured, ${kept} kept`} />
-          <IterationsTable
-            runId={runId}
-            candidates={candidates}
-            pending={iterations.isPending}
-            baseline={baseline}
-            best={run.best_score ?? null}
-            lowerIsBetter={lowerIsBetter}
-          />
-        </Section>
-      )}
-
       <FilesPanel runId={runId} launchKey={launchKey} fileKey={deepLinkedFile} />
 
       <div className="grid grid-cols-2 max-wide:grid-cols-1">
         <CostSection runId={runId} runCost={run.cost_usd} />
         <ArtifactsPanel runId={runId} />
       </div>
-    </>
-  );
-}
-
-function uniquePrUrls(candidates: Candidate[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const c of candidates) {
-    if (c.pr_url && !seen.has(c.pr_url)) {
-      seen.add(c.pr_url);
-      out.push(c.pr_url);
-    }
-  }
-  return out;
-}
-
-function baselineScore(candidates: Candidate[]): number | null {
-  for (const c of candidates) {
-    if (isBaseline(c) && c.score !== null && c.score !== undefined) return c.score;
-  }
-  return null;
-}
-
-function percentChange(value: number | null | undefined, base: number | null): number | null {
-  if (value === null || value === undefined || base === null || base === 0) return null;
-  return ((value - base) / base) * 100;
-}
-
-/// Which way the gate's metric points: whichever end of the measured band `best_score` sits at is
-/// the improving direction. Defaults to lower-is-better.
-function improvesDownward(candidates: Candidate[], best: number | null | undefined): boolean {
-  const scores: number[] = [];
-  for (const c of candidates) {
-    if (c.score !== null && c.score !== undefined) scores.push(c.score);
-  }
-  return scoresImproveDownward(scores, best);
-}
-
-// --- flow report -------------------------------------------------------------
-
-// No retries: each request shells `crucible fetch` server-side, and for runs published before
-// the flow report existed the answer never changes.
-function useFlowArtifact(runId: string, enabled: boolean) {
-  return useQuery({
-    queryKey: ['artifact', runId, 'flow.html'],
-    queryFn: () => fetchArtifactOrNull(runId, 'flow.html'),
-    staleTime: Infinity,
-    retry: false,
-    enabled,
-  });
-}
-
-// The engine publishes a self-contained flow.html (time-proportional swimlane of the run) next to
-// summary.json on keep. It renders in a sandboxed iframe: srcDoc + sandbox keep it opaque-origin,
-// so its inline scripts run without access to controller cookies or the API. Runs published before
-// the flow report existed have no flow.html; that is a normal state, not an error.
-function FlowSection({ runId }: { runId: string }) {
-  const flow = useFlowArtifact(runId, true);
-
-  // Span enrichment: the trace id is user-supplied (it isn't recorded at ingest yet), and both
-  // inputs are immutable, so a fetched render never goes stale.
-  const [traceDraft, setTraceDraft] = useState('');
-  const [traceId, setTraceId] = useState<string | null>(null);
-  const enriched = useQuery({
-    queryKey: ['flow-enriched', runId, traceId],
-    queryFn: () => fetchFlowEnriched(runId, traceId ?? ''),
-    staleTime: Infinity,
-    retry: false,
-    enabled: traceId !== null,
-  });
-  const theme = useAppTheme();
-  const brand = useAppBrand();
-
-  if (flow.isPending) {
-    return (
-      <Section>
-        <SectionHeader title="Flow" />
-        <SectionBody>
-          <Spinner label="Loading flow" />
-        </SectionBody>
-      </Section>
-    );
-  }
-  // A missing S3 object surfaces as 502, not 404: the proxy can't tell NoSuchKey from a transport
-  // error without parsing `crucible fetch` stderr (artifacts.rs declines to). Old runs are the
-  // common case, so any failure degrades to the same quiet message; the controller logs the
-  // fetch failure server-side.
-  if (flow.isError || flow.data === null) {
-    return (
-      <Section>
-        <SectionHeader title="Flow" />
-        <SectionBody>
-          <Mono tone="ink-3">No visual report for this run.</Mono>
-        </SectionBody>
-      </Section>
-    );
-  }
-  const enrichedData = traceId !== null ? enriched.data : undefined;
-  const enrichedHtml = enrichedData?.ok ? enrichedData.html : null;
-  const enrichedError =
-    enrichedData !== undefined && !enrichedData.ok
-      ? flowEnrichedMessage(enrichedData.status, enrichedData.error)
-      : enriched.isError
-        ? 'span fetch failed'
-        : null;
-  const openHref =
-    enrichedHtml !== null && traceId !== null
-      ? `/api/runs/${encodeURIComponent(runId)}/flow-enriched?trace_id=${encodeURIComponent(traceId)}`
-      : `/api/runs/${encodeURIComponent(runId)}/artifacts/flow.html`;
-  const submitTrace = () => {
-    const t = traceDraft.trim();
-    if (validTraceId(t)) setTraceId(t);
-  };
-  // Read the SPA's tokens now, after the toggle has repainted <html>.
-  const tokens = getComputedStyle(document.documentElement);
-  const themedHtml = injectFlowTheme(
-    enrichedHtml ?? flow.data,
-    flowThemeStyle(theme, (token) => tokens.getPropertyValue(token)),
-  );
-
-  return (
-    <Section>
-      <SectionHeader
-        title="Flow"
-        actions={
-          <a
-            className="font-mono text-label font-normal tracking-normal normal-case text-ink-3 hover:text-ink"
-            href={openHref}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            open in new tab
-          </a>
-        }
-      />
-      <SectionBody>
-        {/* Requires an engine with the flow subcommand and Datadog keys in the controller env. */}
-        <div className="mb-2 flex items-center gap-2">
-          <input
-            className="w-80 border border-rule-hard bg-paper px-2 py-1 font-mono text-data text-ink placeholder:text-ink-3"
-            aria-label="Datadog trace id"
-            placeholder="Datadog trace id"
-            value={traceDraft}
-            onChange={(ev) => {
-              setTraceDraft(ev.target.value);
-            }}
-            onKeyDown={(ev) => {
-              if (ev.key === 'Enter') submitTrace();
-            }}
-          />
-          <Button
-            variant="filled"
-            className="uppercase"
-            disabled={!validTraceId(traceDraft.trim())}
-            onClick={submitTrace}
-          >
-            Add timings
-          </Button>
-          {traceId !== null && (
-            <Button
-              className="uppercase"
-              onClick={() => {
-                setTraceId(null);
-                setTraceDraft('');
-              }}
-            >
-              Clear
-            </Button>
-          )}
-          {enrichedError !== null && <Mono tone="red">{enrichedError}</Mono>}
-        </div>
-        {/* First enrichment can take several seconds: session fetch + a paginated Datadog search. */}
-        {enriched.isFetching ? (
-          <Spinner label="Fetching spans" />
-        ) : (
-          <iframe
-            key={`${brand}-${theme}`}
-            className="h-[70vh] w-full border border-rule bg-surface"
-            title="run flow report"
-            sandbox="allow-scripts"
-            srcDoc={themedHtml}
-          />
-        )}
-      </SectionBody>
-    </Section>
-  );
-}
-
-// --- score chart -------------------------------------------------------------
-
-const CHART_W = 1000;
-const CHART_H = 260;
-const AXIS_L = 54;
-const AXIS_R = 18;
-const AXIS_T = 16;
-const AXIS_B = 30;
-const PLOT_W = CHART_W - AXIS_L - AXIS_R;
-const PLOT_H = CHART_H - AXIS_T - AXIS_B;
-const TICKS = 5;
-
-interface ChartMark {
-  x: number;
-  y: number;
-  iter: number;
-  score: number;
-  tone: DecisionTone;
-}
-
-interface RunChart {
-  marks: ChartMark[];
-  grid: { y: number; label: string }[];
-  trail: string;
-  baseline: { y: number; label: string } | null;
-  best: { x: number; y: number; label: string };
-  label: string;
-}
-
-/// Every measured candidate plotted with a bigger metric value higher, the baseline measurement
-/// seeding the band, and the trail walking best-so-far in the gate's improving direction.
-function buildRunChart(candidates: Candidate[], lowerIsBetter: boolean): RunChart | null {
-  const measured: { iter: number; score: number; tone: DecisionTone }[] = [];
-  for (const c of candidates) {
-    const score = c.score;
-    if (score === null || score === undefined) continue;
-    measured.push({
-      iter: c.iter ?? 0,
-      score,
-      tone: isBaseline(c) ? 'baseline' : decisionTone(c.decision),
-    });
-  }
-  if (measured.length === 0) return null;
-
-  const scores = measured.map((m) => m.score);
-  const rawLo = Math.min(...scores);
-  const rawHi = Math.max(...scores);
-  const pad = (rawHi - rawLo) * 0.12 || 1;
-  const lo = rawLo - pad;
-  const hi = rawHi + pad;
-  const span = hi - lo;
-  const digits = rawHi - rawLo < 10 ? 1 : 0;
-
-  const yOf = (v: number) => AXIS_T + ((hi - v) / span) * PLOT_H;
-  const xOf = (i: number) =>
-    measured.length === 1 ? AXIS_L + PLOT_W / 2 : AXIS_L + (i / (measured.length - 1)) * PLOT_W;
-
-  const marks: ChartMark[] = measured.map((m, i) => ({
-    x: xOf(i),
-    y: yOf(m.score),
-    iter: m.iter,
-    score: m.score,
-    tone: m.tone,
-  }));
-
-  let running = measured[0].score;
-  const trail = measured
-    .map((m, i) => {
-      running = lowerIsBetter ? Math.min(running, m.score) : Math.max(running, m.score);
-      return `${xOf(i).toFixed(2)},${yOf(running).toFixed(2)}`;
-    })
-    .join(' ');
-
-  const grid = Array.from({ length: TICKS }, (_, k) => {
-    const v = lo + ((hi - lo) * k) / (TICKS - 1);
-    return { y: yOf(v), label: v.toFixed(digits) };
-  });
-
-  const base = baselineScore(candidates);
-  const bestValue = lowerIsBetter ? rawLo : rawHi;
-
-  return {
-    marks,
-    grid,
-    trail,
-    baseline: base === null ? null : { y: yOf(base), label: `Baseline ${base.toFixed(digits)}` },
-    best: {
-      x: xOf(measured.length - 1),
-      y: yOf(bestValue),
-      label: `Best ${bestValue.toFixed(digits)}`,
-    },
-    label: `Score by iteration, ${measured[0].score.toFixed(digits)} to ${bestValue.toFixed(digits)} over ${measured.length} measurements`,
-  };
-}
-
-function ScoreSection({
-  candidates,
-  pending,
-  lowerIsBetter,
-}: {
-  candidates: Candidate[];
-  pending: boolean;
-  lowerIsBetter: boolean;
-}) {
-  const chart = pending ? null : buildRunChart(candidates, lowerIsBetter);
-  return (
-    <Section>
-      <SectionHeader
-        title="Score by iteration"
-        note={lowerIsBetter ? 'lower is better' : 'higher is better'}
-      />
-      {pending ? (
-        <SectionBody>
-          <Spinner label="Loading iterations" />
-        </SectionBody>
-      ) : chart === null ? (
-        <SectionBody>
-          <Mono tone="ink-3">No measured iterations to chart.</Mono>
-        </SectionBody>
-      ) : (
-        <>
-          <SectionBody padded={false} className="px-4.5 pt-3.5 pb-1">
-            <ScoreChart chart={chart} />
-          </SectionBody>
-          <div className="flex gap-4.5 bg-surface px-4.5 pb-3 font-mono text-label uppercase tracking-label text-ink-3">
-            <span className="flex items-center gap-1.5">
-              <span className="size-2 bg-green" />
-              kept
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="size-2 border-[1.25px] border-red bg-surface" />
-              dropped
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="size-2 bg-ink-3" />
-              baseline
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-0.5 w-3.5 bg-green" />
-              best so far
-            </span>
-          </div>
-        </>
-      )}
-    </Section>
-  );
-}
-
-const MARK_CLASS: Record<DecisionTone, string> = {
-  keep: 'fill-green',
-  discard: 'fill-surface stroke-red',
-  baseline: 'fill-ink-3',
-  neutral: 'fill-ink-2',
-};
-
-function ScoreChart({ chart }: { chart: RunChart }) {
-  return (
-    <svg
-      viewBox={`0 0 ${CHART_W} ${CHART_H}`}
-      preserveAspectRatio="none"
-      className="block h-[260px] w-full"
-      role="img"
-      aria-label={chart.label}
-    >
-      <rect
-        x={AXIS_L}
-        y={AXIS_T}
-        width={PLOT_W}
-        height={PLOT_H}
-        className="fill-none stroke-rule-hard"
-        strokeWidth={1}
-      />
-      {chart.grid.map((tick) => (
-        <line
-          key={tick.label}
-          x1={AXIS_L}
-          y1={tick.y}
-          x2={AXIS_L + PLOT_W}
-          y2={tick.y}
-          className="stroke-rule"
-          strokeWidth={1}
-        />
-      ))}
-      {chart.baseline !== null && (
-        <>
-          <line
-            x1={AXIS_L}
-            y1={chart.baseline.y}
-            x2={AXIS_L + PLOT_W}
-            y2={chart.baseline.y}
-            className="stroke-ink-3"
-            strokeWidth={1}
-            strokeDasharray="4 3"
-          />
-          <text
-            x={AXIS_L + PLOT_W - 6}
-            y={chart.baseline.y - 6}
-            textAnchor="end"
-            className="fill-ink-3 font-mono text-micro uppercase tracking-group"
-          >
-            {chart.baseline.label}
-          </text>
-        </>
-      )}
-      <polyline points={chart.trail} className="fill-none stroke-green" strokeWidth={1.75} />
-      {chart.marks.map((mark) => (
-        <rect
-          key={`${mark.iter}-${mark.x}`}
-          x={mark.x - (mark.tone === 'keep' ? 3.5 : 3)}
-          y={mark.y - (mark.tone === 'keep' ? 3.5 : 3)}
-          width={mark.tone === 'keep' ? 7 : 6}
-          height={mark.tone === 'keep' ? 7 : 6}
-          strokeWidth={mark.tone === 'discard' ? 1.25 : 0}
-          className={MARK_CLASS[mark.tone]}
-        >
-          <title>{`#${mark.iter}: ${formatScore(mark.score)} (${mark.tone})`}</title>
-        </rect>
-      ))}
-      <line
-        x1={AXIS_L}
-        y1={chart.best.y}
-        x2={chart.best.x}
-        y2={chart.best.y}
-        className="stroke-green"
-        strokeWidth={1}
-        strokeDasharray="4 3"
-      />
-      <text
-        x={AXIS_L + 6}
-        y={chart.best.y - 6}
-        className="fill-green font-mono text-micro uppercase tracking-group"
-      >
-        {chart.best.label}
-      </text>
-      {chart.grid.map((tick) => (
-        <text
-          key={tick.label}
-          x={AXIS_L - 8}
-          y={tick.y + 3.5}
-          textAnchor="end"
-          className="fill-ink-3 font-mono text-label"
-        >
-          {tick.label}
-        </text>
-      ))}
-      {chart.marks.map((mark) => (
-        <text
-          key={`x-${mark.iter}-${mark.x}`}
-          x={mark.x}
-          y={AXIS_T + PLOT_H + 18}
-          textAnchor="middle"
-          className="fill-ink-3 font-mono text-label"
-        >
-          {mark.iter}
-        </text>
-      ))}
-    </svg>
-  );
-}
-
-// --- iterations --------------------------------------------------------------
-
-const iterHelper = createDataColumnHelper<Candidate>();
-
-function IterationsTable({
-  runId,
-  candidates,
-  pending,
-  baseline,
-  best,
-  lowerIsBetter,
-}: {
-  runId: string;
-  candidates: Candidate[];
-  pending: boolean;
-  baseline: number | null;
-  best: number | null;
-  lowerIsBetter: boolean;
-}) {
-  const iters = useMemo(() => candidates.filter((c) => !isBaseline(c)), [candidates]);
-
-  const columns = useMemo(
-    () =>
-      iterHelper.columns([
-        iterHelper.accessor('iter', {
-          header: 'Iter',
-          meta: { align: 'end', className: 'font-mono text-data' },
-          cell: ({ getValue }) => getValue() ?? '—',
-        }),
-        iterHelper.accessor('lane', {
-          header: 'Lane',
-          meta: { className: 'font-mono text-data font-semibold text-ink-2' },
-          cell: ({ getValue }) => getValue() ?? '—',
-        }),
-        iterHelper.accessor('kind', {
-          header: 'Kind',
-          cell: ({ getValue }) => (
-            <Mono size="label" tone="ink-3" uppercase>
-              {getValue() ?? '—'}
-            </Mono>
-          ),
-        }),
-        iterHelper.accessor('score', {
-          header: 'Score',
-          meta: { align: 'end' },
-          cell: ({ getValue }) => {
-            const score = getValue();
-            return (
-              <Score
-                value={formatScore(score)}
-                best={best !== null && score !== null && score !== undefined && score === best}
-              />
-            );
-          },
-        }),
-        iterHelper.display({
-          id: 'vs_base',
-          header: 'vs base',
-          meta: { align: 'end' },
-          cell: ({ row }) => (
-            <Delta
-              percent={percentChange(row.original.score, baseline)}
-              betterWhen={lowerIsBetter ? 'lower' : 'higher'}
-            />
-          ),
-        }),
-        iterHelper.accessor('decision', {
-          header: 'Decision',
-          cell: ({ getValue }) => {
-            const decision = getValue();
-            return decision ? (
-              <Status status={decision} tone={DECISION_TONE[decisionTone(decision)]} />
-            ) : (
-              <Mono tone="ink-3">—</Mono>
-            );
-          },
-        }),
-        iterHelper.accessor('pr_url', {
-          header: 'PR',
-          cell: ({ getValue }) => {
-            const url = getValue();
-            return url ? <PrLink url={url} compact /> : <Mono tone="ink-3">—</Mono>;
-          },
-        }),
-      ]),
-    [baseline, best, lowerIsBetter],
-  );
-
-  const table = useDataTable({ columns, data: iters, enableSorting: false });
-
-  if (pending) {
-    return (
-      <SectionBody>
-        <Spinner label="Loading iterations" />
-      </SectionBody>
-    );
-  }
-
-  return (
-    <DataTable
-      table={table}
-      empty={<Empty title="No iterations" />}
-      renderSubRow={(row) =>
-        row.original.iter === null || row.original.iter === undefined ? (
-          <div className="px-4.5 py-2">
-            <Mono tone="ink-3">No diff captured for this iteration.</Mono>
-          </div>
-        ) : (
-          <DiffView runId={runId} iter={row.original.iter} />
-        )
-      }
-    />
-  );
-}
-
-function DiffView({ runId, iter }: { runId: string; iter: number }) {
-  const diff = useQuery({
-    queryKey: ['artifact', runId, `diffs/iter-${iter}.patch`],
-    queryFn: () => fetchArtifact(runId, `diffs/iter-${iter}.patch`),
-  });
-
-  if (diff.isPending) {
-    return (
-      <div className="px-4.5 py-2">
-        <Spinner label="Loading diff" />
-      </div>
-    );
-  }
-  if (diff.isError) {
-    return (
-      <div className="px-4.5 py-2">
-        <Mono tone="ink-3">No diff captured for this iteration.</Mono>
-      </div>
-    );
-  }
-  const files = parseUnifiedDiff(diff.data);
-  if (files.length === 0) {
-    return (
-      <div className="px-4.5 py-2">
-        <Mono tone="ink-3">No file changes.</Mono>
-      </div>
-    );
-  }
-  return (
-    <>
-      {files.map((file) => (
-        <DiffFileBlock key={file.path} file={file} />
-      ))}
-    </>
-  );
-}
-
-function DiffFileBlock({ file }: { file: DiffFile }) {
-  let added = 0;
-  let deleted = 0;
-  for (const hunk of file.hunks) {
-    for (const line of hunk.lines) {
-      if (line.kind === 'add') added += 1;
-      if (line.kind === 'del') deleted += 1;
-    }
-  }
-  return (
-    <div>
-      <div className="flex items-center gap-2.5 border-b border-rule px-4.5 py-1.5">
-        <span className="border border-rule-hard px-1.5 py-px font-mono text-micro font-bold uppercase tracking-group text-ink-2">
-          {file.status}
-        </span>
-        {file.renamedFrom && (
-          <>
-            <span className="font-mono text-data text-ink-3">{file.renamedFrom}</span>
-            <span className="text-ink-3">→</span>
-          </>
-        )}
-        <span className="font-mono text-data font-semibold break-all">{file.path}</span>
-        <span className="ml-auto font-mono text-data">
-          <b className="text-green">+{added}</b> <b className="text-red">-{deleted}</b>
-        </span>
-      </div>
-      {file.hunks.length === 0 ? (
-        <div className="bg-surface px-4.5 py-2">
-          <Mono tone="ink-3">No textual changes.</Mono>
-        </div>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse bg-surface">
-            <tbody>
-              {file.hunks.map((hunk, hi) => (
-                <HunkRows key={hi} heading={hunk.heading} lines={hunk.lines} />
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
-  );
-}
-
-const GUTTER = 'w-px border-r border-rule bg-sunk px-2 text-right text-ink-3 select-none';
-const CODE = 'px-2.5 font-mono text-data leading-[1.6] whitespace-pre text-ink';
-
-function HunkRows({ heading, lines }: { heading: string; lines: DiffFile['hunks'][number]['lines'] }) {
-  return (
-    <>
-      <tr>
-        <td className={GUTTER} />
-        <td className={GUTTER} />
-        <td className={cn(CODE, 'bg-sunk text-ink-3')}>{heading}</td>
-      </tr>
-      {lines.map((line, li) => (
-        <tr key={li}>
-          <td className={cn(GUTTER, 'font-mono text-data leading-[1.6]')}>{line.oldNo ?? ''}</td>
-          <td className={cn(GUTTER, 'font-mono text-data leading-[1.6]')}>{line.newNo ?? ''}</td>
-          <td
-            className={cn(
-              CODE,
-              line.kind === 'add' && 'bg-green/14',
-              line.kind === 'del' && 'bg-red/14',
-            )}
-          >
-            {line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}
-            {line.text}
-          </td>
-        </tr>
-      ))}
     </>
   );
 }
@@ -1513,7 +742,7 @@ function RunFileContent({
   return <RunFileText runId={runId} fileKey={fileKey} kind={textKind(path)} />;
 }
 
-/// A captured html page, rendered like flow.html: srcDoc in a sandboxed iframe, so its scripts
+/// A captured html page: srcDoc in a sandboxed iframe, so its scripts
 /// run at an opaque origin with no reach into the controller's cookies or API, and with the same
 /// theme bridge, so a page that styles itself with the --flow-* tokens follows the app's theme.
 function RunFileHtml({ runId, fileKey }: { runId: string; fileKey: string }) {

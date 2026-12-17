@@ -247,88 +247,7 @@ rex.action{
   end,
 }
 
--- 3. Review and approve pending controller scope approvals natively (Mac + iOS).
-rex.action{
-  name        = "crucible_approvals",
-  title       = "Crucible: Pending Approvals…",
-  description = "List pending crux scope approvals and inspect or approve one.",
-  category    = "Crucible",
-  keywords    = "crucible crux approve scope gate review",
-  run         = function()
-    local crux = find_bin("crux")
-    if crux == nil then
-      error("crux binary not found in PATH or ~/.cargo/bin", 0)
-    end
-
-    local data = exec_json({ crux, "approvals", "--json" }, { timeout = 15 })
-    local awaiting = data.awaiting_approval or {}
-    if #awaiting == 0 then
-      rex.ui.pick{
-        title = "Crucible: No Pending Approvals",
-        items = { { id = "ok", title = "All clear — no scopes awaiting approval", icon = "star" } },
-      }
-      return { pending = 0 }
-    end
-
-    local items = {}
-    local by_key = {}
-    for _, a in ipairs(awaiting) do
-      by_key[a.key] = a
-      items[#items + 1] = {
-        id       = a.key,
-        title    = a.key,
-        subtitle = (type(a.approval_pr) == "string" and a.approval_pr ~= "") and a.approval_pr or ("scope #" .. tostring(a.scope_id)),
-        detail   = a.stale and "stale" or ("scope " .. tostring(a.scope_id)),
-        icon     = "star",
-      }
-    end
-
-    local key, why = rex.ui.pick{
-      title       = "Crucible: Pending Approvals",
-      placeholder = "Choose an issue to review or approve",
-      items       = items,
-    }
-    if key == nil then
-      if why == "cancelled" then return end
-      error("picker failed: " .. tostring(why), 0)
-    end
-
-    local action, action_why = rex.ui.pick{
-      title = "Approval: " .. key,
-      items = {
-        { id = "detail",  title = "Inspect Approval Detail", subtitle = "Open crux approval-detail in a floating pane", icon = "document" },
-        { id = "approve", title = "Approve Scope Pack",      subtitle = "Run crux approve " .. key,                     icon = "star" },
-      },
-    }
-    if action == nil then
-      if action_why == "cancelled" then return end
-      error("picker failed: " .. tostring(action_why), 0)
-    end
-
-    if action == "detail" then
-      local layer, layer_err = rex.session.new_layer{
-        bounds = { 0.1, 0.1, 0.8, 0.78 },
-        focus  = true,
-        layout = rex.layout.block{
-          flavor  = "com.superlogical.terminal.shell",
-          options = {
-            command = { crux, "approval-detail", key },
-            exit    = { on_completion = false },
-          },
-        },
-      }
-      if layer == nil then
-        error("failed to open approval detail: " .. tostring(layer_err), 0)
-      end
-      return { key = key, action = "detail", layer_id = layer.layer_id }
-    end
-
-    local ack = exec_json({ crux, "approve", key, "--json" }, { timeout = 15 })
-    return { key = key, action = "approved", result = ack }
-  end,
-}
-
--- 4. Pick an active/recent controller playbook run and stream its session in a split.
+-- 3. Pick an active/recent controller playbook run and stream its session in a split.
 rex.action{
   name        = "crucible_watch_run",
   title       = "Crucible: Watch Controller Run…",
@@ -400,7 +319,7 @@ rex.action{
   end,
 }
 
--- 5. Pick a local crucible.toml manifest and launch `crucible plan run --interactive --mux rex`.
+-- 4. Pick a local crucible.toml manifest and launch `crucible plan run --interactive --mux rex`.
 rex.action{
   name        = "crucible_run_playbook",
   title       = "Crucible: Run Local Playbook…",
@@ -607,7 +526,7 @@ local function reload_rex_config()
   )
 end
 
--- 6. Attach an OpenShell sandbox's embedded Rex server via gRPC gateway forward.
+-- 5. Attach an OpenShell sandbox's embedded Rex server via gRPC gateway forward.
 rex.action{
   name        = "crucible_attach_sandbox",
   title       = "Crucible: Attach Sandbox…",
@@ -692,7 +611,7 @@ rex.action{
   end,
 }
 
--- 7. Attach a Kubernetes/OpenShift Crucible runner pod's Rex server via port-forward.
+-- 6. Attach a Kubernetes/OpenShift Crucible runner pod's Rex server via port-forward.
 rex.action{
   name        = "crucible_attach_pod",
   title       = "Crucible: Attach Runner Pod…",
@@ -803,7 +722,7 @@ rex.action{
   end,
 }
 
--- 8. Attach a running controller run's Rex server via `crux rex-attach` (no kubectl needed).
+-- 7. Attach a running controller run's Rex server via `crux rex-attach` (no kubectl needed).
 rex.action{
   name        = "crucible_attach_run",
   title       = "Crucible: Attach Controller Run…",
@@ -897,7 +816,7 @@ rex.action{
   end,
 }
 
--- 9. Detach a previously attached sandbox, controller run, or runner pod and stop its forwarder.
+-- 8. Detach a previously attached sandbox, controller run, or runner pod and stop its forwarder.
 rex.action{
   name        = "crucible_detach_sandbox",
   title       = "Crucible: Detach Host…",

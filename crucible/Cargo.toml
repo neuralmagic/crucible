@@ -1,6 +1,6 @@
 [package]
 name = "crucible"
-description = "propose→apply→measure→accept/reject→remember loop: an LLM agent proposes, a frozen judge evaluates, over a reversible world. A domain is a crucible.toml manifest."
+description = "The playbook workflow engine: compiles a Starlark workflow to a task graph and runs its agent, command and evaluate tasks. A domain is a crucible.toml manifest."
 version.workspace = true
 license.workspace = true
 edition.workspace = true
@@ -19,9 +19,6 @@ default = ["publish"]
 # manifests, plans, flow) needs none of it, and the SDK carries its own hyper/rustls generation,
 # so a linked consumer turns this off.
 publish = ["dep:aws-sdk-s3", "crucible-crypto/aws"]
-# The scored optimization loop (keep/discard over a judge), scoping, grounded ranking and PR
-# watching. Off by default: without it the binary is the playbook workflow engine.
-autoresearch = ["publish", "dep:ctrlc"]
 # `deploy kueue` grants the server and its callers what crucible-kueue's `environments` feature
 # needs: LLMWorkloadEnvironments, and cluster-wide reads of the queues in their backing namespaces.
 kueue-environments = ["crucible-kueue/environments"]
@@ -56,7 +53,6 @@ starlark = "0.14.2"
 starlark_syntax = "0.14.2"
 # `Allocative` is a required bound on any value the starlark heap holds.
 allocative = "0.3.6"
-ctrlc = { version = "3", optional = true }
 git2.workspace = true
 fs_extra = "1.3.0"
 nix = { version = "0.31.3", features = ["fs", "signal", "user"] }
@@ -89,7 +85,7 @@ tempfile = "3"
 # Credential relay: base64 for embedding a CA into a relayed kubeconfig (`${file64:}`).
 base64 = "0.23"
 # Review templates for human-decided routes, the same engine report templates use.
-minijinja = "3"
+minijinja = { version = "3", features = ["serde"] }
 # `crucible plan show --render`: mermaid -> PNG, fully offline (vendored dagre layout +
 # resvg raster; see third_party/NOTICE).
 xai-grok-mermaid = { path = "../third_party/xai-grok-mermaid" }
@@ -105,7 +101,6 @@ tar = "0.4"
 k8s-openapi.workspace = true
 serde_norway = "0.9"
 forge = { path = "../forge" }
-crucible-broker = { path = "../crucible-broker" }
 # The shared turn-result wire contract: the AgentEvent NDJSON types, the marker literals, the
 # managed-by label, and the kubelet-captured envelope, one source, no cross-crate drift.
 crucible-contract = { path = "../crucible-contract" }

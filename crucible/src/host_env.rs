@@ -440,7 +440,7 @@ mod tests {
     fn every_declared_variable_the_engine_lacks_is_named_at_once() {
         let lookup = |name: &str| (name == "KUBECONFIG").then(|| OsString::from("/k"));
         let error = HostEnv::resolve_with(
-            "[judge]",
+            "[workflow]",
             &declared(&["GH_TOKEN", "KUBECONFIG", "X"]),
             lookup,
         )
@@ -448,13 +448,13 @@ mod tests {
         assert_eq!(
             error,
             MissingEnv {
-                table: "[judge]",
+                table: "[workflow]",
                 missing: vec!["GH_TOKEN".into(), "X".into()],
             }
         );
         assert_eq!(
             error.to_string(),
-            "[judge].env declares GH_TOKEN, X, which the engine's environment does not set"
+            "[workflow].env declares GH_TOKEN, X, which the engine's environment does not set"
         );
     }
 
@@ -463,17 +463,18 @@ mod tests {
     #[test]
     fn a_required_variable_the_engine_lacks_refuses_and_an_optional_one_does_not() {
         let unset = |_: &str| None;
-        let env = HostEnv::resolve_with("[world]", &declared(&["EPP_ENDPOINT?"]), unset).unwrap();
+        let env =
+            HostEnv::resolve_with("[workflow]", &declared(&["EPP_ENDPOINT?"]), unset).unwrap();
         assert_eq!(format!("{env:?}"), "[]");
         let error = HostEnv::resolve_with(
-            "[world]",
+            "[workflow]",
             &declared(&["EPP_ENDPOINT?", "KUBECONFIG"]),
             unset,
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "[world].env declares KUBECONFIG, which the engine's environment does not set"
+            "[workflow].env declares KUBECONFIG, which the engine's environment does not set"
         );
     }
 
@@ -481,7 +482,7 @@ mod tests {
     /// variables and never their values.
     #[test]
     fn debug_names_the_variables_without_their_values() {
-        let env = HostEnv::resolve_with("[world]", &declared(&["TOKEN"]), |_| {
+        let env = HostEnv::resolve_with("[workflow]", &declared(&["TOKEN"]), |_| {
             Some(OsString::from("s3cret"))
         })
         .unwrap();
@@ -509,7 +510,8 @@ mod tests {
     #[test]
     fn an_optional_variable_the_engine_sets_reaches_the_command() {
         let lookup = |name: &str| (name == "EPP_ENDPOINT").then(|| OsString::from("10.0.0.1:8000"));
-        let env = HostEnv::resolve_with("[world]", &declared(&["EPP_ENDPOINT?"]), lookup).unwrap();
+        let env =
+            HostEnv::resolve_with("[workflow]", &declared(&["EPP_ENDPOINT?"]), lookup).unwrap();
         let seen = env_of(&env);
         assert!(
             seen.lines().any(|l| l == "EPP_ENDPOINT=10.0.0.1:8000"),
@@ -521,7 +523,7 @@ mod tests {
     fn an_optional_variable_the_engine_lacks_is_absent_from_the_command() {
         let lookup = |name: &str| (name == "KUBECONFIG").then(|| OsString::from("/k"));
         let env = HostEnv::resolve_with(
-            "[world]",
+            "[workflow]",
             &declared(&["KUBECONFIG", "EPP_ENDPOINT?"]),
             lookup,
         )
@@ -537,7 +539,7 @@ mod tests {
     fn an_edition_one_command_inherits_the_engines_environment() {
         let _guard = crate::test_support::env_lock();
         unsafe { std::env::set_var("CRUCIBLE_TEST_INHERITED", "kept") };
-        let env = HostEnv::resolve(Edition::One, "[judge]", &DeclaredEnv::default());
+        let env = HostEnv::resolve(Edition::One, "[workflow]", &DeclaredEnv::default());
         let seen = env.as_ref().map(env_of);
         unsafe { std::env::remove_var("CRUCIBLE_TEST_INHERITED") };
         let seen = seen.unwrap();
@@ -554,13 +556,13 @@ mod tests {
     #[test]
     fn edition_two_resolves_declared_names_and_edition_one_does_not() {
         let required = declared(&["CRUCIBLE_TEST_NEVER_SET"]);
-        let error = HostEnv::resolve(Edition::Two, "[world]", &required).unwrap_err();
+        let error = HostEnv::resolve(Edition::Two, "[workflow]", &required).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "[world].env declares CRUCIBLE_TEST_NEVER_SET, which the engine's environment does \
+            "[workflow].env declares CRUCIBLE_TEST_NEVER_SET, which the engine's environment does \
              not set"
         );
-        let env = HostEnv::resolve(Edition::Two, "[world]", &DeclaredEnv::default()).unwrap();
+        let env = HostEnv::resolve(Edition::Two, "[workflow]", &DeclaredEnv::default()).unwrap();
         let seen = env_of(&env);
         assert!(!seen.contains("UNDECLARED"), "{seen}");
         assert!(seen.lines().any(|l| l.starts_with("PATH=")), "{seen}");
@@ -587,7 +589,7 @@ mod tests {
         for (name, value) in set {
             unsafe { std::env::set_var(name, value) };
         }
-        let env = HostEnv::resolve(Edition::Two, "[judge]", &DeclaredEnv::default());
+        let env = HostEnv::resolve(Edition::Two, "[workflow]", &DeclaredEnv::default());
         let seen = env.as_ref().map(env_of);
         for (name, _) in set {
             unsafe { std::env::remove_var(name) };

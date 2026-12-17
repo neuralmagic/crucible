@@ -5,7 +5,6 @@ use crate::manifest::AgentCfg;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-/// The first server's port; the rest follow in key order. The broker's default is 8849.
 pub const FIRST_PORT: u16 = 8850;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -78,8 +77,6 @@ pub enum McpError {
     BadKey { key: String },
     #[error("[mcp.{key}].bin is empty")]
     NoBin { key: String },
-    #[error("[mcp.{key}] shares its name with [agent.broker]")]
-    BrokerClash { key: String },
     #[error("{scope} names {key:?}, which no [mcp.{key}] declares")]
     UnknownScope { scope: String, key: String },
     #[error("[mcp] declares more servers than there are ports after {FIRST_PORT}")]
@@ -101,9 +98,6 @@ pub fn validate(table: &BTreeMap<String, McpCfg>, agent: &AgentCfg) -> Result<()
         }
         if cfg.bin.trim().is_empty() {
             return Err(McpError::NoBin { key: key.clone() });
-        }
-        if agent.broker.enabled && agent.broker.name == *key {
-            return Err(McpError::BrokerClash { key: key.clone() });
         }
     }
     let scopes = std::iter::once(("[agent].mcp".to_string(), &agent.mcp)).chain(
@@ -199,12 +193,6 @@ mod tests {
         assert_eq!(
             refusal("[mcp.jira]\nbin = \" \"\n"),
             McpError::NoBin { key: "jira".into() }
-        );
-        assert_eq!(
-            refusal(
-                "[agent.broker]\nenabled = true\nbin = \"b\"\nname = \"jira\"\n[mcp.jira]\nbin = \"b\"\n"
-            ),
-            McpError::BrokerClash { key: "jira".into() }
         );
     }
 }

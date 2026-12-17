@@ -8,7 +8,6 @@ members = [
     "crucible-view",
     "crucible-vcs",
     "crucible-harness",
-    "crucible-broker",
     "forge",
     "crucible-controller",
     "crux",

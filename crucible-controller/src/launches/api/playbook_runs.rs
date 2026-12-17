@@ -257,6 +257,7 @@ pub struct PlaybookLaunchDetailDto {
     pub runs: Vec<LaunchRunDto>,
     /// The finished run this launch reruns, when it is a rerun.
     pub rerun: Option<RerunOfDto>,
+    pub wall_secs: Option<f64>,
 }
 
 /// The run a rerun launch reruns, and the tasks it dispatched again.
@@ -313,6 +314,7 @@ pub(crate) async fn get_playbook_run(
             from: rerun.from,
         });
     let dispatch = dispatch_state(&events, &runs);
+    let wall_secs = wall_secs(&events);
     let runs = runs
         .into_iter()
         .map(|r| LaunchRunDto {
@@ -335,6 +337,7 @@ pub(crate) async fn get_playbook_run(
         dispatch,
         runs,
         rerun,
+        wall_secs,
     })
     .into_response())
 }
@@ -426,7 +429,6 @@ pub(crate) async fn cancel_playbook_run(
             key: crate::daemon::queue::IssueKey(key.clone()),
             kind: crate::daemon::queue::OverrideKind::Cancel,
             reason: Some(reason.clone()),
-            priority: None,
             actor: identity.0.clone(),
         })
         .await?;
@@ -439,6 +441,22 @@ pub(crate) async fn cancel_playbook_run(
         }),
     )
         .into_response())
+}
+
+fn wall_secs(events: &[crate::event_log::EventRecord]) -> Option<f64> {
+    let start = events
+        .iter()
+        .position(|e| e.to == "running" && e.from != "running")?;
+    let started: jiff::Timestamp = events.get(start)?.ts.parse().ok()?;
+    let ended: jiff::Timestamp = events
+        .iter()
+        .skip(start + 1)
+        .find(|e| e.from == "running" && e.to != "running")?
+        .ts
+        .parse()
+        .ok()?;
+    let secs = started.duration_until(ended).as_secs_f64();
+    (secs >= 0.0).then_some(secs)
 }
 
 /// Fold the launch's history into its dispatch state: a run means the engine started, and the
@@ -804,4 +822,63 @@ pub(crate) async fn cancel_one_shot(
         .await;
 
     Json(OneShotDto::from(canceled)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::event_log::EventRecord;
+    use crate::launches::api::playbook_runs::wall_secs;
+
+    fn ev(from: &str, to: &str, ts: &str) -> EventRecord {
+        serde_json::from_value(serde_json::json!({
+            "v": 1, "ts": ts, "key": "playbook:triage:1", "from": from, "to": to,
+        }))
+        .expect("an event record")
+    }
+
+    #[test]
+    fn wall_time_runs_from_entering_running_to_leaving_it() {
+        let trail = [
+            ev("new", "queued", "2026-10-27T01:59:00Z"),
+            ev("queued", "running", "2026-10-27T02:00:00Z"),
+            ev("running", "running", "2026-10-27T02:01:00Z"),
+            ev("running", "done", "2026-10-27T02:03:30Z"),
+            ev("done", "running", "2026-10-27T03:00:00Z"),
+        ];
+        assert_eq!(wall_secs(&trail), Some(210.0));
+    }
+
+    #[test]
+    fn wall_time_counts_a_park_as_the_end() {
+        let trail = [
+            ev("new", "running", "2026-10-27T02:00:00Z"),
+            ev("running", "parked", "2026-10-27T02:00:45Z"),
+        ];
+        assert_eq!(wall_secs(&trail), Some(45.0));
+    }
+
+    #[test]
+    fn no_wall_time_until_the_launch_has_left_running() {
+        assert_eq!(wall_secs(&[]), None);
+        assert_eq!(
+            wall_secs(&[ev("new", "running", "2026-10-27T02:00:00Z")]),
+            None
+        );
+        assert_eq!(wall_secs(&[ev("new", "new", "2026-10-27T02:00:00Z")]), None);
+    }
+
+    #[test]
+    fn no_wall_time_from_unparseable_or_backwards_stamps() {
+        assert_eq!(
+            wall_secs(&[ev("new", "running", "soon"), ev("running", "done", "later")]),
+            None
+        );
+        assert_eq!(
+            wall_secs(&[
+                ev("new", "running", "2026-10-27T02:00:00Z"),
+                ev("running", "done", "2026-10-27T01:00:00Z"),
+            ]),
+            None
+        );
+    }
 }

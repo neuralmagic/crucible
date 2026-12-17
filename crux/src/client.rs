@@ -584,45 +584,6 @@ impl Client {
 
     // --- the operations, one method each ---------------------------------
 
-    pub async fn issues<T: DeserializeOwned>(
-        &self,
-        kind: Option<&str>,
-        status: Option<&str>,
-    ) -> Result<T> {
-        let mut q = Query::new();
-        q.push("kind", kind);
-        q.push("status", status);
-        self.get(&format!("/api/issues{}", q.finish())).await
-    }
-
-    /// The issues the controller works for itself, playbook launches left out, in `status`
-    /// when one is named.
-    pub async fn lane_issues(&self, status: Option<&str>) -> Result<Vec<dto::Issue>> {
-        let mut q = Query::new();
-        q.push("exclude_kind", Some("playbook"));
-        q.push("status", status);
-        self.get(&format!("/api/issues{}", q.finish())).await
-    }
-
-    pub async fn issue<T: DeserializeOwned>(&self, key: &str) -> Result<T> {
-        self.get(&format!("/api/issues/{}", encode(key))).await
-    }
-
-    pub async fn turns<T: DeserializeOwned>(
-        &self,
-        kind: Option<&str>,
-        state: Option<&str>,
-    ) -> Result<T> {
-        let mut q = Query::new();
-        q.push("kind", kind);
-        q.push("state", state);
-        self.get(&format!("/api/turns{}", q.finish())).await
-    }
-
-    pub async fn turn<T: DeserializeOwned>(&self, pod: &str) -> Result<T> {
-        self.get(&format!("/api/turns/{}", encode(pod))).await
-    }
-
     pub async fn graph<T: DeserializeOwned>(&self, run_id: &str) -> Result<T> {
         self.get(&format!("/api/runs/{}/graph", encode(run_id)))
             .await
@@ -926,49 +887,6 @@ impl Client {
 
     pub async fn access(&self) -> Result<dto::Access> {
         self.get("/api/access").await
-    }
-
-    pub async fn autopilot(&self) -> Result<dto::Autopilot> {
-        self.get("/api/autopilot").await
-    }
-
-    /// Turn the controller's own dispatching on or off. Admin only.
-    pub async fn set_autopilot(&self, enabled: bool, reason: &str) -> Result<dto::Autopilot> {
-        let body = serde_json::json!({ "enabled": enabled, "reason": reason });
-        self.post("/api/autopilot", Some(&body)).await
-    }
-
-    pub async fn repos(&self) -> Result<Vec<dto::WatchedRepo>> {
-        self.get("/api/repos").await
-    }
-
-    /// Start watching `repo` (`owner/name`). Admin only.
-    pub async fn add_repo(&self, repo: &str, justification: &str) -> Result<()> {
-        let body = serde_json::json!({ "repo": repo, "justification": justification });
-        self.post::<serde_json::Value>("/api/repos", Some(&body))
-            .await
-            .map(drop)
-    }
-
-    /// Pause discovery for `repo`, or resume it. It stays watched either way.
-    pub async fn pause_repo(&self, repo: &str, paused: bool) -> Result<()> {
-        let action = if paused { "pause" } else { "resume" };
-        self.post::<serde_json::Value>(
-            &format!("/api/repos/{}/{action}", encode(repo)),
-            None::<&serde_json::Value>,
-        )
-        .await
-        .map(drop)
-    }
-
-    pub async fn unwatch_repo(&self, repo: &str) -> Result<()> {
-        self.send(
-            reqwest::Method::DELETE,
-            &format!("/api/repos/{}", encode(repo)),
-            None,
-        )
-        .await
-        .map(drop)
     }
 
     /// The newest `limit` status transitions across everything the controller works.
@@ -1328,44 +1246,8 @@ impl Client {
             .await
     }
 
-    pub async fn bump<T: DeserializeOwned>(
-        &self,
-        key: &str,
-        priority: i64,
-        reason: Option<&str>,
-    ) -> Result<T> {
-        let body = serde_json::json!({ "priority": priority, "reason": reason });
-        self.post(&format!("/api/issues/{}/bump", encode(key)), Some(&body))
-            .await
-    }
-
-    pub async fn redispatch<T: DeserializeOwned>(
-        &self,
-        key: &str,
-        justification: &str,
-    ) -> Result<T> {
-        let body = serde_json::json!({ "justification": justification });
-        self.post(
-            &format!("/api/issues/{}/redispatch", encode(key)),
-            Some(&body),
-        )
-        .await
-    }
-
     pub async fn reconcile<T: DeserializeOwned>(&self) -> Result<T> {
         self.post("/api/reconcile", None::<&()>).await
-    }
-
-    pub async fn approve<T: DeserializeOwned>(&self, key: &str) -> Result<T> {
-        self.post(
-            &format!("/api/scenarios/{}/approve", encode(key)),
-            None::<&()>,
-        )
-        .await
-    }
-
-    pub async fn adopt<T: DeserializeOwned>(&self, body: &AdoptBody) -> Result<T> {
-        self.post("/api/scenarios", Some(body)).await
     }
 
     pub async fn import_pack<T: DeserializeOwned>(
@@ -1620,21 +1502,6 @@ impl Client {
 pub enum DraftSave {
     Saved(serde_json::Value),
     Stale(dto::StaleBase),
-}
-
-/// The `POST /api/scenarios` request. `authoritative` and the two optionals default server-side,
-/// but they are spelled out here so the shape is readable next to the CLI flags that fill it.
-#[derive(Debug, Serialize, Default)]
-pub struct AdoptBody {
-    pub title: String,
-    pub body: String,
-    pub affected_repos: Vec<String>,
-    pub justification: String,
-    pub authoritative: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub git_ref: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codegen_contract: Option<String>,
 }
 
 fn parse<T: DeserializeOwned>(body: String, what: &str) -> Result<T> {
@@ -2258,21 +2125,6 @@ mod tests {
             1,
             "the stale save wrote nothing"
         );
-    }
-
-    #[test]
-    fn adopt_omits_the_optionals_it_wasnt_given() {
-        let body = AdoptBody {
-            title: "t".into(),
-            body: "b".into(),
-            affected_repos: vec!["owner/repo".into()],
-            justification: "j".into(),
-            ..Default::default()
-        };
-        let json = serde_json::to_value(&body).expect("encode");
-        assert_eq!(json["authoritative"], false);
-        assert!(json.get("git_ref").is_none(), "absent, not null: {json}");
-        assert!(json.get("codegen_contract").is_none(), "{json}");
     }
 
     #[test]
@@ -2967,10 +2819,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_calls_carry_their_justification_and_address_a_repo_by_its_whole_name() {
+    async fn admin_calls_carry_their_justification() {
         use axum::extract::State;
         use axum::http::{Method, StatusCode, Uri};
-        use axum::routing::{get, post, put};
+        use axum::routing::{get, put};
         use std::sync::{Arc, Mutex};
 
         type Seen = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
@@ -2988,12 +2840,7 @@ mod tests {
             seen.lock()
                 .unwrap()
                 .push((format!("{method} {}", uri.path()), sent));
-            let answer = match uri.path() {
-                "/api/config/overrides" => CONFIG,
-                "/api/autopilot" => r#"{"enabled":false,"changed_by":"wynn","reason":"deploy"}"#,
-                _ => r#"{"repo":"llm-d/llm-d","action":"done"}"#,
-            };
-            (StatusCode::OK, answer.to_string())
+            (StatusCode::OK, CONFIG.to_string())
         }
 
         let seen: Seen = Arc::default();
@@ -3002,23 +2849,8 @@ mod tests {
             .route("/api/config/overrides", put(note))
             .route(
                 "/api/access",
-                get(|| async { r#"{"admins":["wynn"],"operators":[],"allowed_orgs":["llm-d"]}"# }),
+                get(|| async { r#"{"admins":["wynn"],"operators":[]}"# }),
             )
-            .route(
-                "/api/autopilot",
-                get(|| async { r#"{"enabled":true,"changed_by":null}"# }).post(note),
-            )
-            .route(
-                "/api/repos",
-                get(|| async {
-                    r#"[{"repo":"llm-d/llm-d","running":1,"parked":3,"total":9,
-                        "watermark":"2026-10-30T00:15:49Z","watched":true,"paused":false}]"#
-                })
-                .post(note),
-            )
-            .route("/api/repos/{repo}/pause", post(note))
-            .route("/api/repos/{repo}/resume", post(note))
-            .route("/api/repos/{repo}", axum::routing::delete(note))
             .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -3035,58 +2867,20 @@ mod tests {
 
         let config = client.config().await.expect("config");
         assert_eq!(config.knobs[0].value, serde_json::json!(10));
-        assert_eq!(
-            client.access().await.expect("access").allowed_orgs,
-            ["llm-d"]
-        );
-        assert!(client.autopilot().await.expect("autopilot").enabled);
-        let repos = client.repos().await.expect("repos");
-        assert_eq!((repos[0].total, repos[0].paused), (9, false));
+        assert_eq!(client.access().await.expect("access").admins, ["wynn"]);
 
         let overrides = serde_json::json!({ "max_concurrent_pods": 4 });
         client
             .set_overrides(overrides.as_object().expect("a map"), "quiet week")
             .await
             .expect("overrides");
-        let off = client.set_autopilot(false, "deploy").await.expect("off");
-        assert_eq!(off.changed_by.as_deref(), Some("wynn"));
-        client
-            .add_repo("llm-d/llm-d", "asked for")
-            .await
-            .expect("add");
-        client.pause_repo("llm-d/llm-d", true).await.expect("pause");
-        client
-            .pause_repo("llm-d/llm-d", false)
-            .await
-            .expect("resume");
-        client.unwatch_repo("llm-d/llm-d").await.expect("unwatch");
 
-        let null = serde_json::Value::Null;
         assert_eq!(
             *seen.lock().unwrap(),
-            [
-                (
-                    "PUT /api/config/overrides".to_string(),
-                    serde_json::json!({ "max_concurrent_pods": 4, "justification": "quiet week" })
-                ),
-                (
-                    "POST /api/autopilot".to_string(),
-                    serde_json::json!({ "enabled": false, "reason": "deploy" })
-                ),
-                (
-                    "POST /api/repos".to_string(),
-                    serde_json::json!({ "repo": "llm-d/llm-d", "justification": "asked for" })
-                ),
-                (
-                    "POST /api/repos/llm-d%2Fllm-d/pause".to_string(),
-                    serde_json::json!({})
-                ),
-                (
-                    "POST /api/repos/llm-d%2Fllm-d/resume".to_string(),
-                    serde_json::json!({})
-                ),
-                ("DELETE /api/repos/llm-d%2Fllm-d".to_string(), null),
-            ]
+            [(
+                "PUT /api/config/overrides".to_string(),
+                serde_json::json!({ "max_concurrent_pods": 4, "justification": "quiet week" })
+            )]
         );
     }
 
@@ -3178,53 +2972,6 @@ mod tests {
                 r#"explain {"action": "team:read", "login": "wynn"}"#,
                 r#"explain {"action": "playbook:launch", "login": "wynn", "resource": "playbook:triage"}"#,
             ]
-        );
-    }
-
-    #[tokio::test]
-    async fn lane_issues_leave_playbook_launches_out_and_whoami_names_entitlements() {
-        use axum::extract::RawQuery;
-        use axum::routing::get;
-
-        let app = axum::Router::new()
-            .route(
-                "/api/issues",
-                get(|RawQuery(query): RawQuery| async move {
-                    let status = match query.as_deref() {
-                        Some("exclude_kind=playbook&status=parked") => "parked",
-                        Some("exclude_kind=playbook") => "running",
-                        other => panic!("unexpected query {other:?}"),
-                    };
-                    format!(
-                        r#"[{{"key":"scenario:cold","kind":{{"type":"scenario","id":"cold"}},
-                        "status":"{status}"}}]"#
-                    )
-                }),
-            )
-            .route(
-                "/api/whoami",
-                get(|| async { r#"{"user":"wynn","entitlements":["autoresearch"]}"# }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let url = format!("http://{}", listener.local_addr().expect("addr"));
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve");
-        });
-        let client = Client::connect(&crate::config::Config {
-            url,
-            auth: Auth::None,
-        })
-        .expect("connect");
-
-        let parked = client.lane_issues(Some("parked")).await.expect("parked");
-        assert_eq!(parked[0].status, "parked");
-        let all = client.lane_issues(None).await.expect("all");
-        assert_eq!(all[0].status, "running");
-        assert_eq!(
-            client.whoami().await.expect("whoami").entitlements,
-            ["autoresearch"]
         );
     }
 }

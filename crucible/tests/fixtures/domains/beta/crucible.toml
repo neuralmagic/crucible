@@ -1,6 +1,5 @@
-# Synthetic config-only fixture: satisfies the onboarding contract from config alone — parse,
-# a higher-is-better gate, a resolvable goal + method prompt, and no [world] (GitWorld). Broker
-# stays off. Stands in for a real skeleton domain pack in the core test suite.
+# Synthetic config-only fixture: satisfies the onboarding contract from config alone (parse, a
+# resolvable goal and method prompt). Broker stays off.
 
 [repo]
 url = "https://github.com/example/beta.git"
@@ -19,10 +18,3 @@ sandbox_image = "registry.example.com/beta-sandbox:dev"
 CLAUDE_CODE_USE_VERTEX      = "1"
 CLOUD_ML_REGION             = "global"
 ANTHROPIC_VERTEX_PROJECT_ID = "example-project"
-
-[judge]
-measure_cmd = "beta-throughput --json"
-direction   = "higher"
-objective   = "throughput"
-
-# No [world] block -> GitWorld (git memory only).

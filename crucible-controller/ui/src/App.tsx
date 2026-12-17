@@ -5,20 +5,18 @@ import {
   useEffect,
   type ComponentType,
   type LazyExoticComponent,
-  type ReactNode,
 } from 'react';
-import { Route, Routes, Link, NavLink, Navigate, useLocation } from 'react-router-dom';
+import { Route, Routes, Link, NavLink, Navigate, useLocation, useParams } from 'react-router-dom';
 import { $api } from './api/client';
-import { useAgentTools, useAutoresearch, useIdentities } from './api/lanes';
+import { useAgentTools, useIdentities } from './api/lanes';
 import { budgetPercent, budgetState, usd, yourSpendToday, type BudgetState } from './budget';
-import { cn, ErrorBoundary, Spinner, Status, Tooltip } from './ui';
+import { cn, ErrorBoundary, Spinner, Tooltip } from './ui';
 import { useDeviceFlag } from './useDeviceFlag';
-import { relativeTime } from './pages/journeyView';
+import { relativeTime } from './pages/time';
 import { DisplayPrefs } from './DisplayPrefs';
 import { IdentityBadge } from './IdentityBadge';
 import { OwnerSwitcher } from './OwnerSwitcher';
 import { AgentToolsBanner } from './AgentToolsBanner';
-import { AutopilotBanner } from './AutopilotBanner';
 import { ViewAsBanner } from './ViewAsBanner';
 import { CommandPalette } from './palette/CommandPalette';
 import { actAsFor, useResetOnActAs } from './actAs';
@@ -28,6 +26,7 @@ import { pickTeams } from './teamPicks';
 import { useActiveTeams, useStarredTeams } from './useTeamPicks';
 import { HomePage } from './pages/HomePage';
 import { approvalsWaiting } from './pages/home';
+import { launchPath } from './pages/launchView';
 import { useDecisionNotifications } from './pages/useDecisionNotifications';
 import { MoltenLogo } from './MoltenLogo';
 
@@ -39,20 +38,9 @@ function page<K extends string>(
   return lazy(() => load().then((module) => ({ default: module[name] })));
 }
 
-const DashboardPage = page(() => import('./pages/DashboardPage'), 'DashboardPage');
-const IssuesPage = page(() => import('./pages/IssuesPage'), 'IssuesPage');
-const IssueDetailPage = page(() => import('./pages/IssueDetailPage'), 'IssueDetailPage');
-const ScopeFormPage = page(() => import('./pages/ScopeFormPage'), 'ScopeFormPage');
-const ScopeProgressPage = page(() => import('./pages/ScopeProgressPage'), 'ScopeProgressPage');
-const NewScenarioPage = page(() => import('./pages/NewScenarioPage'), 'NewScenarioPage');
-const NewJiraPage = page(() => import('./pages/NewJiraPage'), 'NewJiraPage');
-const InboxPage = page(() => import('./pages/InboxPage'), 'InboxPage');
 const ApprovalsPage = page(() => import('./pages/ApprovalsPage'), 'ApprovalsPage');
 const DecisionPage = page(() => import('./pages/DecisionPage'), 'DecisionPage');
-const ReposPage = page(() => import('./pages/ReposPage'), 'ReposPage');
-const RunsPage = page(() => import('./pages/RunsPage'), 'RunsPage');
 const RunDetailPage = page(() => import('./pages/RunDetailPage'), 'RunDetailPage');
-const BuildsPage = page(() => import('./pages/BuildsPage'), 'BuildsPage');
 const PlaybooksPage = page(() => import('./pages/PlaybooksPage'), 'PlaybooksPage');
 const PlaybookDetailPage = page(() => import('./pages/PlaybookDetailPage'), 'PlaybookDetailPage');
 const PlaybookImportPage = page(() => import('./pages/PlaybookImportPage'), 'PlaybookImportPage');
@@ -69,10 +57,7 @@ const WebhookDetailPage = page(() => import('./pages/WebhookDetailPage'), 'Webho
 const EditWebhookPage = page(() => import('./pages/NewWebhookPage'), 'EditWebhookPage');
 const NewWebhookPage = page(() => import('./pages/NewWebhookPage'), 'NewWebhookPage');
 const PlaybookLaunchDetailPage = page(() => import('./pages/PlaybookLaunchDetailPage'), 'PlaybookLaunchDetailPage');
-const TurnsPage = page(() => import('./pages/TurnsPage'), 'TurnsPage');
-const TurnLivePage = page(() => import('./pages/TurnLivePage'), 'TurnLivePage');
 const ActivityPage = page(() => import('./pages/ActivityPage'), 'ActivityPage');
-const LivePage = page(() => import('./pages/LivePage'), 'LivePage');
 const AdminPage = page(() => import('./pages/AdminPage'), 'AdminPage');
 const PolicyPage = page(() => import('./pages/PolicyPage'), 'PolicyPage');
 const SecretsPage = page(() => import('./pages/SecretsPage'), 'SecretsPage');
@@ -82,37 +67,8 @@ const ConsentPage = page(() => import('./pages/ConsentPage'), 'ConsentPage');
 const TeamsPage = page(() => import('./pages/TeamsPage'), 'TeamsPage');
 const TeamDetailPage = page(() => import('./pages/TeamDetailPage'), 'TeamDetailPage');
 const TeamMembersPage = page(() => import('./pages/TeamDetailPage'), 'TeamMembersPage');
-// Explore carries the DuckDB-WASM bundle (multi-MB of wasm).
-const ExplorePage = lazy(() => import('./pages/ExplorePage'));
 
 const POLL = { refetchInterval: 30_000 };
-
-interface StatusCount {
-  status: string;
-  count: number;
-}
-
-function countOf(statuses: readonly StatusCount[], status: string): number {
-  return statuses.find((s) => s.status === status)?.count ?? 0;
-}
-
-function openIssueCount(statuses: readonly StatusCount[]): number {
-  return statuses.reduce((total, s) => (s.status === 'done' ? total : total + s.count), 0);
-}
-
-const MAST_CELL = 'flex items-center gap-[7px] border-l border-rule px-3 font-mono text-data text-ink-2';
-
-function AutopilotIndicator() {
-  const autopilot = $api.useQuery('get', '/api/autopilot', {}, POLL);
-  if (!autopilot.isSuccess) return null;
-
-  return (
-    <div className={MAST_CELL}>
-      <span className="text-ink-3 uppercase">Autopilot</span>
-      <Status status={autopilot.data.enabled ? 'on' : 'off'} tone={autopilot.data.enabled ? 'green' : 'amber'} />
-    </div>
-  );
-}
 
 type StripTone = 'green' | 'amber' | 'red';
 
@@ -133,9 +89,7 @@ function DecisionNotifications() {
 }
 
 function DatasheetStrip() {
-  const autoresearch = useAutoresearch() === true;
   const overview = $api.useQuery('get', '/api/overview', {}, POLL);
-  const approvals = $api.useQuery('get', '/api/approvals', {}, POLL);
   const events = $api.useQuery('get', '/api/events', { params: { query: { limit: 1 } } }, POLL);
   const runs = $api.useQuery('get', '/api/playbook-runs', {}, POLL);
   const whoami = $api.useQuery('get', '/api/whoami');
@@ -143,16 +97,11 @@ function DatasheetStrip() {
   const items: StripItem[] = [];
 
   if (overview.isSuccess) {
-    const { statuses, running } = overview.data;
-    if (autoresearch) items.push({ label: 'Open issues', value: String(openIssueCount(statuses)) });
+    const { running } = overview.data;
     items.push({
       label: 'Runs active',
       value: running.cap === null || running.cap === undefined ? String(running.current) : `${running.current} / ${running.cap}`,
     });
-  }
-
-  if (autoresearch && approvals.isSuccess) {
-    items.push({ label: 'Awaiting approval', value: String(approvals.data.awaiting_approval.length) });
   }
 
   if (overview.isSuccess) {
@@ -199,8 +148,6 @@ interface RailItem {
   /// The two-letter mark the collapsed rail shows in place of the label.
   icon: string;
   count?: number;
-  /// Shown only where the autoresearch lane runs.
-  autoresearch?: boolean;
   /// Shown only to platform administrators.
   admin?: boolean;
   /// Active only on its own path, not on the paths under it.
@@ -212,7 +159,7 @@ interface RailSection {
   items: RailItem[];
 }
 
-function RailLink({ to, label, count, end }: Omit<RailItem, 'icon' | 'autoresearch' | 'admin'>) {
+function RailLink({ to, label, count, end }: Omit<RailItem, 'icon' | 'admin'>) {
   return (
     <NavLink
       to={to}
@@ -237,7 +184,7 @@ function RailLink({ to, label, count, end }: Omit<RailItem, 'icon' | 'autoresear
   );
 }
 
-function RailIcon({ to, label, icon, count, end }: Omit<RailItem, 'autoresearch' | 'admin'>) {
+function RailIcon({ to, label, icon, count, end }: Omit<RailItem, 'admin'>) {
   return (
     <Tooltip side="right" delay={120} content={count === undefined ? label : `${label} · ${count}`}>
       <NavLink
@@ -290,16 +237,12 @@ interface CategoryRailProps {
 }
 
 function CategoryRail({ collapsed, onToggle }: CategoryRailProps) {
-  const autoresearch = useAutoresearch() === true;
-  const overview = $api.useQuery('get', '/api/overview', {}, POLL);
   const approvals = $api.useQuery('get', '/api/approvals', {}, POLL);
   const decisions = $api.useQuery('get', '/api/decisions', {}, POLL);
-  const repos = $api.useQuery('get', '/api/repos', {}, { enabled: autoresearch });
   const whoami = $api.useQuery('get', '/api/whoami');
 
   const owner = useOwnerContext();
 
-  const statuses = overview.isSuccess ? overview.data.statuses : [];
   const teams = [...(whoami.data?.teams ?? [])].sort((a, b) => a.team.localeCompare(b.team));
   const team = owner.team ?? actAsFor(owner.stored);
   const [starred] = useStarredTeams();
@@ -361,8 +304,6 @@ function CategoryRail({ collapsed, onToggle }: CategoryRailProps) {
     {
       heading: 'Queue',
       items: [
-        { to: '/issues', label: 'Issues', icon: 'IS', autoresearch: true, count: overview.isSuccess ? openIssueCount(statuses) : undefined },
-        { to: '/inbox', label: 'Inbox', icon: 'IN', autoresearch: true, count: overview.isSuccess ? countOf(statuses, 'parked') : undefined },
         {
           to: '/approvals',
           label: 'Approvals',
@@ -381,24 +322,13 @@ function CategoryRail({ collapsed, onToggle }: CategoryRailProps) {
     {
       heading: 'Runs',
       items: [
-        { to: '/runs', label: 'Autoresearch', icon: 'AR', autoresearch: true, count: overview.isSuccess ? overview.data.running.current : undefined },
         { to: '/playbook-runs', label: 'Playbooks', icon: 'PR' },
-      ],
-    },
-    {
-      heading: 'Execution',
-      items: [
-        { to: '/autoresearch', label: 'Dashboard', icon: 'DB', autoresearch: true },
-        { to: '/builds', label: 'Builds', icon: 'BD', autoresearch: true },
-        { to: '/turns', label: 'Turns', icon: 'TN', autoresearch: true },
       ],
     },
     {
       heading: 'Records',
       items: [
         { to: '/activity', label: 'Activity', icon: 'AC' },
-        { to: '/repos', label: 'Repos', icon: 'RP', autoresearch: true, count: repos.isSuccess ? repos.data.length : undefined },
-        { to: '/explore', label: 'Explore', icon: 'EX', autoresearch: true },
       ],
     },
     {
@@ -420,7 +350,7 @@ function CategoryRail({ collapsed, onToggle }: CategoryRailProps) {
   const sections = allSections
     .map((section) => ({
       ...section,
-      items: section.items.filter((item) => (autoresearch || !item.autoresearch) && (admin || !item.admin)),
+      items: section.items.filter((item) => admin || !item.admin),
     }))
     .filter((section) => section.items.length > 0);
 
@@ -464,23 +394,14 @@ function CategoryRail({ collapsed, onToggle }: CategoryRailProps) {
   );
 }
 
-/// An autoresearch page where that lane runs; home otherwise.
-function Lane({ page }: { page: ReactNode }) {
-  const autoresearch = useAutoresearch();
-  if (autoresearch === undefined) {
-    return (
-      <div className="p-4">
-        <Spinner label="Loading" />
-      </div>
-    );
-  }
-  return autoresearch ? page : <Navigate to="/" replace />;
+function IssueRedirect() {
+  const { key = '' } = useParams();
+  return <Navigate to={launchPath(key)} replace />;
 }
 
 export function App() {
   useResetOnActAs();
   const [collapsed, toggleRail] = useRailCollapsed();
-  const autoresearch = useAutoresearch() === true;
   const { pathname } = useLocation();
   const agentTools = useAgentTools() === true;
   const identities = useIdentities() === true;
@@ -503,7 +424,6 @@ export function App() {
         </Link>
         <div className="flex-1" />
         <div className="flex items-stretch">
-          {autoresearch ? <AutopilotIndicator /> : null}
           <OwnerSwitcher />
           <a
             href="/next/"
@@ -521,7 +441,6 @@ export function App() {
       <DecisionNotifications />
       <ViewAsBanner />
       <DatasheetStrip />
-      {autoresearch ? <AutopilotBanner /> : null}
       {agentTools ? <AgentToolsBanner /> : null}
 
       <div className="flex min-h-0 flex-1">
@@ -537,21 +456,11 @@ export function App() {
           >
             <Routes>
             <Route path="/" element={<HomePage />} />
-            <Route path="/autoresearch" element={<Lane page={<DashboardPage />} />} />
-            <Route path="/issues" element={<Lane page={<IssuesPage />} />} />
-            <Route path="/scenarios/new" element={<Lane page={<NewScenarioPage />} />} />
-            <Route path="/jira/new" element={<Lane page={<NewJiraPage />} />} />
-            <Route path="/issues/:key" element={<Lane page={<IssueDetailPage />} />} />
-            <Route path="/issues/:key/scope" element={<Lane page={<ScopeFormPage />} />} />
-            <Route path="/issues/:key/scope/progress" element={<Lane page={<ScopeProgressPage />} />} />
-            <Route path="/inbox" element={<Lane page={<InboxPage />} />} />
+            <Route path="/issues/:key" element={<IssueRedirect />} />
             <Route path="/approvals" element={<ApprovalsPage />} />
             <Route path="/decisions/:id" element={<DecisionPage />} />
-            <Route path="/repos" element={<Lane page={<ReposPage />} />} />
-            <Route path="/runs" element={<Lane page={<RunsPage />} />} />
             <Route path="/runs/:runId" element={<RunDetailPage />} />
             <Route path="/runs/:runId/files/*" element={<RunDetailPage />} />
-            <Route path="/builds" element={<Lane page={<BuildsPage />} />} />
             <Route path="/playbooks" element={<PlaybooksPage />} />
             <Route path="/playbooks/:id" element={<PlaybookDetailPage />} />
             <Route path="/playbooks/import" element={<PlaybookImportPage />} />
@@ -570,9 +479,6 @@ export function App() {
             <Route path="/playbook-runs/:key" element={<PlaybookLaunchDetailPage />} />
             <Route path="/playbook-runs/:key/runs/:runId" element={<RunDetailPage />} />
             <Route path="/playbook-runs/:key/runs/:runId/files/*" element={<RunDetailPage />} />
-            <Route path="/turns" element={<Lane page={<TurnsPage />} />} />
-            <Route path="/turns/:pod/live" element={<Lane page={<TurnLivePage />} />} />
-            <Route path="/live" element={<Lane page={<LivePage />} />} />
             <Route path="/activity" element={<ActivityPage />} />
             <Route path="/secrets" element={<SecretsPage />} />
             <Route path="/providers" element={<ProvidersPage />} />
@@ -590,10 +496,6 @@ export function App() {
             <Route path="/teams/:slug/providers" element={<ProvidersPage />} />
             <Route path="/admin" element={<AdminPage />} />
             <Route path="/policy" element={<PolicyPage />} />
-            <Route
-              path="/explore"
-              element={<Lane page={<ExplorePage />} />}
-            />
             </Routes>
           </Suspense>
           </ErrorBoundary>

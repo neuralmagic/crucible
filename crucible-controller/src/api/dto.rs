@@ -1,10 +1,9 @@
 use crate::api::state::*;
 use crate::client::Db;
 use crate::dto::dto;
-use crate::issues::model::{AwaitingApproval, InputKind, Issue, KeptPr, RepoHealth, Scope};
+use crate::issues::model::Issue;
 use crate::model::LedgerDay;
-use crate::runs::model::{Candidate, Run, TaskName};
-use axum::extract::State;
+use crate::runs::model::{Run, TaskName};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -54,160 +53,6 @@ impl LongText {
     }
 }
 
-/// The source an issue came from, tagged for the SPA to `switch` on. Mirrors [`crate::issues::model::InputKind`].
-#[derive(Debug, Serialize, ToSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum InputKindDto {
-    #[serde(rename = "github")]
-    GitHub {
-        owner: String,
-        repo: String,
-        number: u64,
-    },
-    Scenario {
-        id: String,
-    },
-    Jira {
-        site: String,
-        project: String,
-        number: u64,
-    },
-    /// One launch of a registered playbook pack: `playbook` is the registry id, `launch` the
-    /// per-launch uuid.
-    Playbook {
-        playbook: String,
-        launch: String,
-    },
-    /// An unrecognized or unparseable kind: inert, rendered with no kind-specific affordances.
-    Unknown {
-        tag: String,
-    },
-}
-
-impl From<InputKind> for InputKindDto {
-    fn from(k: InputKind) -> Self {
-        match k {
-            InputKind::GitHub {
-                owner,
-                repo,
-                number,
-            } => InputKindDto::GitHub {
-                owner,
-                repo,
-                number,
-            },
-            InputKind::Scenario { id } => InputKindDto::Scenario { id },
-            InputKind::Jira {
-                site,
-                project,
-                number,
-            } => InputKindDto::Jira {
-                site,
-                project,
-                number,
-            },
-            InputKind::Playbook { playbook, launch } => InputKindDto::Playbook { playbook, launch },
-            InputKind::Unknown { tag } => InputKindDto::Unknown { tag },
-        }
-    }
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct IssueDto {
-    pub key: String,
-    pub repo: String,
-    pub kind: InputKindDto,
-    pub tier: Option<String>,
-    /// The ranker's affinity verdict (`perf` | `perf-adjacent` | `unrelated`); null when ranked
-    /// before affinity existed (or never ranked).
-    pub affinity: Option<String>,
-    pub status: String,
-    pub priority: i64,
-    pub evidence_url: Option<String>,
-    /// Truncated by `GET /api/issues`, whole on `GET /api/issues/{key}`.
-    pub parked_reason: Option<LongText>,
-    pub parked_by: Option<String>,
-    pub updated_at: String,
-    /// GitHub's last-activity stamp for the upstream issue (RFC 3339); null for pre-backfill relics.
-    pub upstream_updated_at: Option<String>,
-    pub title: Option<String>,
-    pub author: Option<String>,
-    pub labels: Vec<String>,
-    /// The latest kept-candidate draft PR this issue's runs opened (via
-    /// `candidates.pr_url` → runs → scopes), or null when no PR has been kept. Distinct from a
-    /// scope's `approval_pr`, which is the human-approval PR.
-    pub pr_url: Option<String>,
-    /// Whether `parked_reason` is [`ParkReason::StaleAlreadyImplemented`] — the grounded ranker
-    /// found the ask already implemented, so a human should go close it upstream. Computed
-    /// server-side so the SPA never needs to know the reason's wording.
-    pub stale_closable: bool,
-    /// The branch/tag a turn clones for this issue, or null for the repo's default. Accepted at
-    /// adopt time and echoed on that ack, but the ack is the only place it was ever readable —
-    /// which left no way to check what an adopted issue is actually pointed at.
-    pub git_ref: Option<String>,
-    /// The broker contract codegen runs under, or null for local measure. Same story as `git_ref`.
-    pub codegen_contract: Option<String>,
-    /// The inference provider this issue's launch pinned, or null to resolve through the configured
-    /// defaults at each dispatch.
-    pub agent_provider: Option<String>,
-    /// The model pinned alongside it; null takes the resolved provider's default.
-    pub agent_model: Option<String>,
-}
-
-impl IssueDto {
-    /// Build the DTO from an issue row plus its kept PR resolved through
-    /// [`crate::issues::store::latest_kept_pr_urls`]'s issue → pr_url map.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn from_parts(i: Issue, pr_url: Option<String>) -> Self {
-        let stale_closable = i.park_reason().is_some_and(|r| r.is_stale_closable());
-        IssueDto {
-            git_ref: i.git_ref,
-            codegen_contract: i.codegen_contract,
-            agent_provider: i.agent_provider,
-            agent_model: i.agent_model,
-            key: i.key,
-            repo: i.repo,
-            kind: i.kind.into(),
-            tier: i.tier,
-            affinity: i.affinity,
-            status: i.status.as_str().to_string(),
-            priority: i.priority,
-            evidence_url: i.evidence_url,
-            parked_reason: i.parked_reason.map(LongText::full),
-            parked_by: i.parked_by.map(|p| p.as_str().to_string()),
-            updated_at: i.updated_at,
-            upstream_updated_at: i.upstream_updated_at,
-            title: i.title,
-            author: i.author,
-            labels: i.labels,
-            pr_url,
-            stale_closable,
-        }
-    }
-
-    /// Truncate `parked_reason` for the list wire. A `ScopeFailed`/`NoSessionEmpty` reason embeds
-    /// the engine's stage detail or ten raw pod log lines ([`crate::model::ParkReason`]'s
-    /// `Display`), and `GET /api/issues` is unpaginated, so the full text is multi-KB per row
-    /// across the whole backlog for a tooltip nobody opens.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn truncated_for_list(mut self) -> Self {
-        self.parked_reason = self.parked_reason.map(LongText::truncate);
-        self
-    }
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ScopeDto {
-    pub id: i64,
-    pub pack_digest: Option<String>,
-    pub check_outcome: Option<String>,
-    pub stale: bool,
-    pub approval_pr: Option<String>,
-    pub approved_by: Option<String>,
-    pub approved_at: Option<String>,
-    pub exposure: ExposureDto,
-}
-
 /// What a run of one pack revision may write and reach, plus the presentation block every surface
 /// renders from it. `document` and `digest` are null for a row that stored no document, for which
 /// `lines` carries the undeclared marker.
@@ -248,23 +93,6 @@ impl TryFrom<&crate::playbooks::exposure::Extraction> for ExposureDto {
     }
 }
 
-impl From<Scope> for ScopeDto {
-    fn from(s: Scope) -> Self {
-        let mut exposure = ExposureDto::new(s.exposure, s.exposure_digest);
-        exposure.approved_digest = s.approved_exposure_digest;
-        ScopeDto {
-            id: s.id,
-            pack_digest: s.pack_digest,
-            check_outcome: s.check_outcome,
-            stale: s.stale,
-            approval_pr: s.approval_pr,
-            approved_by: s.approved_by,
-            approved_at: s.approved_at,
-            exposure,
-        }
-    }
-}
-
 /// The run and call task that dispatched a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct RunParentDto {
@@ -292,17 +120,12 @@ pub struct RunDto {
     /// The name people read the run by (`benevolent-monkey`); null for a run from before names.
     #[schema(value_type = Option<String>)]
     pub name: Option<crate::runs::names::RunName>,
-    pub scope: Option<i64>,
-    /// The issue key + repo this run belongs to (via `runs.scope → scopes.issue → issues.repo`,
-    /// the same join the leaderboard uses). Both `None` when the run has no scope; carried on the
-    /// DTO so the run-detail header renders its issue backlink + repo without a leaderboard lookup.
     pub issue_key: Option<String>,
     pub repo: Option<String>,
     pub identity_digest: Option<String>,
     pub status: String,
     pub pod: Option<String>,
     pub session_uri: Option<String>,
-    pub best_score: Option<f64>,
     pub cost_usd: Option<f64>,
     /// Where the engine ran: `pod` (a controller-owned work pod) or `local` (a supervised
     /// subprocess on the controller's own machine).
@@ -357,14 +180,12 @@ impl RunDto {
             image_override: r.image.overridden,
             run_id: r.run_id,
             name: r.name,
-            scope: r.scope,
             issue_key,
             repo,
             identity_digest: r.identity_digest,
             status: r.status,
             pod: r.pod,
             session_uri: r.session_uri,
-            best_score: r.best_score,
             cost_usd: r.cost_usd,
             dispatch: r.dispatch.as_str().to_string(),
             cluster: r.location.cluster,
@@ -394,27 +215,10 @@ impl AgentPinDto {
     }
 }
 
-dto! {
-    pub struct CandidateDto: From<c: Candidate> {
-        pub run_id: String,
-        pub kind: Option<String>,
-        pub lane: Option<i64>,
-        pub iter: Option<i64>,
-        pub score: Option<f64>,
-        pub decision: Option<String>,
-        pub worktree: Option<String>,
-        pub sandbox: Option<String>,
-        pub pr_url: Option<String>,
-        pub branch: Option<String>,
-    }
-}
-
-/// A run plus its per-candidate rows — the shape `GET /api/runs/:run_id` returns and the
-/// issue-detail provenance nests.
+/// A run and the tools its agent was granted — the shape `GET /api/runs/:run_id` returns.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RunDetail {
     pub run: RunDto,
-    pub candidates: Vec<CandidateDto>,
     /// The MCP servers the run's agent was granted at dispatch; absent when it was granted none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_tools: Vec<crate::runs::agent_tools::AgentTool>,
@@ -805,13 +609,6 @@ impl From<(&crate::playbooks::exposure::ExposureOutput, &[TaskName])> for GraphO
     }
 }
 
-/// A scope plus every run it launched, each with its candidates.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ScopeDetail {
-    pub scope: ScopeDto,
-    pub runs: Vec<RunDetail>,
-}
-
 dto! {
     pub struct EventDto: From<e: crate::event_log::EventRecord> {
         pub ts: String,
@@ -836,45 +633,6 @@ impl EventDto {
     }
 }
 
-/// One status bucket with its count.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct StatusCount {
-    pub status: String,
-    pub count: i64,
-}
-
-/// One tier bucket with its count.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct TierCount {
-    pub tier: String,
-    pub count: i64,
-}
-
-dto! {
-    /// One awaiting-approval scope pack: the issue key, repo, scope id, approval PR, staleness flag,
-    /// and the digest of the exposure approving it would bind to.
-    #[derive(Deserialize)]
-    pub struct AwaitingApprovalDto: From<a: AwaitingApproval> {
-        pub key: String,
-        pub repo: String,
-        pub scope_id: i64,
-        pub approval_pr: String,
-        pub stale: bool,
-        /// `null` when the revision stored no document, so nothing is enforced against it. The full
-        /// block is on the issue's own page.
-        pub exposure_digest: Option<String>,
-    }
-}
-
-dto! {
-    /// One kept-candidate PR: the issue key and the PR URL awaiting review.
-    #[derive(Deserialize)]
-    pub struct KeptPrDto: From<k: KeptPr> {
-        pub issue: String,
-        pub pr_url: String,
-    }
-}
-
 dto! {
     /// One pending pack import, as the rail lists it: who proposed what, pinned where, and whether
     /// the pinned engine had anything to say about it.
@@ -894,35 +652,10 @@ dto! {
     }
 }
 
-/// The approvals queue: scope packs awaiting approval, pack imports awaiting a registration, and
-/// kept-candidate PRs awaiting review.
+/// The approvals queue: pack imports awaiting a registration.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApprovalsDto {
-    pub awaiting_approval: Vec<AwaitingApprovalDto>,
     pub pending_imports: Vec<PendingImportDto>,
-    pub kept_prs: Vec<KeptPrDto>,
-}
-
-dto! {
-    /// Per-repository health: issue counts by status, the upstream poll watermark, and the runtime
-    /// watch state (Lane O3).
-    #[derive(Deserialize)]
-    pub struct RepoHealthDto: From<r: RepoHealth> {
-        pub repo: String,
-        pub new: i64,
-        pub scoped: i64,
-        pub awaiting_approval: i64,
-        pub running: i64,
-        pub pr_open: i64,
-        pub parked: i64,
-        pub done: i64,
-        pub total: i64,
-        pub watermark: Option<String>,
-        pub watched: bool,
-        pub paused: bool,
-        pub added_by: Option<String>,
-        pub added_at: Option<String>,
-    }
 }
 
 /// One cap metric: current value and optional cap/ceiling.
@@ -941,250 +674,11 @@ pub struct CostMetric {
     pub ceiling: Option<f64>,
 }
 
-/// Dashboard overview: status/tier counts plus running/scopes/cost vs caps.
+/// Dashboard overview: running pods and today's cost against their caps.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct Overview {
-    pub statuses: Vec<StatusCount>,
-    pub tiers: Vec<TierCount>,
     pub running: CapMetric,
-    pub scopes_today: CapMetric,
     pub cost_today: CostMetric,
-}
-
-/// One box in the fleet-wide pipeline funnel strip: a stage's wire key, display label, current
-/// count, and a hint for where the dashboard should link a click (an `/issues?...` or
-/// `/runs?...` query the UI's existing filters already understand).
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct FunnelStage {
-    pub key: String,
-    pub label: String,
-    pub count: i64,
-    pub href_hint: String,
-}
-
-/// The fleet-wide pipeline funnel (`GET /api/funnel`): `stages` in pipeline order —
-/// `discovered`, `ranked`, `awaiting_approval`, `running`, `pr_open`, `done` — followed by the two
-/// out-of-band call-outs `parked` and `stale` (a `parked` sub-population, not additional volume).
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct FunnelDto {
-    pub stages: Vec<FunnelStage>,
-}
-
-/// Assemble the funnel DTO. Shared by `GET /api/funnel` and (future) dashboard-side rendering so
-/// stage order/labels/links live in exactly one place.
-pub async fn funnel_dto(db: &Db) -> anyhow::Result<FunnelDto> {
-    let c = crate::issues::store::funnel_counts(db.pool()).await?;
-    let stages = vec![
-        FunnelStage {
-            key: "discovered".to_string(),
-            // The bucket is the not-yet-ranked slice of `new` (the funnel is a strict partition),
-            // NOT cumulative discovery volume — labeled accordingly so a healthy pipeline's small
-            // number here doesn't read as a broken discovery counter.
-            label: "Awaiting rank".to_string(),
-            count: c.discovered,
-            href_hint: "/issues?status=new".to_string(),
-        },
-        FunnelStage {
-            key: "ranked".to_string(),
-            label: "Ranked".to_string(),
-            count: c.ranked,
-            href_hint: "/issues?status=scoped".to_string(),
-        },
-        FunnelStage {
-            key: "awaiting_approval".to_string(),
-            label: "Awaiting approval".to_string(),
-            count: c.awaiting_approval,
-            href_hint: "/issues?status=awaiting-approval".to_string(),
-        },
-        FunnelStage {
-            key: "running".to_string(),
-            label: "Running".to_string(),
-            count: c.running,
-            href_hint: "/runs?status=running".to_string(),
-        },
-        FunnelStage {
-            key: "pr_open".to_string(),
-            label: "PR open".to_string(),
-            count: c.pr_open,
-            href_hint: "/issues?status=pr-open".to_string(),
-        },
-        FunnelStage {
-            key: "done".to_string(),
-            label: "Done".to_string(),
-            count: c.done,
-            href_hint: "/issues?status=done".to_string(),
-        },
-        FunnelStage {
-            key: "parked".to_string(),
-            label: "Parked".to_string(),
-            count: c.parked,
-            href_hint: "/issues?status=parked".to_string(),
-        },
-        FunnelStage {
-            key: "stale".to_string(),
-            label: "Stale".to_string(),
-            count: c.stale,
-            href_hint: "/issues?status=parked".to_string(),
-        },
-    ];
-    Ok(FunnelDto { stages })
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/funnel",
-    responses((status = 200, description = "Fleet-wide pipeline funnel stage counts", body = FunnelDto))
-)]
-pub(crate) async fn funnel(State(state): State<ApiState>) -> Result<Json<FunnelDto>, ApiError> {
-    let dto = funnel_dto(&state.db).await?;
-    Ok(Json(dto))
-}
-
-/// The full provenance for one issue: the row, every scope it went through (each with its runs
-/// and their candidates), and the event-log history — `GET /api/issues/:key` renders from this
-/// one assembly. `body` and `comments` live here rather than on [`IssueDto`] so the list endpoint
-/// stays lean — full markdown bodies belong on the one detail fetch, not on every row of
-/// `GET /api/issues`.
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, Serialize, ToSchema)]
-pub struct IssueDetail {
-    pub issue: IssueDto,
-    /// The upstream issue's body markdown, or null before discovery has (re)fetched it.
-    pub body: Option<String>,
-    /// The mirrored upstream comments, oldest first.
-    pub comments: Vec<IssueCommentDto>,
-    pub scopes: Vec<ScopeDetail>,
-    pub events: Vec<EventDto>,
-    /// The `scenarios` sidecar row, present only for `InputKind::Scenario` issues — the SPA's
-    /// scenario detail panel renders from this instead of `body`/`title` (which stay null; a
-    /// scenario never gets a GitHub title/body backfill).
-    pub scenario: Option<ScenarioDetailDto>,
-}
-
-#[cfg(feature = "autoresearch")]
-dto! {
-    /// The free-text goal a human adopted, plus who adopted it and when. Distinct from
-    /// [`InputKindDto::Scenario`]'s bare `id` — that's identity, this is content.
-    pub struct ScenarioDetailDto: From<r: crate::issues::store::ScenarioRow> {
-        pub title: String,
-        pub body: String,
-        pub affected_repos: Vec<String>,
-        /// An authoritative brief is injected into the scope agent verbatim, prescriptions intact,
-        /// rather than de-prescribed into a neutral problem framing.
-        pub authoritative: bool,
-        pub created_by: String,
-        pub created_at: String,
-    }
-}
-
-#[cfg(feature = "autoresearch")]
-dto! {
-    /// One mirrored GitHub comment on the issue-detail surface.
-    pub struct IssueCommentDto: From<c: crate::issues::model::IssueComment> {
-        /// GitHub's comment id.
-        pub id: i64,
-        /// The comment author's login, or null for a deleted account.
-        pub author: Option<String>,
-        pub created_at: String,
-        pub updated_at: String,
-        /// The comment body markdown.
-        pub body: String,
-    }
-}
-
-/// Assemble the full provenance graph for one issue: issue row → scopes → runs → candidates,
-/// plus the event-log history. `None` if the issue is untracked. With `agent_tools`, each run
-/// carries what its agent was granted.
-#[cfg(feature = "autoresearch")]
-pub async fn issue_detail(
-    db: &Db,
-    key: &str,
-    agent_tools: bool,
-) -> anyhow::Result<Option<IssueDetail>> {
-    let (issue, scopes) = tokio::try_join!(
-        crate::issues::store::get_issue(db.pool(), key),
-        crate::issues::store::list_scopes_for_issue(db.pool(), key),
-    )?;
-    let Some(issue) = issue else {
-        return Ok(None);
-    };
-    let runs = futures_util::future::try_join_all(
-        scopes
-            .iter()
-            .map(|scope| crate::runs::store::list_runs_for_scope(db.pool(), scope.id)),
-    )
-    .await?;
-    let scope_runs: Vec<_> = scopes.into_iter().zip(runs).collect();
-    let mut tools = match agent_tools {
-        true => {
-            let run_ids: Vec<String> = scope_runs
-                .iter()
-                .flat_map(|(_, runs)| runs.iter().map(|r| r.run_id.clone()))
-                .collect();
-            crate::runs::agent_tools::for_runs(db.pool(), &run_ids).await?
-        }
-        false => std::collections::BTreeMap::new(),
-    };
-    let mut scope_details = Vec::with_capacity(scope_runs.len());
-    // The issue's kept PR for the header chip: the kept candidate from the newest run (run-id
-    // lexical order is chronological), tracked while the provenance graph is assembled anyway.
-    let mut kept_pr: Option<(String, String)> = None;
-    for (scope, runs) in scope_runs {
-        let mut run_details = Vec::with_capacity(runs.len());
-        for run in runs {
-            let (candidates, transport_losses) = tokio::try_join!(
-                crate::runs::store::list_candidates_for_run(db.pool(), &run.run_id),
-                crate::runs::task_results::count_transport_losses(db.pool(), &run.run_id),
-            )?;
-            for c in &candidates {
-                if c.decision.as_deref() == Some("keep")
-                    && let Some(url) = &c.pr_url
-                    && kept_pr.as_ref().is_none_or(|(rid, _)| *rid <= run.run_id)
-                {
-                    kept_pr = Some((run.run_id.clone(), url.clone()));
-                }
-            }
-            let agent_tools = tools.remove(&run.run_id).unwrap_or_default();
-            run_details.push(RunDetail {
-                run: RunDto::from_parts(
-                    run,
-                    Some(key.to_string()),
-                    Some(issue.repo.clone()),
-                    AgentPinDto::of(&issue),
-                    transport_losses,
-                ),
-                candidates: candidates.into_iter().map(CandidateDto::from).collect(),
-                agent_tools,
-            });
-        }
-        scope_details.push(ScopeDetail {
-            scope: scope.into(),
-            runs: run_details,
-        });
-    }
-    let (events, comments, scenario) = tokio::try_join!(
-        db.events().read_for_key(key),
-        crate::issues::store::list_issue_comments(db.pool(), key),
-        // Only a scenario has a sidecar row; skip the query for every GitHub issue.
-        async {
-            match issue.kind.has_upstream() {
-                true => Ok(None),
-                false => crate::issues::store::get_scenario(db.pool(), key).await,
-            }
-        },
-    )?;
-    let events = events.into_iter().map(EventDto::from).collect();
-    let comments = comments.into_iter().map(IssueCommentDto::from).collect();
-    let scenario = scenario.map(ScenarioDetailDto::from);
-    let body = issue.body.clone();
-    Ok(Some(IssueDetail {
-        issue: IssueDto::from_parts(issue, kept_pr.map(|(_, url)| url)),
-        body,
-        comments,
-        scenario,
-        scopes: scope_details,
-        events,
-    }))
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -1212,42 +706,19 @@ pub async fn ledger_summary_dto(db: &Db) -> anyhow::Result<LedgerSummaryDto> {
 /// Assemble the overview dashboard DTO for `GET /api/overview`.
 pub async fn overview_dto(db: &Db, caps: Option<&Caps>) -> anyhow::Result<Overview> {
     let today = crate::clock::today_utc();
-    let (statuses_raw, tiers_raw, running_count, scopes_count, cost) = tokio::try_join!(
-        crate::issues::store::status_counts(db.pool()),
-        crate::issues::store::tier_counts(db.pool()),
+    let (running_count, cost) = tokio::try_join!(
         crate::runs::store::count_running(db.pool()),
-        crate::issues::store::count_scopes_on_day(db.pool(), &today),
         crate::ledger::ledger_day_total(db.pool(), &today),
     )?;
-
-    let statuses = statuses_raw
-        .into_iter()
-        .map(|(status, count)| StatusCount { status, count })
-        .collect();
-    let tiers = tiers_raw
-        .into_iter()
-        .map(|(tier, count)| TierCount { tier, count })
-        .collect();
-
-    let running = CapMetric {
-        current: running_count,
-        cap: caps.map(|c| c.max_concurrent_pods),
-    };
-    let scopes_today = CapMetric {
-        current: scopes_count,
-        cap: caps.map(|c| c.max_scopes_per_day),
-    };
-    let cost_today = CostMetric {
-        current: cost,
-        ceiling: caps.map(|c| c.daily_cost_ceiling),
-    };
-
     Ok(Overview {
-        statuses,
-        tiers,
-        running,
-        scopes_today,
-        cost_today,
+        running: CapMetric {
+            current: running_count,
+            cap: caps.map(|c| c.max_concurrent_pods),
+        },
+        cost_today: CostMetric {
+            current: cost,
+            ceiling: caps.map(|c| c.daily_cost_ceiling),
+        },
     })
 }
 
@@ -1276,31 +747,12 @@ pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
     ApiError::BadRequest(msg.into()).into_response()
 }
 
-#[cfg(feature = "autoresearch")]
-dto! {
-    /// The autopilot flag state (runtime-flippable kill switch for machine-initiated spend).
-    pub struct AutopilotDto: From<s: crate::daemon::autopilot_flag::AutopilotState> {
-        pub enabled: bool,
-        pub changed_by: Option<String>,
-        pub changed_at: Option<String>,
-        pub reason: Option<String>,
-    }
-}
-
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, Deserialize, ToSchema)]
-pub struct AutopilotSetBody {
-    pub enabled: bool,
-    pub reason: String,
-}
-
 pub(crate) fn unprocessable(msg: impl Into<String>) -> Response {
     ApiError::Unprocessable(msg.into()).into_response()
 }
 
 /// Reduce a pasted GitHub URL to the `owner/repo` slug the rest of the controller keys on
-/// (`CONTROLLER_PR_REPO_MAP` lookups, per-repo checkouts, the issues table's repo grouping all
-/// assume slugs). Anything that isn't a GitHub URL passes through untouched — non-GitHub remotes
+/// (per-repo checkouts and the issues table's repo grouping assume slugs). Anything that isn't a GitHub URL passes through untouched — non-GitHub remotes
 /// stay full URLs on purpose ([`crate::runs::engine::repo_clone_url`] passes them through).
 pub(crate) fn normalize_repo(repo: &str) -> &str {
     let Some(path) = repo
@@ -1695,54 +1147,6 @@ mod tests {
         );
     }
 
-    /// The wire discriminant must match `InputKind::tag()`, the DB/metrics label.
-    #[test]
-    fn input_kind_dto_discriminant_matches_tag() {
-        let github = InputKindDto::from(InputKind::GitHub {
-            owner: "neuralmagic".to_string(),
-            repo: "crucible".to_string(),
-            number: 1,
-        });
-        let value = serde_json::to_value(&github).expect("serialize");
-        assert_eq!(value["type"], "github");
-        assert_eq!(
-            value["type"],
-            InputKind::GitHub {
-                owner: "neuralmagic".to_string(),
-                repo: "crucible".to_string(),
-                number: 1,
-            }
-            .tag()
-        );
-
-        let scenario = InputKindDto::from(InputKind::Scenario {
-            id: "s1".to_string(),
-        });
-        let value = serde_json::to_value(&scenario).expect("serialize");
-        assert_eq!(value["type"], "scenario");
-
-        let jira = InputKindDto::from(InputKind::Jira {
-            site: "example".to_string(),
-            project: "ACME".to_string(),
-            number: 1234,
-        });
-        let value = serde_json::to_value(&jira).expect("serialize");
-        assert_eq!(value["type"], "jira");
-        assert_eq!(value["site"], "example");
-        assert_eq!(value["project"], "ACME");
-        assert_eq!(value["number"], 1234);
-
-        let launch = InputKind::Playbook {
-            playbook: "survey".to_string(),
-            launch: "0199c0de-7c2c-71a5-8000-000000000001".to_string(),
-        };
-        let value = serde_json::to_value(InputKindDto::from(launch.clone())).expect("serialize");
-        assert_eq!(value["type"], "playbook");
-        assert_eq!(value["type"], launch.tag());
-        assert_eq!(value["playbook"], "survey");
-        assert_eq!(value["launch"], "0199c0de-7c2c-71a5-8000-000000000001");
-    }
-
     #[test]
     fn long_text_under_the_threshold_is_served_whole() {
         let short = LongText::full("parked: upstream closed".to_string()).truncate();
@@ -1771,86 +1175,5 @@ mod tests {
         // the second pass drops one and re-appends it.
         let again = LongText::full(cut.text.clone()).truncate();
         assert_eq!(again.text, cut.text);
-    }
-
-    /// A realistic parked backlog: `NoSessionEmpty` renders ten raw pod log lines into
-    /// `parked_reason`, and `GET /api/issues` is unpaginated. Pin the list payload's per-row cost
-    /// so nobody re-inlines the full text.
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn list_dto_truncation_bounds_the_issues_payload() {
-        let reason = crate::model::ParkReason::NoSessionEmpty {
-            run_id: "20260115T101500Z-owner-repo-1".to_string(),
-            rc: Some(1),
-            tail: (0..10)
-                .map(|i| {
-                    format!(
-                        "2026-01-15T10:15:0{i}Z crucible-wrapper: step {i} of the loop failed \
-                         with a long explanatory message"
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
-        .to_string();
-
-        let row = |n: usize| crate::issues::model::Issue {
-            key: format!("owner/repo#{n}"),
-            repo: "owner/repo".to_string(),
-            kind: InputKind::from_parts("github", &format!("owner/repo#{n}")),
-            tier: Some("T1".to_string()),
-            status: crate::model::Status::Parked,
-            priority: 0,
-            evidence_url: None,
-            parked_reason: Some(reason.clone()),
-            parked_by: Some(crate::model::ParkedBy::Machine),
-            updated_at: "2026-01-15T10:15:00Z".to_string(),
-            ranked_content_hash: None,
-            grounded_content_hash: None,
-            title: Some("a representative issue title".to_string()),
-            author: Some("octocat".to_string()),
-            body: None,
-            labels: vec!["bug".to_string()],
-            upstream_updated_at: Some("2026-01-14T00:00:00Z".to_string()),
-            scope_now_justification: None,
-            scope_now_max_cost: None,
-            redispatch_justification: None,
-            git_ref: None,
-            codegen_contract: None,
-            affinity: Some("perf".into()),
-            dispatch_target: None,
-            agent_provider: None,
-            agent_model: None,
-        };
-
-        let rows: Vec<crate::issues::model::Issue> = (1..=200).map(row).collect();
-        let whole: Vec<IssueDto> = rows
-            .iter()
-            .cloned()
-            .map(|i| IssueDto::from_parts(i, None))
-            .collect();
-        let listed: Vec<IssueDto> = rows
-            .into_iter()
-            .map(|i| IssueDto::from_parts(i, None).truncated_for_list())
-            .collect();
-
-        let whole_len = serde_json::to_string(&whole).expect("serialize").len();
-        let listed_len = serde_json::to_string(&listed).expect("serialize").len();
-        assert!(
-            listed_len * 2 < whole_len,
-            "truncation should more than halve the payload: {listed_len} vs {whole_len}"
-        );
-        // Every row's reason is bounded now, so the payload scales with row count alone. The
-        // floor is the other fields plus the 200-char preview; the ceiling catches a re-inline.
-        assert!(
-            listed_len / listed.len() < 780,
-            "per-row list cost crept up: {} bytes",
-            listed_len / listed.len()
-        );
-        assert!(listed.iter().all(|d| {
-            d.parked_reason
-                .as_ref()
-                .is_some_and(|r| r.truncated && r.text.chars().count() <= LIST_TRUNCATE_CHARS + 1)
-        }));
     }
 }

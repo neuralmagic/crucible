@@ -20,17 +20,16 @@ pub mod spire;
 
 pub use profile::DeployProfile;
 pub use render::{
-    DigestResolver, InteractiveMux, MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery, PackPath,
-    PackPathError, PlaybookLaunch, RUN_INPUTS_KEY, RegistryDigests, RenderOpts, RerunLaunch,
-    TurnKind, TurnOpts, render_turn,
+    DigestResolver, InteractiveMux, MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery,
+    PlaybookLaunch, RUN_INPUTS_KEY, RegistryDigests, RenderOpts, RerunLaunch,
 };
 
-use crate::manifest::{self, CompositeManifest, Manifest};
+use crate::manifest::{self, Manifest};
 use anyhow::{Context, Result};
 use render::RenderInput;
 use std::path::Path;
 
-/// Render the deployment YAML for a manifest (composite or single-domain) + a deploy profile:
+/// Render the deployment YAML for a manifest and a deploy profile:
 /// the library form of `crucible deploy render` (`deploy apply` server-side applies the same
 /// YAML). Reads only the manifest, its pack dir, the profile, and its fleet file; image pinning
 /// happens through [`RenderOpts::digests`] or not at all.
@@ -46,42 +45,27 @@ pub fn render_yaml(manifest_path: &Path, profile_path: &Path, opts: &RenderOpts)
         .context("manifest path has a file name")?;
     let profile = DeployProfile::load_with_fleet(profile_path, opts.clusters_file.as_deref())?;
 
-    if manifest::is_composite(manifest_path) {
-        let composite = CompositeManifest::load(manifest_path)?;
-        let mut input = RenderInput::from_composite(&composite, manifest_dir)?;
-        if let Some(pack) = &opts.pack {
-            input.name = &pack.run_name;
-        }
-        render::render(input, manifest_dir, manifest_file, &profile, opts)
-    } else {
-        let variant = opts.playbook.as_ref().and_then(|p| p.variant.as_ref());
-        let manifest = Manifest::load_variant(manifest_path, variant)?;
-        if manifest.is_task() {
-            eprintln!(
-                "[crucible deploy] WARNING: task mode: no [judge] — this pod keeps and \
-                 publishes every completed turn unscored"
-            );
-        }
-        let staged: Vec<&str> = opts
-            .pack
-            .iter()
-            .flat_map(|pack| pack.inputs.keys())
-            .map(|path| path.as_str())
-            .collect();
-        manifest::ensure_injects_resolve(&manifest, manifest_dir, &staged)?;
-        let name = match &opts.pack {
-            Some(pack) => pack.run_name.as_str(),
-            None => manifest_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .context("manifest dir has a name")?,
-        };
-        let input = match opts.playbook {
-            Some(_) => RenderInput::from_playbook_manifest(&manifest, name),
-            None => RenderInput::from_manifest(&manifest, name)?,
-        };
-        render::render(input, manifest_dir, manifest_file, &profile, opts)
-    }
+    let variant = opts.playbook.as_ref().and_then(|p| p.variant.as_ref());
+    let manifest = Manifest::load_variant(manifest_path, variant)?;
+    let staged: Vec<&str> = opts
+        .pack
+        .iter()
+        .flat_map(|pack| pack.inputs.keys())
+        .map(|path| path.as_str())
+        .collect();
+    manifest::ensure_injects_resolve(&manifest, manifest_dir, &staged)?;
+    let name = match &opts.pack {
+        Some(pack) => pack.run_name.as_str(),
+        None => manifest_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("manifest dir has a name")?,
+    };
+    let input = match opts.playbook {
+        Some(_) => RenderInput::from_playbook_manifest(&manifest, name),
+        None => RenderInput::from_manifest(&manifest, name)?,
+    };
+    render::render(input, manifest_dir, manifest_file, &profile, opts)
 }
 
 /// Emit the rendered YAML to stdout (review / gitops / `kubectl apply -f -` by hand).
@@ -111,16 +95,6 @@ pub fn render_controller_yaml(profile_path: &Path, opts: &RenderOpts) -> Result<
 /// Emit the rendered controller YAML to stdout.
 pub fn render_controller_cmd(profile_path: &Path, opts: &RenderOpts) -> Result<()> {
     let yaml = render_controller_yaml(profile_path, opts)?;
-    print!("{yaml}");
-    Ok(())
-}
-
-/// Render one grounded-rank turn pod from a deploy profile + the per-turn issue/repo/sandbox, and
-/// emit it to stdout. The controller shells this (the `PodDispatcher` subprocess render pattern),
-/// then stamps the work-pod labels + its ownerReference before creating the pod.
-pub fn render_turn_cmd(profile_path: &Path, opts: &render::TurnOpts) -> Result<()> {
-    let profile = DeployProfile::load(profile_path)?;
-    let yaml = render_turn(&profile, opts)?;
     print!("{yaml}");
     Ok(())
 }

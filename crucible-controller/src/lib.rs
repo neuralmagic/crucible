@@ -22,8 +22,6 @@ pub mod agent_auth;
 pub mod api;
 pub mod authz;
 pub mod aws_identity;
-#[cfg(feature = "autoresearch")]
-pub mod builds;
 pub mod calls;
 pub mod client;
 pub(crate) mod clock;
@@ -53,19 +51,15 @@ pub mod testing;
 mod wire_enum;
 
 pub use client::{Db, MAINTENANCE_ADVISORY_LOCK, connect, sibling_db_url, try_maintenance_lock};
-pub use config::{ControllerCfg, GroundedExecutor, PlaybookExecutor, Profile, ScopeExecutor};
-#[cfg(feature = "autoresearch")]
-pub use daemon::autopilot_flag::AutopilotFlag;
+pub use config::{ControllerCfg, PlaybookExecutor, Profile};
 pub use daemon::overrides::{OverrideStore, QueueOverrideSink};
 pub use daemon::overrides_store::{ConfigStore, KubeConfigMapApi};
 pub use daemon::queue::{IssueKey, Override, QueueConfig, WorkQueue};
 pub use event_log::Event;
-pub use issues::model::{NewIssue, NewScope};
-#[cfg(feature = "autoresearch")]
-pub use issues::triage::{TriageSummary, triage_repo};
+pub use issues::model::NewIssue;
 pub use metrics::Metrics;
 pub use model::{ParkedBy, Status};
-pub use runs::model::{NewCandidate, NewRun, Run};
+pub use runs::model::{NewRun, Run};
 pub use runs::workpod::{
     KubePodDispatcher, PodDispatcher, RunDocs, RunRenderOpts, WorkPodState, reconcile_on_startup,
     render_run_docs, run_pod_name, stamp_run_pod,

@@ -10,8 +10,6 @@
 
 pub(crate) mod api;
 pub mod autopilot;
-#[cfg(feature = "autoresearch")]
-pub mod autopilot_flag;
 pub mod launch_loop;
 pub mod leader;
 pub mod overrides;
@@ -97,7 +95,7 @@ pub async fn assemble(
     let park: ParkFn = Arc::new(move |key: IssueKey, reason: String| {
         let db = park_db.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::issues::transitions::park_and_purge(
+            if let Err(e) = crate::issues::transitions::force_park(
                 db.pool(),
                 &key.0,
                 &reason,
@@ -177,40 +175,6 @@ pub async fn assemble(
         Arc::new(crate::runs::workpod::RunPodResync::new(db.clone())),
     ];
     sources.extend(agent_sources(db, cfg).await);
-    #[cfg(feature = "autoresearch")]
-    if cfg.autoresearch_enabled() {
-        // The approvals: the upstream watermark poll re-drives changed rows through reconcile (so
-        // the staleness + upstream-close edges fire), the `upstream_updated_at` backfill stamps
-        // pre-migration-0007 rows (self-quiescing — zero GitHub calls once none are NULL), the
-        // closed-upstream repair retires contaminated rows (self-quiescing per repo via
-        // `closed_repaired_at`), the approval poll flips `awaiting-approval` rows on the approval
-        // signal, and the review-comment poll reseeds the next run. All no-op without their config
-        // (repos / `CONTROLLER_PACK_REPO` / `CONTROLLER_APPROVERS` / GitHub creds).
-        let authz = crate::issues::github::Authz::from_env();
-        let bot_user = std::env::var("CONTROLLER_BOT_USER").unwrap_or_default();
-        let autoresearch: [Arc<dyn DiscoverySource>; 6] = [
-            Arc::new(crate::issues::approvals::UpstreamPoll::new(db.clone())),
-            Arc::new(crate::issues::approvals::BackfillPoll::new(db.clone())),
-            Arc::new(crate::issues::approvals::ClosedRepairPoll::new(db.clone())),
-            Arc::new(crate::issues::approvals::ApprovalPoll::new(
-                db.clone(),
-                cfg.clone(),
-                authz.clone(),
-            )),
-            Arc::new(crate::issues::approvals::ReviewCommentPoll::new(
-                db.clone(),
-                authz,
-                bot_user,
-            )),
-            // Out-of-band turn-deadline enforcement: non-blocking dispatch no longer awaits a turn, so a
-            // hung pod is reaped here (and its issue re-driven) instead of wedging its row forever.
-            Arc::new(crate::runs::workpod::TurnTimeoutPoll::new(
-                db.clone(),
-                cfg.clone(),
-            )),
-        ];
-        sources.extend(autoresearch);
-    }
     let discovery: Arc<dyn DiscoverySource> = Arc::new(MultiDiscovery::new(sources));
 
     let reenq_db = db.clone();

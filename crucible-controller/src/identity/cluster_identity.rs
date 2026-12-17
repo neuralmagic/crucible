@@ -319,13 +319,6 @@ mod tests {
             &crate::issues::model::NewIssue {
                 key: "owner/repo#1".into(),
                 repo: "owner/repo".into(),
-                priority: 5,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
             },
         )
         .await
@@ -334,13 +327,11 @@ mod tests {
             pool,
             &crate::NewRun {
                 run_id: run_id.into(),
-                scope: None,
                 issue: Some("owner/repo#1".into()),
                 identity_digest: None,
                 status: "running".into(),
                 pod: None,
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )

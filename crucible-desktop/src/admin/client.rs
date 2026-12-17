@@ -2,7 +2,7 @@
 //! publishes what it read.
 
 use crate::admin::act::act;
-use crate::admin::{Acted, Action, AdminView, InStatus, SecretView, Watch};
+use crate::admin::{Acted, Action, AdminView, SecretView, Watch};
 use crate::net::{Connector, Task, within};
 use crux::client::Shared;
 use crux::dto;
@@ -196,8 +196,6 @@ impl Worker {
         if let Some(version) = read.version {
             self.view.version = Some(version);
         }
-        self.view.issues = read.issues.map(|(status, issues)| (status, Some(issues)));
-        self.view.issue = read.issue.map(|(key, issue)| (key, Some(issue)));
         if !watch.blueprints {
             self.view.used = None;
         }
@@ -211,11 +209,9 @@ impl Worker {
             self.view.stored_policy = None;
             self.view.explained = None;
         }
-        if let Some((config, access, autopilot, repos)) = read.admin {
+        if let Some((config, access)) = read.admin {
             self.view.config = Some(config);
             self.view.access = Some(access);
-            self.view.autopilot = Some(autopilot);
-            self.view.repos = Some(repos);
         }
         if watch.webhook_form.is_none() {
             self.view.webhook_check = None;
@@ -272,17 +268,13 @@ struct Read {
     events: Option<Result<Vec<dto::Event>, String>>,
     admin: Option<Controller>,
     policy_sets: Option<Result<Vec<dto::PolicySet>, String>>,
-    issues: Option<(InStatus, Result<Vec<dto::Issue>, String>)>,
-    issue: Option<(String, Result<dto::IssueDetail, String>)>,
     version: Option<Result<dto::Version, String>>,
 }
 
-/// What the Admin page reads: settings, access lists, the autopilot flag and the watched repos.
+/// What the Admin page reads: settings and access lists.
 type Controller = (
     Result<dto::ControllerConfig, String>,
     Result<dto::Access, String>,
-    Result<dto::Autopilot, String>,
-    Result<Vec<dto::WatchedRepo>, String>,
 );
 
 impl Read {
@@ -311,20 +303,8 @@ impl Read {
             blueprints: watch.blueprints.then(|| Err(why.clone())),
             events: watch.activity.then(|| Err(why.clone())),
             policy_sets: watch.policy.then(|| Err(why.clone())),
-            issues: watch
-                .issues
-                .clone()
-                .map(|status| (status, Err(why.clone()))),
-            issue: watch.issue.clone().map(|key| (key, Err(why.clone()))),
             version: watch.about.then(|| Err(why.clone())),
-            admin: watch.admin.then(|| {
-                (
-                    Err(why.clone()),
-                    Err(why.clone()),
-                    Err(why.clone()),
-                    Err(why.clone()),
-                )
-            }),
+            admin: watch.admin.then(|| (Err(why.clone()), Err(why.clone()))),
         }
     }
 }
@@ -377,16 +357,6 @@ async fn read(client: &crux::Client, watch: &Watch) -> Read {
         let schema = within("the params schema", client.playbook_schema(playbook)).await;
         Some((playbook.clone(), schema))
     };
-    let issues = async {
-        let status = watch.issues.as_ref()?;
-        let list = within("the issues", client.lane_issues(status.as_deref())).await;
-        Some((status.clone(), list))
-    };
-    let issue = async {
-        let key = watch.issue.as_ref()?;
-        let detail = within("the issue", client.issue::<dto::IssueDetail>(key)).await;
-        Some((key.clone(), detail))
-    };
     let (
         decisions,
         approvals,
@@ -408,8 +378,6 @@ async fn read(client: &crux::Client, watch: &Watch) -> Read {
         events,
         admin,
         policy_sets,
-        issues,
-        issue,
         version,
     ) = tokio::join!(
         within("the decision queue", client.decisions()),
@@ -443,16 +411,12 @@ async fn read(client: &crux::Client, watch: &Watch) -> Read {
             tokio::join!(
                 within("the settings", client.config()),
                 within("the access lists", client.access()),
-                within("the autopilot flag", client.autopilot()),
-                within("the repos", client.repos()),
             )
         }),
         when(
             watch.policy,
             within("the policy sets", client.policy_sets()),
         ),
-        issues,
-        issue,
         when(
             watch.about,
             within("the version", client.version::<dto::Version>()),
@@ -479,8 +443,6 @@ async fn read(client: &crux::Client, watch: &Watch) -> Read {
         events,
         admin,
         policy_sets,
-        issues,
-        issue,
         version,
     }
 }
@@ -565,8 +527,7 @@ async fn run(connector: Connector, mut rx: UnboundedReceiver<Msg>, shared: Arc<M
             || watch.blueprints
             || watch.activity
             || watch.admin
-            || watch.policy
-            || watch.issues.is_some();
+            || watch.policy;
         next = Instant::now()
             + match (shown, focused) {
                 (true, true) => SHOWN,

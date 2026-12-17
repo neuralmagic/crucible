@@ -308,13 +308,6 @@ mod tests {
             &crate::issues::model::NewIssue {
                 key: launch.to_string(),
                 repo: "(draft)".to_string(),
-                priority: 0,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
             },
         )
         .await
@@ -323,13 +316,11 @@ mod tests {
             pool,
             &crate::NewRun {
                 run_id: run.to_string(),
-                scope: None,
                 issue: Some(launch.to_string()),
                 identity_digest: None,
                 status: status.to_string(),
                 pod: None,
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )

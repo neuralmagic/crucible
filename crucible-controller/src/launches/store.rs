@@ -1,8 +1,4 @@
-//! Raw SQL over playbook launches, their runs and the emission ledger.
-//!
-//! The tracker-emission idempotency ledger (migration 0025): one row per emitted tracker issue,
-//! keyed (issue_key, artifact). Lookup-before-create is the whole contract — see
-//! [`crate::launches::emission`].
+//! Raw SQL over playbook launches and their runs.
 
 #![allow(clippy::disallowed_macros)]
 
@@ -13,7 +9,6 @@ use crate::playbooks::registry::PackRevision;
 use crate::runs::model::Run;
 use crate::runs::store::RUN_COLS;
 use anyhow::{Context, Result};
-use crucible_contract::Tier;
 use sqlx::{PgExecutor, PgPool};
 use std::collections::BTreeMap;
 
@@ -40,7 +35,6 @@ pub(crate) async fn insert_playbook_launch_with(
 ) -> Result<bool> {
     let (exposure_json, exposure_digest) = exposure.stored()?;
     let now = crate::clock::now_rfc3339();
-    let tier = Tier::T1.as_str();
     let max_time = launch.bounds.max_time.as_str();
     let max_queue = launch
         .bounds
@@ -55,11 +49,10 @@ pub(crate) async fn insert_playbook_launch_with(
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     sqlx::query!(
-        "INSERT INTO issues (key, repo, tier, status, priority, input_kind, title, updated_at) \
-         VALUES ($1, $2, $3, 'new', 0, 'playbook', $4, $5)",
+        "INSERT INTO issues (key, repo, status, input_kind, title, updated_at) \
+         VALUES ($1, $2, 'new', 'playbook', $3, $4)",
         key,
         launch.repo,
-        tier,
         launch.title,
         now,
     )
@@ -350,44 +343,6 @@ pub(crate) async fn list_runs_for_launch(ex: impl PgExecutor<'_>, key: &str) -> 
         .context("list_runs_for_launch")
 }
 
-/// The tracker-local id previously emitted for this artifact, or `None` if never emitted.
-#[tracing::instrument(name = "db.emission_for", skip(ex), fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn emission_for(
-    ex: impl PgExecutor<'_>,
-    issue_key: &str,
-    artifact: &str,
-) -> Result<Option<String>> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT tracker_issue_id FROM emissions WHERE issue_key = $1 AND artifact = $2",
-    )
-    .bind(issue_key)
-    .bind(artifact)
-    .fetch_optional(ex)
-    .await?;
-    Ok(row.map(|(id,)| id))
-}
-
-/// Record an emitted tracker issue. A duplicate (issue_key, artifact) is an error — the caller
-/// must have checked [`emission_for`] first; failing loud here beats silently shadowing a filed
-/// issue.
-#[tracing::instrument(name = "db.record_emission", skip(ex), fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn record_emission(
-    ex: impl PgExecutor<'_>,
-    issue_key: &str,
-    artifact: &str,
-    tracker_issue_id: &str,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO emissions (issue_key, artifact, tracker_issue_id) VALUES ($1, $2, $3)",
-    )
-    .bind(issue_key)
-    .bind(artifact)
-    .bind(tracker_issue_id)
-    .execute(ex)
-    .await?;
-    Ok(())
-}
-
 /// What a launch carries beside its row, written in the transaction that mints it, so nothing
 /// dispatches the launch without it.
 #[derive(Default)]
@@ -555,7 +510,6 @@ pub(crate) async fn adopt_draft_branch_launch(
 
     let (exposure_json, exposure_digest) = exposure.stored()?;
     let now = crate::clock::now_rfc3339();
-    let tier = Tier::T1.as_str();
     let max_time = launch.bounds.max_time.as_str();
     let max_queue = launch
         .bounds
@@ -571,12 +525,11 @@ pub(crate) async fn adopt_draft_branch_launch(
         .unwrap_or_else(|| serde_json::json!({}));
 
     sqlx::query(
-        "INSERT INTO issues (key, repo, tier, status, priority, input_kind, title, updated_at)
-         VALUES ($1, $2, $3, 'new', 0, 'playbook', $4, $5)",
+        "INSERT INTO issues (key, repo, status, input_kind, title, updated_at)
+         VALUES ($1, $2, 'new', 'playbook', $3, $4)",
     )
     .bind(key)
     .bind(launch.repo)
-    .bind(tier)
     .bind(launch.title)
     .bind(&now)
     .execute(&mut *tx)
@@ -704,20 +657,14 @@ pub struct ExposureRefused {
     message: String,
 }
 
-/// The exposure a run of `issue_key` executes under: the launch's ([`launch_exposure`]), else the
-/// frozen scope pack's. `None` is absent-legacy or an issue with neither a launch nor a scope.
 pub async fn exposure_for_issue(
     pool: &PgPool,
     issue_key: &str,
 ) -> Result<Result<Option<Exposure>, ExposureRefused>> {
-    if let Some(launch) = get_playbook_launch(pool, issue_key).await? {
-        return launch_exposure(pool, issue_key, &launch).await;
+    match get_playbook_launch(pool, issue_key).await? {
+        Some(launch) => launch_exposure(pool, issue_key, &launch).await,
+        None => Ok(Ok(None)),
     }
-    Ok(Ok(crate::issues::store::latest_scope_for_issue(
-        pool, issue_key,
-    )
-    .await?
-    .and_then(|s| s.exposure)))
 }
 
 /// The revision registered launch `issue_key` runs: the pack its `pack_tarballs` row froze, with
@@ -941,25 +888,6 @@ mod tests {
             .await?
             .expect("launch");
         assert_eq!(recorded.exposure, Some(extracted));
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn ledger_round_trips_and_rejects_duplicates(pool: PgPool) -> Result<()> {
-        assert_eq!(emission_for(&pool, "k", "epic:sha").await?, None);
-        record_emission(&pool, "k", "epic:sha", "PROJ-1").await?;
-        assert_eq!(
-            emission_for(&pool, "k", "epic:sha").await?.as_deref(),
-            Some("PROJ-1")
-        );
-        // Same artifact, different issue key: independent.
-        assert_eq!(emission_for(&pool, "other", "epic:sha").await?, None);
-        assert!(
-            record_emission(&pool, "k", "epic:sha", "PROJ-2")
-                .await
-                .is_err(),
-            "double-record must fail loud"
-        );
         Ok(())
     }
 }

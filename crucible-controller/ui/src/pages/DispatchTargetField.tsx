@@ -21,9 +21,8 @@ function describe(target: EligibleTarget): string {
 
 interface DispatchTargetFieldProps {
   id: string;
-  /// The pack this launch runs, so its declared agent substrate narrows the set. Omit for an
-  /// autoresearch scenario, which has no pack yet.
-  playbook?: string;
+  /// The pack this launch runs, so its declared agent substrate narrows the set.
+  playbook: string;
   value: string;
   onChange: (value: string) => void;
   onChoiceRequired: (required: boolean) => void;
@@ -40,7 +39,7 @@ export function DispatchTargetField({
   onChoiceRequired,
 }: DispatchTargetFieldProps) {
   const targets = $api.useQuery('get', '/api/dispatch-targets', {
-    params: { query: playbook === undefined ? {} : { playbook } },
+    params: { query: { playbook } },
   });
 
   const options = useMemo(

@@ -63,222 +63,6 @@ fn table(header: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
-/// One line per issue: key, status, tier, git ref, codegen contract, truncated title.
-///
-/// Scenario issues have no upstream, so the `UPSTREAM` column is a dash for them — which is exactly
-/// the fact you want visible, since it means there is no GitHub thread to go read.
-pub fn issues(list: &[dto::Issue], total: usize) -> String {
-    if total == 0 {
-        return "no issues match\n".to_string();
-    }
-    let header = if list.len() < total {
-        format!("{} of {} issues (raise limit for more)", list.len(), total)
-    } else {
-        format!("{} issues", list.len())
-    };
-    let rows: Vec<Vec<String>> = list
-        .iter()
-        .map(|i| {
-            vec![
-                i.key.clone(),
-                i.status.clone(),
-                or_dash(i.tier.as_deref()),
-                or_dash(i.git_ref.as_deref()),
-                or_dash(i.codegen_contract.as_deref()),
-                or_dash(i.kind.upstream().as_deref()),
-                truncate(i.title.as_deref().unwrap_or(""), TITLE_MAX),
-            ]
-        })
-        .collect();
-    format!(
-        "{}\n{}",
-        header,
-        table(
-            &[
-                "KEY", "STATUS", "TIER", "REF", "CONTRACT", "UPSTREAM", "TITLE"
-            ],
-            &rows
-        )
-    )
-}
-
-/// The full single-issue view: provenance, the untruncated park reason, the approval gate, and the
-/// state transitions that got it here.
-pub fn issue(d: &dto::IssueDetail, body_max: usize) -> String {
-    let i = &d.issue;
-    let mut out = String::new();
-    out.push_str(&format!(
-        "{} {}\n",
-        i.key,
-        i.title.as_deref().unwrap_or("(no title)")
-    ));
-    out.push_str(&format!("status: {}\n", i.status));
-    line(&mut out, "tier", i.tier.as_deref());
-    out.push_str(&format!("priority: {}\n", i.priority));
-    out.push_str(&format!("kind: {}\n", i.kind.label()));
-    line(&mut out, "upstream", i.kind.upstream().as_deref());
-    line(&mut out, "repo", Some(i.repo.as_str()));
-    line(&mut out, "git_ref", i.git_ref.as_deref());
-    line(&mut out, "codegen_contract", i.codegen_contract.as_deref());
-    line(&mut out, "author", i.author.as_deref());
-    if !i.labels.is_empty() {
-        out.push_str(&format!("labels: {}\n", i.labels.join(", ")));
-    }
-    line(&mut out, "updated", Some(i.updated_at.as_str()));
-    line(
-        &mut out,
-        "upstream_updated",
-        i.upstream_updated_at.as_deref(),
-    );
-    line(&mut out, "evidence", i.evidence_url.as_deref());
-    line(&mut out, "kept_pr", i.pr_url.as_deref());
-
-    // The park reason is why an operator opened this view at all, so it gets its own block and is
-    // never cut here — `GET /api/issues/{key}` sends it whole precisely so this can print it whole.
-    if let Some(reason) = &i.parked_reason {
-        out.push_str(&format!(
-            "\n## parked ({}{})\n{}\n",
-            i.parked_by.as_deref().unwrap_or("unknown"),
-            if i.stale_closable {
-                ", already implemented upstream — close it"
-            } else {
-                ""
-            },
-            reason.render()
-        ));
-    }
-
-    if let Some(s) = &d.scenario {
-        out.push_str(&format!(
-            "\n## scenario\nadopted_by: {} at {}\nauthoritative: {}\naffected_repos: {}\n",
-            s.created_by,
-            s.created_at,
-            s.authoritative,
-            s.affected_repos.join(", ")
-        ));
-        if !s.body.trim().is_empty() {
-            out.push_str(&format!("\n{}\n", truncate(s.body.trim(), body_max)));
-        }
-    } else if let Some(body) = d.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
-        out.push_str(&format!("\n## body\n{}\n", truncate(body, body_max)));
-    }
-
-    if !d.scopes.is_empty() {
-        out.push_str("\n## scopes\n");
-        for s in &d.scopes {
-            out.push_str(&scope(s));
-        }
-    }
-
-    if !d.events.is_empty() {
-        out.push_str("\n## events (oldest first)\n");
-        for e in &d.events {
-            let actor = e.actor.as_deref().unwrap_or("system");
-            let reason = e
-                .reason
-                .as_ref()
-                .map(|r| format!(" — {}", r.render()))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "{} {} -> {} [{actor}]{reason}\n",
-                day(&e.ts),
-                blank_as_dash(&e.from),
-                blank_as_dash(&e.to)
-            ));
-        }
-    }
-    out
-}
-
-fn scope(s: &dto::ScopeDetail) -> String {
-    let sc = &s.scope;
-    let mut out = format!(
-        "scope {}  pack={}  check={}{}\n",
-        sc.id,
-        or_dash(sc.pack_digest.as_deref()),
-        or_dash(sc.check_outcome.as_deref()),
-        if sc.stale { "  STALE" } else { "" }
-    );
-    // The approval gate: the PR a human has to act on, and whether anyone has.
-    if let Some(pr) = &sc.approval_pr {
-        out.push_str(&format!("  approval_pr: {pr}\n"));
-        match (&sc.approved_by, &sc.approved_at) {
-            (Some(by), Some(at)) => out.push_str(&format!("  approved: {by} at {at}\n")),
-            _ => out.push_str("  approved: NOT YET — this is the open approval\n"),
-        }
-    }
-    for r in &s.runs {
-        out.push_str(&format!(
-            "  run {}{}  {}  score={}  cost={}  pod={}\n",
-            r.run.run_id,
-            r.run
-                .name
-                .as_deref()
-                .map(|name| format!(" ({name})"))
-                .unwrap_or_default(),
-            r.run.status,
-            num(r.run.best_score),
-            usd(r.run.cost_usd),
-            or_dash(r.run.pod.as_deref())
-        ));
-        for c in &r.candidates {
-            out.push_str(&format!(
-                "    iter {} lane {} {} score={} {}\n",
-                num_i(c.iter),
-                num_i(c.lane),
-                or_dash(c.kind.as_deref()),
-                num(c.score),
-                or_dash(c.decision.as_deref())
-            ));
-            if let Some(pr) = &c.pr_url {
-                out.push_str(&format!("      pr: {pr}\n"));
-            }
-        }
-    }
-    out
-}
-
-/// One line per turn: pod, kind, state, issue, when.
-pub fn turns(list: &[dto::Turn]) -> String {
-    if list.is_empty() {
-        return "no turns match\n".to_string();
-    }
-    let rows: Vec<Vec<String>> = list
-        .iter()
-        .map(|t| {
-            vec![
-                t.pod_name.clone(),
-                t.kind.clone(),
-                t.state.clone(),
-                or_dash(t.issue_key.as_deref()),
-                t.created_at.clone(),
-            ]
-        })
-        .collect();
-    format!(
-        "{} turns\n{}",
-        list.len(),
-        table(&["POD", "KIND", "STATE", "ISSUE", "CREATED"], &rows)
-    )
-}
-
-/// One turn with `result` and `error` intact — the failure chain is the reason to open this.
-pub fn turn(t: &dto::Turn) -> String {
-    let mut out = format!("{} [{}/{}]\n", t.pod_name, t.kind, t.state);
-    line(&mut out, "issue", t.issue_key.as_deref());
-    line(&mut out, "cost_tag", Some(t.cost_tag.as_str()));
-    line(&mut out, "created", Some(t.created_at.as_str()));
-    line(&mut out, "updated", Some(t.updated_at.as_str()));
-    line(&mut out, "terminal", t.terminal_at.as_deref());
-    if let Some(r) = &t.result {
-        out.push_str(&format!("\n## result\n{}\n", r.render()));
-    }
-    if let Some(e) = &t.error {
-        out.push_str(&format!("\n## error\n{}\n", e.render()));
-    }
-    out
-}
-
 /// Whether the running build is the commit the caller expected.
 ///
 /// The two shas arrive at different lengths — the controller reports twelve characters, `git
@@ -659,118 +443,32 @@ pub fn contracts(c: &dto::BrokerContracts) -> String {
     )
 }
 
-/// The approval queue: the open approvals, and the PRs already kept.
 pub fn approvals(d: &dto::Approvals) -> String {
-    let mut out = String::new();
-    if d.awaiting_approval.is_empty() {
-        out.push_str("no scopes awaiting approval\n");
-    } else {
-        let rows: Vec<Vec<String>> = d
-            .awaiting_approval
-            .iter()
-            .map(|a| {
-                vec![
-                    a.key.clone(),
-                    a.scope_id.to_string(),
-                    if a.stale { "STALE".into() } else { "-".into() },
-                    a.approval_pr.clone(),
-                ]
-            })
-            .collect();
-        out.push_str(&format!(
-            "{} awaiting approval\n{}",
-            d.awaiting_approval.len(),
-            table(&["KEY", "SCOPE", "STALE", "APPROVAL PR"], &rows)
-        ));
+    if d.pending_imports.is_empty() {
+        return "no pending imports\n".into();
     }
-    if !d.pending_imports.is_empty() {
-        let rows: Vec<Vec<String>> = d
-            .pending_imports
-            .iter()
-            .map(|i| {
-                vec![
-                    i.id.clone(),
-                    format!("{}/{}", i.repo, i.path),
-                    i.rev.chars().take(12).collect(),
-                    i.proposed_by.clone().unwrap_or_else(|| "-".into()),
-                    if i.compiles {
-                        "yes".into()
-                    } else {
-                        "no".into()
-                    },
-                ]
-            })
-            .collect();
-        out.push_str(&format!(
-            "\n{} pending imports\n{}",
-            d.pending_imports.len(),
-            table(&["ID", "PACK", "REV", "BY", "COMPILES"], &rows)
-        ));
-    }
-    if !d.kept_prs.is_empty() {
-        out.push_str(&format!("\n{} kept PRs\n", d.kept_prs.len()));
-        for p in &d.kept_prs {
-            out.push_str(&format!("{}  {}\n", p.issue, p.pr_url));
-        }
-    }
-    out
-}
-
-/// One approval for one issue: the PR to click and the pack digest under it.
-pub fn approval_detail(key: &str, d: &dto::IssueDetail) -> String {
-    let open: Vec<&dto::ScopeDetail> = d
-        .scopes
+    let rows: Vec<Vec<String>> = d
+        .pending_imports
         .iter()
-        .filter(|s| s.scope.approval_pr.is_some())
+        .map(|i| {
+            vec![
+                i.id.clone(),
+                format!("{}/{}", i.repo, i.path),
+                i.rev.chars().take(12).collect(),
+                i.proposed_by.clone().unwrap_or_else(|| "-".into()),
+                if i.compiles {
+                    "yes".into()
+                } else {
+                    "no".into()
+                },
+            ]
+        })
         .collect();
-    if open.is_empty() {
-        return format!(
-            "{key}: no scope has an approval PR (status {})\n",
-            d.issue.status
-        );
-    }
-    let mut out = String::new();
-    for s in open {
-        let sc = &s.scope;
-        out.push_str(&format!(
-            "{key}  scope {}  pack {}\n{}\n",
-            sc.id,
-            or_dash(sc.pack_digest.as_deref()),
-            sc.approval_pr.as_deref().unwrap_or("-")
-        ));
-        match (&sc.approved_by, &sc.approved_at) {
-            (Some(by), Some(at)) => out.push_str(&format!("approved: {by} at {at}\n")),
-            _ => out.push_str("approved: NOT YET\n"),
-        }
-        out.push_str(&exposure_block(sc));
-    }
-    out
-}
-
-/// What approving this scope accepts: the outputs a run may spend, the reach it holds, and the
-/// digest an approval binds to.
-fn exposure_block(sc: &dto::Scope) -> String {
-    let mut out = String::new();
-    if sc.exposure.lines.is_empty() {
-        out.push_str("exposure: not reported by this controller\n");
-        return out;
-    }
-    out.push_str("exposure");
-    match &sc.exposure.digest {
-        Some(digest) => out.push_str(&format!(" {digest}")),
-        None => out.push_str(" (none stored)"),
-    }
-    out.push('\n');
-    for line in &sc.exposure.lines {
-        out.push_str(&format!("  {line}\n"));
-    }
-    if let Some(bound) = &sc.exposure.approved_digest {
-        out.push_str(&format!("approval bound to exposure {bound}\n"));
-        if sc.exposure.digest.as_deref() != Some(bound.as_str()) {
-            out.push_str("WARNING: the stored exposure has changed since that approval\n");
-        }
-    }
-    out
+    format!(
+        "{} pending imports\n{}",
+        d.pending_imports.len(),
+        table(&["ID", "PACK", "REV", "BY", "COMPILES"], &rows)
+    )
 }
 
 /// A proposed import: what got pinned, what the engine made of it, and the link a human opens to
@@ -1163,20 +861,6 @@ fn blank_as_dash(s: &str) -> &str {
     if s.trim().is_empty() { "-" } else { s }
 }
 
-/// Timestamps trimmed to the day in list contexts: `2026-07-01T09:12:33.123456Z` spends a dozen
-/// tokens to say "July 1st".
-fn day(ts: &str) -> &str {
-    ts.split('T').next().unwrap_or(ts)
-}
-
-fn num(v: Option<f64>) -> String {
-    v.map_or("-".to_string(), |v| format!("{v:.3}"))
-}
-
-fn num_i(v: Option<i64>) -> String {
-    v.map_or("-".to_string(), |v| v.to_string())
-}
-
 fn usd(v: Option<f64>) -> String {
     v.map_or("-".to_string(), |v| format!("${v:.2}"))
 }
@@ -1404,8 +1088,6 @@ pub fn runs(list: &[dto::RunRow]) -> String {
                 r.status.clone(),
                 or_dash(r.repo.as_deref()),
                 or_dash(r.issue_key.as_deref()),
-                r.best_score
-                    .map_or_else(|| "-".to_string(), |s| format!("{s:.1}")),
                 usd(r.cost_usd),
                 or_dash(r.cluster.as_deref()),
                 or_dash(r.created.as_deref()),
@@ -1417,7 +1099,7 @@ pub fn runs(list: &[dto::RunRow]) -> String {
         list.len(),
         table(
             &[
-                "RUN", "NAME", "STATUS", "REPO", "ISSUE", "BEST", "COST", "CLUSTER", "CREATED"
+                "RUN", "NAME", "STATUS", "REPO", "ISSUE", "COST", "CLUSTER", "CREATED"
             ],
             &rows
         )
@@ -1436,7 +1118,7 @@ pub fn dispatch_defaults(list: &[dto::DispatchDefault]) -> String {
                     "" => d.scope_kind.clone(),
                     scope_ref => format!("{}:{scope_ref}", d.scope_kind),
                 },
-                d.workload_class.clone(),
+                d.role.clone(),
                 d.provider.clone(),
                 or_dash(d.model.as_deref()),
                 or_dash(d.fallback_provider.as_deref()),
@@ -1450,7 +1132,7 @@ pub fn dispatch_defaults(list: &[dto::DispatchDefault]) -> String {
         table(
             &[
                 "SCOPE",
-                "CLASS",
+                "ROLE",
                 "PROVIDER",
                 "MODEL",
                 "FALLBACK",
@@ -2044,13 +1726,12 @@ mod tests {
     fn runs_carry_the_cluster_they_were_dispatched_to() {
         let list: Vec<dto::RunRow> = serde_json::from_str(
             r#"[{"run_id":"run-1","status":"finished","repo":"owner/repo","issue_key":"owner/repo#1",
-                 "best_score":1114.1,"cost_usd":2.0,"created":"2026-08-01T00:00:00Z",
-                 "pr_url":null,"score_series":[],"cluster":"wharf"}]"#,
+                 "cost_usd":2.0,"created":"2026-08-01T00:00:00Z","cluster":"wharf"}]"#,
         )
         .expect("wire shape");
         let out = runs(&list);
         assert!(out.contains("wharf"), "{out}");
-        assert!(out.contains("1114.1"), "{out}");
+        assert!(out.contains("$2.00"), "{out}");
     }
 
     /// A controller that predates recorded dispatch location sends no `cluster`; the column has to
@@ -2059,8 +1740,7 @@ mod tests {
     fn a_run_without_a_recorded_cluster_still_renders() {
         let list: Vec<dto::RunRow> = serde_json::from_str(
             r#"[{"run_id":"run-2","status":"running","repo":null,"issue_key":null,
-                 "best_score":null,"cost_usd":null,"created":null,"pr_url":null,
-                 "score_series":[]}]"#,
+                 "cost_usd":null,"created":null}]"#,
         )
         .expect("wire shape");
         assert!(runs(&list).contains("run-2"));
@@ -2136,192 +1816,12 @@ mod tests {
         assert_eq!(schedules(&[]), "no schedules\n");
     }
 
-    /// Fixtures are parsed from JSON in the exact shape the controller serializes (snake_case, no
-    /// renames, `LongText` as an object) — a struct literal would test the renderer against my
-    /// memory of the wire format instead of against the wire format.
-    fn issue_list() -> Vec<dto::Issue> {
-        serde_json::from_str(
-            r#"[
-              {"key":"owner/repo#12","repo":"owner/repo",
-               "kind":{"type":"github","owner":"owner","repo":"repo","number":12},
-               "tier":"T1","status":"awaiting_approval","priority":40,"evidence_url":null,
-               "parked_reason":null,"parked_by":null,"updated_at":"2026-07-01T11:00:00Z",
-               "upstream_updated_at":"2026-06-30T09:00:00Z","title":"Cache-aware request routing",
-               "author":"someone","labels":["routing"],"pr_url":null,"stale_closable":false,
-               "git_ref":null,"codegen_contract":null},
-              {"key":"scenario:0192f4a1-8c3e-7000-9abc-1234567890ab","repo":"owner/other",
-               "kind":{"type":"scenario","id":"0192f4a1-8c3e-7000-9abc-1234567890ab"},
-               "tier":"T1","status":"scoping","priority":50,"evidence_url":null,
-               "parked_reason":{"text":"the ranker found the ask already implemented and the","truncated":true},
-               "parked_by":"machine","updated_at":"2026-07-02T08:00:00Z","upstream_updated_at":null,
-               "title":"Adopt the EPP calibration scenario and drive it to a measured candidate set",
-               "author":null,"labels":[],"pr_url":null,"stale_closable":true,
-               "git_ref":"nv_dev","codegen_contract":"epp-measure"}
-            ]"#,
-        )
-        .expect("the issue list fixture parses")
-    }
-
-    #[test]
-    fn issue_lines_carry_every_required_column() {
-        let out = issues(&issue_list(), issue_list().len());
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[0], "2 issues");
-        assert!(lines[1].starts_with("KEY"), "{}", lines[1]);
-        assert!(
-            lines[2].contains("owner/repo#12")
-                && lines[2].contains("awaiting_approval")
-                && lines[2].contains("T1")
-                && lines[2].contains("owner/repo#12"),
-            "{}",
-            lines[2]
-        );
-        assert!(
-            lines[3].contains("nv_dev") && lines[3].contains("epp-measure"),
-            "the git ref and contract are the point of adopting with them: {}",
-            lines[3]
-        );
-    }
-
-    /// A scenario has no upstream issue. That must render as a dash, not as an absent column that
-    /// shifts every field after it.
-    #[test]
-    fn a_scenario_issue_renders_with_no_upstream() {
-        let out = issues(&issue_list(), issue_list().len());
-        let scenario = out
-            .lines()
-            .find(|l| l.starts_with("scenario:"))
-            .expect("the scenario row");
-        let cols: Vec<&str> = scenario.split_whitespace().collect();
-        assert_eq!(cols[1], "scoping");
-        assert_eq!(cols[2], "T1");
-        assert_eq!(cols[3], "nv_dev");
-        assert_eq!(cols[4], "epp-measure");
-        assert_eq!(cols[5], "-", "no upstream for a scenario: {scenario}");
-    }
-
-    #[test]
-    fn a_github_issue_with_no_ref_or_contract_shows_dashes() {
-        let out = issues(&issue_list(), issue_list().len());
-        let gh = out
-            .lines()
-            .find(|l| l.starts_with("owner/repo#12"))
-            .expect("the github row");
-        let cols: Vec<&str> = gh.split_whitespace().collect();
-        assert_eq!((cols[3], cols[4]), ("-", "-"), "{gh}");
-    }
-
-    #[test]
-    fn long_titles_are_cut_and_marked() {
-        let out = issues(&issue_list(), issue_list().len());
-        assert!(out.contains('…'), "a 74-char title must be cut: {out}");
-        assert!(
-            !out.contains("drive it to a measured candidate set"),
-            "the tail is gone, not wrapped: {out}"
-        );
-    }
-
-    #[test]
-    fn an_empty_list_says_so_instead_of_printing_a_bare_header() {
-        assert_eq!(issues(&[], 0), "no issues match\n");
-    }
-
-    #[test]
-    fn a_capped_list_names_the_cap_instead_of_counting_the_rows_it_printed() {
-        let list = issue_list();
-        let out = issues(&list[..1], list.len());
-        assert_eq!(
-            out.lines().next().expect("a header"),
-            "1 of 2 issues (raise limit for more)"
-        );
-    }
-
     #[test]
     fn truncate_is_char_safe() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("héllo wörld", 6), "héllo…");
         // The crash this prevents: slicing bytes inside a multi-byte char.
         assert_eq!(truncate("→→→→", 2), "→…");
-    }
-
-    fn detail() -> dto::IssueDetail {
-        serde_json::from_str(
-            r#"{
-              "issue":{"key":"owner/repo#12","repo":"owner/repo",
-                "kind":{"type":"github","owner":"owner","repo":"repo","number":12},
-                "tier":"T2","status":"parked","priority":10,"evidence_url":"https://ev/1",
-                "parked_reason":{"text":"scope check failed: the pack named no measurable target","truncated":false},
-                "parked_by":"machine","updated_at":"2026-07-01T11:00:00Z","upstream_updated_at":null,
-                "title":"Cache-aware routing","author":"someone","labels":["routing","rfe"],
-                "pr_url":null,"stale_closable":false,"git_ref":"main","codegen_contract":null},
-              "body":"the long upstream body",
-              "comments":[],
-              "scopes":[{"scope":{"id":7,"pack_digest":"sha256:abcd","check_outcome":"fail",
-                "stale":false,"approval_pr":"https://github.com/owner/repo/pull/9",
-                "approved_by":null,"approved_at":null},
-                "runs":[{"run":{"run_id":"0192run","scope":7,"issue_key":"owner/repo#12",
-                  "repo":"owner/repo","identity_digest":null,"status":"failed","pod":"turn-abc",
-                  "session_uri":null,"best_score":0.42,"cost_usd":1.5},
-                  "candidates":[{"run_id":"0192run","kind":"patch","lane":0,"iter":2,"score":0.42,
-                    "decision":"drop","worktree":null,"sandbox":null,"pr_url":null,"branch":null}]}]}],
-              "events":[{"ts":"2026-07-01T10:00:00Z","key":"owner/repo#12","from":"new","to":"scoping",
-                "reason":null,"evidence":null,"actor":"system"},
-                {"ts":"2026-07-01T11:00:00Z","key":"owner/repo#12","from":"scoping","to":"parked",
-                "reason":{"text":"scope check failed","truncated":false},"evidence":null,"actor":"wren"}],
-              "scenario":null
-            }"#,
-        )
-        .expect("the issue detail fixture parses")
-    }
-
-    #[test]
-    fn detail_prints_the_park_reason_whole() {
-        let out = issue(&detail(), 4000);
-        assert!(
-            out.contains(
-                "## parked (machine)\nscope check failed: the pack named no measurable target\n"
-            ),
-            "the detail endpoint sends it untruncated, so print it untruncated: {out}"
-        );
-        assert!(!out.contains("[truncated"), "{out}");
-    }
-
-    /// The approval PR and whether anyone has acted on it is the single most-asked question of this
-    /// view; it must be unmissable.
-    #[test]
-    fn detail_names_the_open_approval() {
-        let out = issue(&detail(), 4000);
-        assert!(
-            out.contains("approval_pr: https://github.com/owner/repo/pull/9"),
-            "{out}"
-        );
-        assert!(
-            out.contains("approved: NOT YET — this is the open approval"),
-            "{out}"
-        );
-        assert!(out.contains("pack=sha256:abcd"), "{out}");
-    }
-
-    #[test]
-    fn detail_carries_provenance_and_the_event_trail() {
-        let out = issue(&detail(), 4000);
-        assert!(
-            out.starts_with("owner/repo#12 Cache-aware routing\nstatus: parked\n"),
-            "{out}"
-        );
-        assert!(out.contains("git_ref: main\n"), "{out}");
-        assert!(
-            !out.contains("codegen_contract:"),
-            "a null field is absent, not empty: {out}"
-        );
-        assert!(
-            out.contains("2026-07-01 scoping -> parked [wren] — scope check failed\n"),
-            "{out}"
-        );
-        assert!(
-            out.contains("run 0192run  failed  score=0.420  cost=$1.50  pod=turn-abc"),
-            "{out}"
-        );
     }
 
     #[test]
@@ -2608,34 +2108,6 @@ mod tests {
     }
 
     #[test]
-    fn turn_lines_are_one_per_pod() {
-        let list: Vec<dto::Turn> = serde_json::from_str(
-            r#"[{"pod_name":"turn-abc","kind":"scope","issue_key":"owner/repo#12","state":"failed",
-                 "cost_tag":"scope","result":null,
-                 "error":{"text":"timed out waiting for a verdict","truncated":true},
-                 "created_at":"2026-07-01T10:00:00Z","updated_at":"2026-07-01T10:20:00Z",
-                 "terminal_at":"2026-07-01T10:20:00Z"}]"#,
-        )
-        .expect("parse");
-        let out = turns(&list);
-        assert_eq!(out.lines().next().expect("header"), "1 turns");
-        let row = out.lines().nth(2).expect("the row");
-        assert!(
-            row.starts_with("turn-abc  scope  failed  owner/repo#12"),
-            "{row}"
-        );
-        // The list truncates `error`; the one-line view doesn't print it at all, so nothing lies.
-        assert!(!out.contains("timed out"), "{out}");
-
-        let full = turn(&list[0]);
-        assert!(full.starts_with("turn-abc [scope/failed]\n"), "{full}");
-        assert!(
-            full.contains("timed out waiting for a verdict… [truncated; see `issue <key>`]"),
-            "{full}"
-        );
-    }
-
-    #[test]
     fn contracts_name_themselves_or_say_there_are_none() {
         let c: dto::BrokerContracts =
             serde_json::from_str(r#"{"names":["epp-measure","vllm-bench"]}"#).expect("parse");
@@ -2669,123 +2141,23 @@ mod tests {
     }
 
     #[test]
-    fn approvals_list_the_open_ones_and_the_kept_prs() {
+    fn approvals_list_the_pending_imports() {
         let d: dto::Approvals = serde_json::from_str(
-            r#"{"awaiting_approval":[{"key":"owner/repo#12","repo":"owner/repo","scope_id":7,
-                 "approval_pr":"https://github.com/owner/repo/pull/9","stale":true}],
-                "pending_imports":[{"id":"01a1a85b","repo":"o/domains","path":"domains/backport",
+            r#"{"pending_imports":[{"id":"01a1a85b","repo":"o/domains","path":"domains/backport",
                  "rev":"9866066da67cc9c461eeeadaa7122b91de06bf03","proposed_by":"weaton",
-                 "created_at":"2026-11-04T20:58:28Z","compiles":true,"diagnostics":1,"draft_id":null}],
-                "kept_prs":[{"issue":"owner/repo#3","pr_url":"https://github.com/owner/repo/pull/4"}]}"#,
+                 "created_at":"2026-11-04T20:58:28Z","compiles":true,"diagnostics":1,"draft_id":null}]}"#,
         )
         .expect("parse");
-        assert_eq!(d.waiting(), 2, "a scope to approve and an import to settle");
+        assert_eq!(d.waiting(), 1);
         let out = approvals(&d);
-        assert!(out.starts_with("1 awaiting approval\n"), "{out}");
-        assert!(out.contains("1 pending imports\n"), "{out}");
+        assert!(out.starts_with("1 pending imports\n"), "{out}");
         assert!(
             out.contains("01a1a85b") && out.contains("o/domains/domains/backport  9866066da67c"),
             "{out}"
         );
-        assert!(
-            out.contains("STALE"),
-            "a stale pack must not look approvable: {out}"
-        );
-        assert!(
-            out.contains("1 kept PRs\nowner/repo#3  https://github.com/owner/repo/pull/4"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn approval_for_one_issue_prints_the_pr_and_the_pack() {
-        let out = approval_detail("owner/repo#12", &detail());
-        assert!(out.contains("scope 7  pack sha256:abcd"), "{out}");
-        assert!(
-            out.contains("https://github.com/owner/repo/pull/9"),
-            "{out}"
-        );
-        assert!(out.contains("approved: NOT YET"), "{out}");
-    }
-
-    /// Approving a scope accepts its exposure, so the approval surface prints it.
-    #[test]
-    fn approval_prints_the_exposure_it_binds_to() {
-        let mut d = detail();
-        {
-            let scope = &mut d.scopes[0].scope;
-            scope.exposure.lines = vec![
-                "outputs:".to_string(),
-                "  draft-pr x1 -> owner/repo".to_string(),
-                "capabilities:".to_string(),
-                "  credential GH_TOKEN (agent) github".to_string(),
-            ];
-            scope.exposure.digest = Some("sha256:expo".to_string());
-        }
-        let out = approval_detail("owner/repo#12", &d);
-        assert!(out.contains("exposure sha256:expo"), "{out}");
-        assert!(out.contains("  draft-pr x1 -> owner/repo"), "{out}");
-
-        d.scopes[0].scope.exposure.approved_digest = Some("sha256:older".to_string());
-        let out = approval_detail("owner/repo#12", &d);
-        assert!(
-            out.contains("approval bound to exposure sha256:older")
-                && out.contains("WARNING: the stored exposure has changed"),
-            "an approval that bound to a different blast radius says so: {out}"
-        );
-    }
-
-    /// A revision registered by an engine with no exposure extraction renders the controller's
-    /// undeclared marker rather than a blank section.
-    #[test]
-    fn approval_prints_the_undeclared_marker_for_a_legacy_revision() {
-        let mut d = detail();
-        d.scopes[0].scope.exposure.lines = vec![
-            "outputs undeclared (registered by an engine with no exposure extraction)".to_string(),
-        ];
-        let out = approval_detail("owner/repo#12", &d);
-        assert!(out.contains("exposure (none stored)"), "{out}");
-        assert!(out.contains("outputs undeclared"), "{out}");
-    }
-
-    #[test]
-    fn approval_says_so_when_there_is_none() {
-        let mut d = detail();
-        d.scopes.clear();
         assert_eq!(
-            approval_detail("owner/repo#12", &d),
-            "owner/repo#12: no scope has an approval PR (status parked)\n"
-        );
-    }
-
-    /// The reason the renderers exist at all. If this stops holding, the module is not paying for
-    /// itself.
-    #[test]
-    fn rendering_beats_the_raw_json_by_a_lot() {
-        // The same two rows the other tests use, as the controller would serialize them.
-        let raw = serde_json::to_string(&serde_json::json!([
-            {"key":"owner/repo#12","repo":"owner/repo",
-             "kind":{"type":"github","owner":"owner","repo":"repo","number":12},
-             "tier":"T1","status":"awaiting_approval","priority":40,"evidence_url":null,
-             "parked_reason":null,"parked_by":null,"updated_at":"2026-07-01T11:00:00Z",
-             "upstream_updated_at":"2026-06-30T09:00:00Z","title":"Cache-aware request routing",
-             "author":"someone","labels":["routing"],"pr_url":null,"stale_closable":false,
-             "git_ref":null,"codegen_contract":null},
-            {"key":"scenario:0192f4a1-8c3e-7000-9abc-1234567890ab","repo":"owner/other",
-             "kind":{"type":"scenario","id":"0192f4a1-8c3e-7000-9abc-1234567890ab"},
-             "tier":"T1","status":"scoping","priority":50,"evidence_url":null,
-             "parked_reason":{"text":"the ranker found the ask already implemented and the","truncated":true},
-             "parked_by":"machine","updated_at":"2026-07-02T08:00:00Z","upstream_updated_at":null,
-             "title":"Adopt the EPP calibration scenario and drive it to a measured candidate set",
-             "author":null,"labels":[],"pr_url":null,"stale_closable":true,
-             "git_ref":"nv_dev","codegen_contract":"epp-measure"}
-        ]))
-        .expect("encode")
-        .len();
-        let rendered = issues(&issue_list(), issue_list().len()).len();
-        assert!(
-            rendered * 2 < raw,
-            "rendered {rendered} bytes vs raw {raw}: not worth the module"
+            approvals(&serde_json::from_str("{}").expect("parse")),
+            "no pending imports\n"
         );
     }
 

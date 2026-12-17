@@ -1,16 +1,13 @@
-//! The Admin page: the controller's settings and their overrides, the autopilot flag, who has
-//! access, and the repos discovery sweeps.
+//! The Admin page: the controller's settings and their overrides, and who has access.
 
-use crux::dto::{Autopilot, Knob, WatchedRepo};
+use crux::dto::Knob;
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, TextInput};
 
 use crate::App;
-use crate::admin::{Action, relative};
+use crate::admin::Action;
 use crate::overrides::{parse, shown, with, without};
-use crate::ui::desk::{
-    card, confirm, fact, field, frame, heading, landed, none, now, pills, scrolled, stacked,
-};
+use crate::ui::desk::{card, fact, field, frame, heading, landed, pills, scrolled, stacked};
 use crate::ui::{Paint, tag};
 
 pub(crate) fn page(app: &App, p: &Paint) -> El {
@@ -65,10 +62,6 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
         ),
         Err(standin) => *standin,
     };
-    let autopilot = match landed(&admin.autopilot, "the autopilot flag", p) {
-        Ok(flag) => autopilot_row(flag, app, p),
-        Err(standin) => *standin,
-    };
     let access = match landed(&admin.access, "the access lists", p) {
         Ok(access) => {
             let listed = |names: &[String]| {
@@ -88,17 +81,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                     listed(&access.operators),
                     p,
                 ))
-                .child(fact(
-                    "Repo orgs",
-                    "admin-orgs",
-                    listed(&access.allowed_orgs),
-                    p,
-                ))
         }
-        Err(standin) => *standin,
-    };
-    let repos = match landed(&admin.repos, "the repos", p) {
-        Ok(repos) => repos_list(repos, app, p),
         Err(standin) => *standin,
     };
     page.child(scrolled(
@@ -108,9 +91,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
             .w_full()
             .gap(16.0)
             .child(reason)
-            .child(section("admin-autopilot-card", "Autopilot", autopilot))
             .child(section("admin-settings-card", "Settings", settings))
-            .child(section("admin-repos-card", "Repos", repos))
             .child(section("admin-access-card", "Access", access)),
         p,
     ))
@@ -234,165 +215,4 @@ fn knob_row(knob: &Knob, knobs: &[Knob], app: &App, p: &Paint) -> El {
             .build(p.k)
             .key(format!("knob-cancel-{}", knob.name)),
     )
-}
-
-fn autopilot_row(flag: &Autopilot, app: &App, p: &Paint) -> El {
-    let mut said = vec![if flag.enabled { "on" } else { "off" }.to_string()];
-    if let Some(by) = &flag.changed_by {
-        said.push(format!("by {by}"));
-    }
-    if let Some(at) = &flag.changed_at {
-        said.push(relative(at, now()));
-    }
-    if let Some(reason) = flag.reason.as_ref().filter(|r| !r.is_empty()) {
-        said.push(reason.clone());
-    }
-    let (enabled, why) = (flag.enabled, why(app));
-    let reason = why.clone();
-    row()
-        .key("admin-autopilot")
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(
-            text(said.join(" \u{b7} "))
-                .font(p.k.ty.ui)
-                .color(p.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            Button::new(if enabled { "Turn off" } else { "Turn on" })
-                .variant(ButtonVariant::Neutral)
-                .disabled(why.is_empty() || app.remote.desk.busy())
-                .on_press(move |app: &mut App| {
-                    app.act(Action::SetAutopilot {
-                        enabled: !enabled,
-                        reason: reason.clone(),
-                    })
-                })
-                .build(p.k)
-                .key("admin-autopilot-toggle"),
-        )
-        .child(
-            Button::new("Reconcile now")
-                .variant(ButtonVariant::Ghost)
-                .disabled(app.remote.desk.busy())
-                .on_press(|app: &mut App| app.act(Action::Reconcile))
-                .build(p.k)
-                .key("admin-reconcile"),
-        )
-}
-
-fn repos_list(repos: &[WatchedRepo], app: &App, p: &Paint) -> El {
-    let now = now();
-    let mut sorted: Vec<&WatchedRepo> = repos.iter().collect();
-    sorted.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.repo.cmp(&b.repo)));
-    let rows: Vec<El> = sorted
-        .into_iter()
-        .map(|repo| repo_row(repo, now, app, p))
-        .collect();
-    let listed = if rows.is_empty() {
-        none("admin-repos-none", "None", p)
-    } else {
-        stacked("admin-repos", rows, p)
-    };
-    let typed = app.remote.desk.new_repo.text.trim().to_string();
-    let why = why(app);
-    let ready = typed.split_once('/').is_some_and(|(owner, name)| {
-        !owner.is_empty() && !name.is_empty() && !typed.contains(char::is_whitespace)
-    }) && !why.is_empty()
-        && !app.remote.desk.busy();
-    col().w_full().gap(10.0).child(listed).child(
-        row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                TextInput::new(&app.remote.desk.new_repo)
-                    .placeholder("owner/name")
-                    .width(Some(320.0))
-                    .on_edit(|app: &mut App| &mut app.remote.desk.new_repo)
-                    .build(p.k)
-                    .key("admin-repo-name"),
-            )
-            .child(
-                Button::new("Watch")
-                    .variant(ButtonVariant::Submit)
-                    .disabled(!ready)
-                    .on_press(move |app: &mut App| {
-                        app.act(Action::AddRepo {
-                            repo: typed.clone(),
-                            justification: why.clone(),
-                        })
-                    })
-                    .build(p.k)
-                    .key("admin-repo-add"),
-            ),
-    )
-}
-
-fn repo_row(repo: &WatchedRepo, now: i64, app: &App, p: &Paint) -> El {
-    let mut counts = vec![format!("{} total", repo.total)];
-    for (n, what) in [
-        (repo.running, "running"),
-        (repo.pr_open, "PRs open"),
-        (repo.parked, "parked"),
-        (repo.done, "done"),
-    ] {
-        if n > 0 {
-            counts.push(format!("{n} {what}"));
-        }
-    }
-    if let Some(at) = &repo.watermark {
-        counts.push(format!("swept {}", relative(at, now)));
-    }
-    let mut line = row()
-        .key(format!("repo-{}", repo.repo))
-        .w_full()
-        .py(8.0)
-        .gap(10.0)
-        .center_y()
-        .child(
-            text(repo.repo.clone())
-                .font(p.mono(12.0, 520.0))
-                .color(p.c.text_base),
-        )
-        .children(repo.paused.then(|| tag("paused", p)))
-        .child(
-            text(counts.join(" \u{b7} "))
-                .font(p.mono(12.0, 420.0))
-                .color(p.c.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
-    if !repo.watched || !repo.repo.contains('/') {
-        return line;
-    }
-    let (name, paused) = (repo.repo.clone(), repo.paused);
-    line = line.child(
-        Button::new(if paused { "Resume" } else { "Pause" })
-            .variant(ButtonVariant::Ghost)
-            .disabled(app.remote.desk.busy())
-            .on_press(move |app: &mut App| {
-                app.act(Action::PauseRepo {
-                    repo: name.clone(),
-                    paused: !paused,
-                })
-            })
-            .build(p.k)
-            .key(format!("repo-pause-{}", repo.repo)),
-    );
-    line.child(confirm(
-        format!("repo-unwatch-{}", repo.repo),
-        &format!("repo-unwatch:{}", repo.repo),
-        ("Unwatch", "Confirm unwatch"),
-        true,
-        Action::UnwatchRepo {
-            repo: repo.repo.clone(),
-        },
-        app,
-        p,
-    ))
 }

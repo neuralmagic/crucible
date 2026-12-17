@@ -229,7 +229,7 @@ const CLASS_STYLES: [(&str, &str); 6] = [
         "fill:#076678,color:#fbf1c7,stroke:#83a598,stroke-width:2px",
     ),
     (
-        "grade",
+        "report",
         "fill:#d65d0e,color:#fbf1c7,stroke:#fe8019,stroke-width:3px",
     ),
     ("reduce", "fill:#d79921,color:#282828"),
@@ -291,16 +291,10 @@ fn render_mermaid_styled(
             TaskKind::Agent { .. } => ("([", "])", CLASS_STYLES[0]),
             TaskKind::Command { .. } => ("[", "]", CLASS_STYLES[1]),
             TaskKind::Evaluate { .. } => ("([", "])", CLASS_STYLES[2]),
-            TaskKind::Engine {
-                op: crate::plan::ir::EngineOp::Grade,
-                ..
-            } => ("{{", "}}", CLASS_STYLES[3]),
             TaskKind::TopK { .. } => ("{{", "}}", CLASS_STYLES[4]),
             TaskKind::Route { .. } => ("{", "}", CLASS_STYLES[4]),
             TaskKind::Report { .. } => ("[[", "]]", CLASS_STYLES[3]),
-            TaskKind::Call { .. } | TaskKind::Engine { .. } | TaskKind::Block(_) => {
-                ("[[", "]]", CLASS_STYLES[5])
-            }
+            TaskKind::Call { .. } | TaskKind::Block(_) => ("[[", "]]", CLASS_STYLES[5]),
         };
         let mut detail = match &t.task {
             TaskKind::Agent { harness, model, .. } => format!(
@@ -335,7 +329,6 @@ fn render_mermaid_styled(
             TaskKind::Command { .. }
             | TaskKind::Evaluate { .. }
             | TaskKind::Report { .. }
-            | TaskKind::Engine { .. }
             | TaskKind::Block(_) => String::new(),
             TaskKind::TopK { k, .. } => format!("<br/>k={k}"),
             TaskKind::Call { alias, target, .. } => {
@@ -366,14 +359,7 @@ fn render_mermaid_styled(
         if styling == Styling::PerNode {
             styles.push_str(&format!("    style {id} {props}\n"));
         }
-        if matches!(
-            t.task,
-            TaskKind::Evaluate { .. }
-                | TaskKind::Engine {
-                    op: crate::plan::ir::EngineOp::Grade,
-                    ..
-                }
-        ) {
+        if matches!(t.task, TaskKind::Evaluate { .. }) {
             measurement_nodes.push(node);
         } else {
             regular_nodes.push(node);
@@ -576,7 +562,7 @@ config:
     })
 }
 
-#[cfg(any(feature = "autoresearch", test))]
+#[cfg(test)]
 /// Render a validated graph to PNG.
 pub fn render_png_to(
     plan: &ValidPlan,
@@ -856,11 +842,7 @@ impl crate::plan::run::Engine for FullEngine {
             start,
         )?;
         if let Some(opts) = self.interactive.take() {
-            let playbook = loaded
-                .workflow
-                .as_ref()
-                .is_some_and(|w| w.workflow_type == crate::plan::workflow::WorkflowType::Playbook);
-            if !playbook {
+            if loaded.workflow.is_none() {
                 return Err(InteractiveNeedsPlaybook {
                     manifest: manifest.display().to_string(),
                 }
@@ -1548,14 +1530,14 @@ mod tests {
             [budget]
             usd = 1.0
             [[task]]
-            name = "apply"
-            kind = "engine"
-            op = "apply"
+            name = "build"
+            kind = "command"
+            command = "./build.sh"
             [[task]]
             name = "correctness"
             kind = "evaluate"
             command = "./correctness.sh"
-            depends_on = ["apply"]
+            depends_on = ["build"]
             [[task]]
             name = "latency"
             kind = "evaluate"
@@ -1571,19 +1553,11 @@ mod tests {
             depends_on = ["correctness"]
             isolation = "worktree"
             required = false
-            [[task]]
-            name = "grade"
-            kind = "engine"
-            op = "grade"
-            source = "latency"
-            depends_on = ["latency", "racecheck"]
-            join = "passed"
         "#;
         let plan = Plan::from_toml_str(src).unwrap().validate().unwrap();
         let mermaid = render_mermaid(&plan, &BTreeSet::new());
         assert!(mermaid.contains("subgraph measurement[\"Measurement\"]"));
         assert!(mermaid.contains(":::evaluate"), "{mermaid}");
-        assert!(mermaid.contains(":::grade"), "{mermaid}");
         assert!(
             mermaid.contains("classDef evaluate fill:#076678"),
             "{mermaid}"
@@ -1599,7 +1573,6 @@ mod tests {
             render_mermaid_styled(&plan, &BTreeSet::new(), Styling::PerNode, Metadata::Preview);
         assert!(!raster.contains(":::"), "{raster}");
         assert!(raster.contains("style t1 fill:#076678"), "{raster}");
-        assert!(raster.contains("style t4 fill:#d65d0e"), "{raster}");
         assert!(raster.contains("correctness<br/>run: ./correctness.sh"));
         assert!(raster.contains("latency<br/>run: ./latency.sh<br/>pass: score &lt;= 12.5"));
 

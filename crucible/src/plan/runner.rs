@@ -345,14 +345,12 @@ impl ShellRunner {
                 severity_field,
                 ..
             } => {
-                return match crucible_broker::report::deliver(
+                return match crate::plan::report::deliver(
                     Some(template),
-                    result
-                        .as_ref()
-                        .map(|name| crucible_broker::report::Selection {
-                            task: &name.0,
-                            severity_field: severity_field.as_ref().map(|field| field.0.as_str()),
-                        }),
+                    result.as_ref().map(|name| crate::plan::report::Selection {
+                        task: &name.0,
+                        severity_field: severity_field.as_ref().map(|field| field.0.as_str()),
+                    }),
                 ) {
                     Ok(output) => Attempt {
                         outcome: AttemptOutcome::Pass(
@@ -389,11 +387,6 @@ impl ShellRunner {
             TaskKind::TopK { .. } => {
                 // The executor owns reducers; reaching the runner is an executor bug.
                 return Attempt::failed(0.0, "reducer task reached the runner".to_string());
-            }
-            TaskKind::Engine { .. } => {
-                // Engine ops only exist in the loop's canonical template; its runner
-                // handles them, this one can't.
-                return Attempt::failed(0.0, "engine task reached a non-loop runner".to_string());
             }
         }
         let record = |output: Output| {

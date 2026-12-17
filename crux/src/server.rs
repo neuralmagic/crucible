@@ -11,10 +11,7 @@ use crate::ops::drafts::{
     DraftCreate, DraftDelete, DraftDiff, DraftFiles, DraftGraduate, DraftLaunch, DraftLog,
     DraftPreview, DraftPublish, DraftPull, DraftPush, DraftSaveFiles,
 };
-use crate::ops::issues::{
-    Adopt, ApprovalDetail, Approvals, Approve, Bump, Contracts, Issue, Issues, Park, Reconcile,
-    Redispatch, Turn, Turns, Unpark,
-};
+use crate::ops::issues::{Approvals, Contracts, Park, Reconcile, Unpark};
 use crate::ops::launches::{
     ScheduleFire, ScheduleTestFire, Schedules, Watch, Watches, Webhook, WebhookDeliveries, Webhooks,
 };
@@ -59,31 +56,6 @@ impl CrucibleMcp {
             .unwrap_or_else(|e| format!("error: {e:#}"))
     }
 
-    #[tool(
-        description = "List controller issues as a compact table: KEY STATUS TIER REF CONTRACT \
-        UPSTREAM TITLE. Scenario issues have no upstream. Filter by kind/status; newest first, \
-        capped at `limit` rows (default 50)."
-    )]
-    async fn crucible_issues(&self, Parameters(a): Parameters<Issues>) -> String {
-        self.run(&a).await
-    }
-
-    #[tool(
-        description = "One issue in full: provenance, the whole park reason, every scope with its \
-        approval PR and pack digest, each run and candidate, and the state-transition trail."
-    )]
-    async fn crucible_issue(&self, Parameters(a): Parameters<Issue>) -> String {
-        self.run(&a).await
-    }
-
-    #[tool(
-        description = "Adopt a scenario: create a controller issue with no upstream. Returns the \
-        new key. A 422 names the field that failed, verbatim."
-    )]
-    async fn crucible_adopt(&self, Parameters(a): Parameters<Adopt>) -> String {
-        self.run(&a).await
-    }
-
     #[tool(description = "Park an issue: stop working it, and record why.")]
     async fn crucible_park(&self, Parameters(a): Parameters<Park>) -> String {
         self.run(&a).await
@@ -94,34 +66,11 @@ impl CrucibleMcp {
         self.run(&a).await
     }
 
-    #[tool(description = "Change an issue's priority. Higher runs sooner.")]
-    async fn crucible_bump(&self, Parameters(a): Parameters<Bump>) -> String {
-        self.run(&a).await
-    }
-
     #[tool(
         description = "Wake the controller's reconcile loop. Takes no issue key (it is a full \
         pass), returns before the pass runs, and repeated calls coalesce."
     )]
     async fn crucible_reconcile(&self, Parameters(a): Parameters<Reconcile>) -> String {
-        self.run(&a).await
-    }
-
-    #[tool(description = "Re-dispatch an issue's run. Costs money; the justification is recorded.")]
-    async fn crucible_redispatch(&self, Parameters(a): Parameters<Redispatch>) -> String {
-        self.run(&a).await
-    }
-
-    #[tool(
-        description = "List work-pod turns: POD KIND STATE ISSUE CREATED. Filter by issue, kind, \
-        or state. Use crucible_turn for one turn's full failure chain."
-    )]
-    async fn crucible_turns(&self, Parameters(a): Parameters<Turns>) -> String {
-        self.run(&a).await
-    }
-
-    #[tool(description = "One turn with its result and error text intact.")]
-    async fn crucible_turn(&self, Parameters(a): Parameters<Turn>) -> String {
         self.run(&a).await
     }
 
@@ -144,31 +93,12 @@ impl CrucibleMcp {
         self.run(&a).await
     }
 
-    #[tool(
-        description = "The broker contract names this controller accepts — the only legal values \
-        for crucible_adopt's codegen_contract."
-    )]
+    #[tool(description = "The broker contract names this controller accepts.")]
     async fn crucible_contracts(&self, Parameters(a): Parameters<Contracts>) -> String {
         self.run(&a).await
     }
 
-    #[tool(
-        description = "Approve a scenario or jira issue's scope pack, opening the approval to a run. \
-        GitHub issues approve on their draft PR instead; use crucible_approval for that URL."
-    )]
-    async fn crucible_approve(&self, Parameters(a): Parameters<Approve>) -> String {
-        self.run(&a).await
-    }
-
-    #[tool(
-        description = "One issue's approval gate: the PR URL to act on and the pack digest under \
-        it, plus whether anyone has approved."
-    )]
-    async fn crucible_approval(&self, Parameters(a): Parameters<ApprovalDetail>) -> String {
-        self.run(&a).await
-    }
-
-    #[tool(description = "Every scope currently awaiting approval, plus the PRs already kept.")]
+    #[tool(description = "Pack imports waiting to be registered or discarded.")]
     async fn crucible_approvals(&self, Parameters(a): Parameters<Approvals>) -> String {
         self.run(&a).await
     }
@@ -402,7 +332,7 @@ impl CrucibleMcp {
         self.run(&a).await
     }
 
-    #[tool(description = "One run with its candidates, as JSON.")]
+    #[tool(description = "One run, as JSON.")]
     async fn crucible_run(&self, Parameters(a): Parameters<Run>) -> String {
         self.run(&a).await
     }
@@ -526,22 +456,15 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(names.len(), 50, "tools: {names:?}");
+        assert_eq!(names.len(), 41, "tools: {names:?}");
         for required in [
-            "crucible_issues",
             "crucible_draft_delete",
             "crucible_playbook_caps",
             "crucible_secrets",
             "crucible_secret_bind",
-            "crucible_issue",
-            "crucible_adopt",
             "crucible_park",
             "crucible_unpark",
-            "crucible_bump",
             "crucible_reconcile",
-            "crucible_redispatch",
-            "crucible_turns",
-            "crucible_turn",
             "crucible_graph",
             "crucible_run_log",
             "crucible_watches",
@@ -550,8 +473,6 @@ mod tests {
             "crucible_webhook",
             "crucible_webhook_deliveries",
             "crucible_contracts",
-            "crucible_approve",
-            "crucible_approval",
             "crucible_playbook_import",
             "crucible_draft_pull",
             "crucible_draft_push",
@@ -582,26 +503,6 @@ mod tests {
                 "{required} missing: {names:?}"
             );
         }
-    }
-
-    /// The tool description is the only schema the calling model sees, so the status vocabulary in
-    /// it has to be the controller's, hyphens included.
-    #[test]
-    fn the_issue_status_description_names_the_statuses_the_controller_accepts() {
-        let (schema, _) = tool_of("crucible_issues");
-        for accepted in crate::dto::IssueStatus::ALL {
-            assert!(
-                schema.contains(accepted.wire()),
-                "{accepted} missing: {schema}"
-            );
-        }
-        for invented in ["scoping", "awaiting_approval"] {
-            assert!(
-                !schema.contains(invented),
-                "{invented} still advertised: {schema}"
-            );
-        }
-        assert!(schema.contains("limit"), "{schema}");
     }
 
     /// A model that reads only the schema has to learn two things from it: a push carries the base

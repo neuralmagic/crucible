@@ -31,23 +31,23 @@ async function finished(page: Page): Promise<void> {
   );
 }
 
-const ISSUE = /\/api\/issues\/playbook(%3A|:)survey(%3A|:)0199$/;
+/// Launch 0199 as the controller reports it once it has run for `secs`.
+async function ranFor(page: Page, secs: number): Promise<void> {
+  const detail = ROUTES['/api/playbook-runs/playbook:survey:0199'];
+  if (typeof detail !== 'object' || detail === null || Array.isArray(detail)) {
+    throw new Error('launch 0199 fixture is not an object');
+  }
+  const body = { ...detail, wall_secs: secs };
+  await page.route('**/api/playbook-runs/playbook%3Asurvey%3A0199', (route: Route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }),
+  );
+}
 
 test.describe('the launch header', () => {
   /// The header names the playbook and links its run; the key is there to copy, not to read.
   test('leads with the playbook, its run and how long it ran', async ({ page }) => {
     await stubApi(page);
-    await page.route(ISSUE, (route: Route) =>
-      route.fulfill({
-        json: {
-          issue: {},
-          events: [
-            { key: 'playbook:survey:0199', from: 'new', to: 'running', ts: '2026-10-27T01:53:04Z' },
-            { key: 'playbook:survey:0199', from: 'running', to: 'done', ts: '2026-10-27T02:03:19Z' },
-          ],
-        },
-      }),
-    );
+    await ranFor(page, 615);
     await ready(page, LAUNCH);
 
     await expect(page.getByRole('heading', { level: 1 })).toHaveText('survey');
@@ -62,14 +62,6 @@ test.describe('the launch header', () => {
   /// A run that is still going has no wall time to show yet.
   test('shows no wall time while the launch runs', async ({ page }) => {
     await stubApi(page);
-    await page.route(ISSUE, (route: Route) =>
-      route.fulfill({
-        json: {
-          issue: {},
-          events: [{ key: 'playbook:survey:0199', from: 'new', to: 'running', ts: '2026-10-27T01:53:04Z' }],
-        },
-      }),
-    );
     await ready(page, LAUNCH);
     await expect(page.getByRole('heading', { level: 1 })).toHaveText('survey');
     await expect(page.getByTestId('wall-time')).toHaveCount(0);

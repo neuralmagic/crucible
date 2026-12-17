@@ -13,9 +13,6 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[cfg(feature = "autoresearch")]
-use crate::report::session::SessionAction;
-
 const LEDGER_FILE: &str = "agent-sessions.json";
 const LOCK_FILE: &str = ".agent-sessions.json.lock";
 
@@ -41,15 +38,6 @@ pub(crate) struct SessionTurn {
 impl SessionTurn {
     pub(crate) fn is_resume(&self) -> bool {
         self.completed_turns > 0
-    }
-
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn action(&self) -> SessionAction {
-        if self.is_resume() {
-            SessionAction::Resumed
-        } else {
-            SessionAction::Started
-        }
     }
 }
 
@@ -155,19 +143,6 @@ pub(crate) fn commit_if_ok(
     commit(state, turn)
         .err()
         .map(|e| format!("committing agent session failed: {e:#}"))
-}
-
-#[cfg(feature = "autoresearch")]
-/// A resumed turn gets the follow-up prompt when the caller has one.
-pub(crate) fn effective_prompt<'a>(
-    prepared: Option<&SessionTurn>,
-    prompt: &'a str,
-    resume_prompt: Option<&'a str>,
-) -> &'a str {
-    match prepared {
-        Some(turn) if turn.is_resume() => resume_prompt.unwrap_or(prompt),
-        _ => prompt,
-    }
 }
 
 #[cfg(test)]

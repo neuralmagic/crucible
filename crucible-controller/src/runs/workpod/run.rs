@@ -2,35 +2,23 @@
 
 use crate::client::Db;
 use crate::config::ControllerCfg;
-#[cfg(feature = "autoresearch")]
-use crate::issues::engine;
 use crate::playbooks::providers::AgentSelection;
-#[cfg(feature = "autoresearch")]
-use crate::runs::workpod::spec::{self, TurnSpec as _};
 use crate::runs::workpod::*;
 use anyhow::{Context, Result, bail};
 use crucible::deploy::{
     DigestResolver, PACK_TARBALL_KEY, PackDelivery, PlaybookLaunch, RenderOpts, render_yaml,
 };
 use crucible_contract::pack_tree::{PackFilePath, TreeDigest};
-#[cfg(feature = "autoresearch")]
-use crucible_contract::verdict::Ruled;
-#[cfg(feature = "autoresearch")]
-use crucible_contract::{ArtifactKind, content_digest};
-#[cfg(feature = "autoresearch")]
-use crucible_contract::{ArtifactRef, Envelope, EnvelopeKind};
 use k8s_openapi::api::core::v1::{ConfigMap, Container, EnvVar, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(feature = "autoresearch")]
-use std::time::Duration;
 
 // ---------------------------------------------------------------------------------------------
-// WorkKind::Run — the full autoresearch loop pod, folded onto the primitive. Rendered from the pack
-// manifest exactly as before, but dispatched + tracked + GC'd through `work_pods`. Its collection is
+// The run pod. Rendered from the pack manifest, dispatched + tracked + GC'd through `work_pods`. Its
+// collection is
 // out-of-band: the shared pod watch drives the `session.jsonl` ingest, so the dispatch here only ever
 // CREATEs the pod (never blocks a reconcile for the run's multi-hour life).
 // ---------------------------------------------------------------------------------------------
@@ -93,9 +81,6 @@ impl RunPodRender {
             crucible_contract::ENV_RUN_DISPLAY_NAME,
             self.name.as_str(),
         );
-        if let Some(item) = self.opts.tracker_item(&self.issue_key) {
-            set_container_env(&mut pod, crate::runs::engine::ITEM_ENV, item);
-        }
         if let Some(url) = self.public_url.as_deref() {
             set_container_env(
                 &mut pod,
@@ -125,77 +110,28 @@ pub fn run_pod_name(run_id: &str) -> String {
     format!("{prefix}{sani}")
 }
 
-/// What a run pod is launched with, beyond the pack itself. Grouped rather than passed as five
-/// adjacent scalars: the loop's knobs and a playbook's are different sets, and the enum is what
-/// keeps a playbook from silently inheriting the loop's `--iterations`.
+/// What a run pod is launched with, beyond the pack itself: the values and ceilings come off the
+/// stored launch row rather than the controller's config.
 #[derive(Debug, Clone, PartialEq)]
-pub enum RunRenderOpts {
-    /// The scored autoresearch loop: the controller's iteration + budget knobs, and the fork a
-    /// kept candidate opens its draft PR against.
-    Loop {
-        iterations: u32,
-        max_cost: f64,
-        pr_repo: Option<String>,
-        agent: AgentSelection,
-    },
-    /// One launch of a playbook pack: the graph runs once, so no iteration budget, and the values
-    /// and ceilings come off the stored launch row rather than the controller's config.
-    Playbook {
-        params: Vec<(String, String)>,
-        bounds: crate::model::LaunchBounds,
-        agent: AgentSelection,
-        /// The finished run this launch reruns.
-        rerun: Option<crate::launches::model::RerunOf>,
-        /// The manifest variant the run reads.
-        variant: Option<crucible::manifest::variant::VariantName>,
-        interactive_mux: Option<crucible::deploy::InteractiveMux>,
-    },
+pub struct RunRenderOpts {
+    pub params: Vec<(String, String)>,
+    pub bounds: crate::model::LaunchBounds,
+    pub agent: AgentSelection,
+    /// The finished run this launch reruns.
+    pub rerun: Option<crate::launches::model::RerunOf>,
+    /// The manifest variant the run reads.
+    pub variant: Option<crucible::manifest::variant::VariantName>,
+    pub interactive_mux: Option<crucible::deploy::InteractiveMux>,
 }
 
 impl RunRenderOpts {
-    /// The loop knobs for one issue: the controller's effective iteration + budget knobs, and the
-    /// fork its stored repo opens its kept-commits draft PR against, from `pr_repo_map`. The caller
-    /// passes the repo explicitly because adopted scenarios have opaque `scenario:{uuid}` keys;
-    /// deriving a repo from an issue key works only for GitHub issues. An unmapped repo renders no
-    /// `--pr-repo`, so the loop opens a PR only if the pack's own `[publish] pr_repo` names one.
-    /// Never upstream.
-    pub fn for_loop(cfg: &ControllerCfg, repo: &str, agent: AgentSelection) -> Self {
-        let eff = cfg.effective();
-        RunRenderOpts::Loop {
-            iterations: eff.run_iterations,
-            max_cost: eff.run_max_cost,
-            pr_repo: cfg.pr_repo_for(repo),
-            agent,
-        }
-    }
-
     /// The longest the run can live in seconds: its `max_time` plus its `max_queue`. None when
     /// either is unbounded, since time queued extends the run's deadline without limit.
     pub(crate) fn lifetime_secs(&self) -> Option<u64> {
-        match self {
-            RunRenderOpts::Loop { .. } => None,
-            RunRenderOpts::Playbook { bounds, .. } => bounds
-                .max_queue
-                .as_ref()
-                .map(|max_queue| bounds.max_time.secs().saturating_add(max_queue.secs())),
-        }
-    }
-
-    /// The harness + model this run renders with, whichever kind it is.
-    pub(crate) fn agent(&self) -> &AgentSelection {
-        match self {
-            RunRenderOpts::Loop { agent, .. } | RunRenderOpts::Playbook { agent, .. } => agent,
-        }
-    }
-
-    /// The tracker item this run is parameterized by, exported as
-    /// [`crate::runs::engine::ITEM_ENV`]. A playbook launch has no upstream item, so the engine's
-    /// `tracker-comment` default resolves to nothing and refuses every write of that kind.
-    pub(crate) fn tracker_item<'a>(&self, issue_key: &'a str) -> Option<&'a str> {
-        match self {
-            RunRenderOpts::Loop { .. } => Some(issue_key),
-            RunRenderOpts::Playbook { .. } => None,
-        }
+        self.bounds
+            .max_queue
+            .as_ref()
+            .map(|max_queue| self.bounds.max_time.secs().saturating_add(max_queue.secs()))
     }
 
     /// The engine's render options for this run: what `crucible deploy render --pack` would parse
@@ -208,62 +144,34 @@ impl RunRenderOpts {
         inputs: RunInputs,
         digests: Option<Arc<dyn DigestResolver>>,
     ) -> Result<RenderOpts> {
-        let pack = Some(PackDelivery {
-            configmap_name: format!("{pod_name}-pack"),
-            run_name: pod_name.to_string(),
-            inputs,
-        });
-        let agent = self.agent();
-        let cluster = cluster.map(str::to_string);
-        Ok(match self {
-            RunRenderOpts::Loop {
-                iterations,
-                max_cost,
-                pr_repo,
-                ..
-            } => RenderOpts {
-                iterations: *iterations,
-                max_cost: *max_cost,
-                digests,
-                pr_repo: pr_repo.clone().filter(|r| !r.is_empty()),
-                pack,
-                harness: agent.harness,
-                model: agent.model.clone(),
-                cluster,
-                ..RenderOpts::default()
-            },
-            RunRenderOpts::Playbook {
-                params,
-                bounds,
-                rerun,
-                variant,
-                interactive_mux,
-                ..
-            } => RenderOpts {
-                max_cost: bounds.max_cost,
-                digests,
-                pack,
-                playbook: Some(PlaybookLaunch {
-                    max_time: bounds.max_time.engine()?,
-                    max_cost: bounds.max_cost,
-                    params: params.iter().cloned().collect(),
-                    rerun: rerun.as_ref().map(|r| crucible::deploy::RerunLaunch {
-                        parent: r.run.clone(),
-                        from: r.from.clone(),
-                    }),
-                    variant: variant.clone(),
-                    interactive_mux: *interactive_mux,
+        Ok(RenderOpts {
+            max_cost: self.bounds.max_cost,
+            digests,
+            pack: Some(PackDelivery {
+                configmap_name: format!("{pod_name}-pack"),
+                run_name: pod_name.to_string(),
+                inputs,
+            }),
+            playbook: Some(PlaybookLaunch {
+                max_time: self.bounds.max_time.engine()?,
+                max_cost: self.bounds.max_cost,
+                params: self.params.iter().cloned().collect(),
+                rerun: self.rerun.as_ref().map(|r| crucible::deploy::RerunLaunch {
+                    parent: r.run.clone(),
+                    from: r.from.clone(),
                 }),
-                harness: agent.harness,
-                model: agent.model.clone(),
-                cluster,
-                ..RenderOpts::default()
-            },
+                variant: self.variant.clone(),
+                interactive_mux: self.interactive_mux,
+            }),
+            harness: self.agent.harness,
+            model: self.agent.model.clone(),
+            cluster: cluster.map(str::to_string),
+            ..RenderOpts::default()
         })
     }
 }
 
-/// Render one loop-run pod through the linked engine (`crucible::deploy::render_yaml` with pack
+/// Render one run pod through the linked engine (`crucible::deploy::render_yaml` with pack
 /// delivery, the library form of `crucible deploy render --pack`), returning the parsed, unstamped
 /// [`Pod`] AND the pack [`ConfigMap`] the pod mounts (the pack lives only on the controller PVC,
 /// never baked into the loop image). Blocking (pack + profile reads, image pinning), so the caller
@@ -317,13 +225,8 @@ fn render_run_docs_for_cluster(
 /// at.
 pub type RunInputs = BTreeMap<PackFilePath, Vec<u8>>;
 
-/// The per-run inputs a run of `issue_key` receives beside the pack written at `pack_dir`: its
-/// steering, as the `STEER.md` the run reads, and the cursor file of the schedule that fired it.
-pub(crate) async fn run_inputs(db: &Db, issue_key: &str, pack_dir: &Path) -> Result<RunInputs> {
+pub(crate) async fn run_inputs(db: &Db, issue_key: &str) -> Result<RunInputs> {
     let mut inputs = RunInputs::new();
-    if let Some(steer) = crate::playbooks::packs::steer_md(db.pool(), issue_key, pack_dir).await? {
-        inputs.insert(crate::playbooks::packs::STEER_MD.parse()?, steer);
-    }
     if let Some((path, body)) = crate::launches::schedules::ScheduleStore::new(db.clone())
         .cursor_file(issue_key)
         .await?
@@ -468,7 +371,7 @@ pub fn stamp_run_pod(
         .get_or_insert_with(Default::default)
         .insert(
             WORK_KIND_LABEL.to_string(),
-            WorkKind::Run.label_value().to_string(),
+            crate::runs::workpod::RUN_KIND.to_string(),
         );
     pod.metadata
         .annotations
@@ -639,7 +542,7 @@ pub struct LaunchSecrets {
 /// Record the refusal against the run's metrics and hand back the admission it resolves to.
 fn secrets_refused(db: &Db, reason: String) -> RunAdmission {
     if let Some(m) = db.metrics() {
-        m.record_turn(WorkKind::Run.label_value(), "secrets-refused");
+        m.record_turn(crate::runs::workpod::RUN_KIND, "secrets-refused");
     }
     RunAdmission::SecretsRefused { reason }
 }
@@ -656,7 +559,7 @@ fn secrets_refused(db: &Db, reason: String) -> RunAdmission {
 /// session ingest — never by this primitive.
 ///
 /// The pack ConfigMap delivers exactly `pack`'s tree, refused unless it reads back to
-/// `pack`'s digest, with the run's steering and cursor file beside it ([`RunInputs`]).
+/// `pack`'s digest, with the run's cursor file beside it ([`RunInputs`]).
 ///
 /// The cap counts `issues` at `running` (`count_running`, one run per running issue — today's
 /// authoritative concurrent-run count), not the `work_pods` rows: gating on the existing count
@@ -689,7 +592,7 @@ pub(crate) async fn dispatch_run(
         u32::try_from(crate::runs::store::count_running(db.pool()).await?).unwrap_or(u32::MAX);
     if active >= eff.max_concurrent_pods {
         if let Some(m) = db.metrics() {
-            m.record_turn(WorkKind::Run.label_value(), "capped");
+            m.record_turn(crate::runs::workpod::RUN_KIND, "capped");
         }
         return Ok(RunAdmission::Capped);
     }
@@ -715,7 +618,7 @@ pub(crate) async fn dispatch_run(
             .collect();
     if let Err(failure) = cfg
         .runtime
-        .admit_contract(WorkKind::Run.into(), &targets)
+        .admit_contract(crate::runs::contract::RequestKind::Run, &targets)
         .await
     {
         let rejection = failure.into_rejection()?;
@@ -737,7 +640,7 @@ pub(crate) async fn dispatch_run(
         None => None,
     };
 
-    let inputs = run_inputs(db, issue_key, pack.path()).await?;
+    let inputs = run_inputs(db, issue_key).await?;
 
     // Resolve the scope's bindings BEFORE anything is written: a refusal must leave no work-pod
     // row, no Secret, and no pod behind.
@@ -870,10 +773,10 @@ pub(crate) async fn dispatch_run(
                 location: &location,
                 work_pod: Some(&NewWorkPod {
                     pod_name: pod_name.clone(),
-                    kind: WorkKind::Run.label_value().to_string(),
+                    kind: crate::runs::workpod::RUN_KIND.to_string(),
                     issue_key: Some(issue_key.to_string()),
                     state: WorkPodState::Running,
-                    cost_tag: WorkKind::Run.cost_tag().to_string(),
+                    cost_tag: crate::runs::workpod::RUN_KIND.to_string(),
                     cluster: cluster.clone(),
                 }),
                 stamp_dispatcher: cfg.issues_run_tokens(),
@@ -990,16 +893,11 @@ pub(crate) async fn dispatch_run(
                 );
             }
         }
-        let reads_run = match &opts {
-            RunRenderOpts::Playbook {
-                rerun: Some(rerun), ..
-            } => Some(rerun.run.as_str()),
-            _ => None,
-        };
+        let reads_run = opts.rerun.as_ref().map(|rerun| rerun.run.as_str());
         let lifetime = crate::runs::completion::run_pod_deadline(db, cfg, issue_key, Default::default()).await?;
         let token = crate::runs::pod_token::mint(
             db.pool(),
-            &crate::runs::pod_token::Subject::Run(run_id.to_string()),
+            run_id,
             reads_run,
             lifetime,
         )
@@ -1168,7 +1066,7 @@ pub(crate) async fn dispatch_run(
     match created {
         Ok(()) => {
             if let Some(m) = db.metrics() {
-                m.record_turn(WorkKind::Run.label_value(), "launched");
+                m.record_turn(crate::runs::workpod::RUN_KIND, "launched");
             }
             Ok(RunAdmission::Launched {
                 pod_name,
@@ -1199,12 +1097,7 @@ pub(crate) async fn dispatch_run(
                     "a failed launch left its gateway; the gateway sweep removes it"
                 );
             }
-            if let Err(revoke) = crate::runs::pod_token::revoke(
-                db.pool(),
-                &crate::runs::pod_token::Subject::Run(run_id.to_string()),
-            )
-            .await
-            {
+            if let Err(revoke) = crate::runs::pod_token::revoke(db.pool(), run_id).await {
                 tracing::warn!(
                     error = format!("{revoke:#}"),
                     run_id,
@@ -1220,7 +1113,7 @@ pub(crate) async fn dispatch_run(
             )
             .await;
             if let Some(m) = db.metrics() {
-                m.record_turn(WorkKind::Run.label_value(), "failed");
+                m.record_turn(crate::runs::workpod::RUN_KIND, "failed");
             }
             Err(released.context("dispatching the loop run"))
         }
@@ -1326,640 +1219,4 @@ pub(crate) async fn teardown_run_resources(
             );
         }
     }
-}
-
-/// Prefer the kubelet-captured termination-message envelope, falling back to the marker log scrape
-/// (compat: a new controller reads either an old engine image's marker or a new image's envelope —
-/// both directions). A parseable verdict envelope is authoritative, INCLUDING its `{"error":…}`
-/// no-verdict payload, so only an absent/unparseable/wrong-kind message reaches the marker scrape.
-#[cfg(feature = "autoresearch")]
-pub(crate) fn collect_verdict(message: Option<&str>, logs: &str) -> Result<Ruled> {
-    if let Some(result) = message.and_then(verdict_from_termination) {
-        return result;
-    }
-    parse_verdict_logs(logs)
-}
-
-/// Decode a verdict from the termination message: `Some` once the message parses to a verdict-kind
-/// envelope (the inner `Result` then carries the verdict or the no-verdict error), `None` when the
-/// message isn't our envelope at all (empty, old-image marker text, or a wrong-kind envelope) so the
-/// caller can fall back to the marker scrape.
-#[cfg(feature = "autoresearch")]
-fn verdict_from_termination(message: &str) -> Option<Result<Ruled>> {
-    let env: Envelope = serde_json::from_str(message.trim()).ok()?;
-    if env.kind != EnvelopeKind::Verdict {
-        return None;
-    }
-    let line = serde_json::to_string(&env.payload).ok()?;
-    Some(engine::verdict_from_json_line(&line))
-}
-
-/// What one [`dispatch_grounded_rank`] call decided/produced. The caller's obligations differ per
-/// variant, so this is a real enum instead of a lossy `Option`:
-///   * [`DispatchOutcome::Verdict`] — use it; its cost is ALREADY ledgered (single-booking
-///     invariant, see the collection site below). The caller must NOT ledger it again.
-///   * [`DispatchOutcome::Launched`] — a turn pod was created (fresh, non-blocking) OR one was
-///     already in flight for this issue: either way NO verdict exists yet. The caller defers exactly
-///     like `Queued` (no tier finalize, no text fallback); the completion watch re-drives the issue
-///     on the pod's terminal edge, where the adopt-first pre-pass collects it through the same tail.
-///   * [`DispatchOutcome::Queued`] — the turn is deferred behind the per-kind cap/budget, never
-///     dropped: the caller must NOT finalize a rank from the text verdict; the next reconcile pass
-///     re-enters dispatch and drains the queued row when a slot/budget frees.
-///   * [`DispatchOutcome::Failed`] — the turn ran and produced nothing usable (real error recorded
-///     on the `work_pods` row); the caller keeps the text tier, exactly as the local arm on failure.
-///   * [`DispatchOutcome::AlreadyCollected`] — a concurrent collector (a timeout sweep or a
-///     re-drive) won the row's terminal CAS and is booking the cost + applying the verdict; this
-///     caller must do NOTHING (not finalize, not keep the text tier), the winner owns it.
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, Clone)]
-pub enum DispatchOutcome {
-    Verdict(Ruled),
-    Launched,
-    Queued,
-    Failed,
-    AlreadyCollected,
-}
-
-/// Dispatch one grounded-rank turn on the WorkPod primitive: check the per-kind cap + daily budget
-/// (under the global ceiling the reconcile already holds), then either queue the turn (backpressure —
-/// deduped per issue, drained on a later dispatch, never dropped) or spawn a pod and RETURN
-/// [`DispatchOutcome::Launched`] without awaiting it. See [`DispatchOutcome`] for the caller's
-/// contract.
-///
-/// NON-BLOCKING: the turn pod runs 5-40 minutes; the single serial queue worker must never park on
-/// one, or the per-kind concurrency cap can't fan out (at most one turn would ever run). So dispatch
-/// creates the pod and returns; the completion watch re-drives the issue on the pod's terminal edge,
-/// where the adopt-first reconcile pre-pass collects it through the shared tail. A hung pod is reaped
-/// out-of-band by [`sweep_timed_out_turns`].
-///
-/// The `dispatcher` is the cluster boundary (production [`KubePodDispatcher`], a fake in tests). The
-/// render (pack + profile reads, image pinning) runs under `spawn_blocking`; the pod create is a
-/// single async kube call.
-// PRODUCER so Tempo's service-graph processor pairs this dispatch with the turn pod's CONSUMER
-// `rank_grounded` span and draws the async controller → crucible edge.
-#[tracing::instrument(
-    skip(db, cfg, dispatcher),
-    fields(otel.kind = "producer", %issue_key)
-)]
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn dispatch_grounded_rank(
-    db: &Db,
-    cfg: &ControllerCfg,
-    dispatcher: Arc<dyn PodDispatcher>,
-    issue_key: &str,
-    repo_url: &str,
-    git_ref: Option<&str>,
-    dispatch: Option<&crate::playbooks::providers::ResolvedDispatch>,
-) -> Result<DispatchOutcome> {
-    let kind = WorkKind::AgentTurn(TurnKind::GroundedRank);
-    let profile = cfg.deploy_profile.clone().context(
-        "dispatch_grounded_rank needs a deploy profile (grounded_executor = pod); validated at startup",
-    )?;
-    let sandbox_image = cfg.grounded_sandbox_image.clone().context(
-        "dispatch_grounded_rank needs a sandbox image (grounded_executor = pod); validated at startup",
-    )?;
-
-    // ADOPTION (non-blocking): a turn already `running` for this issue must never be double-launched.
-    // PEEK its pod first ([`turn_pod_adoptable`], a 1s poll) so the worker never parks on a live turn:
-    //   * terminal (or vanished): COLLECT it on the shared tail — the peek guarantees the bounded
-    //     await inside resolves on its first poll, so it never actually waits.
-    //   * still running: return `Launched` — a turn is in flight, defer to its completion edge.
-    // The adopt-first reconcile pre-pass already collects a terminal orphan before any gate; this is
-    // the guard for a turn that went (or stayed) running past it in the same reconcile pass.
-    if let Some(running) =
-        crate::runs::work_pods::find_running_work_pod(db.pool(), kind.label_value(), issue_key)
-            .await?
-    {
-        let running_ns = dispatcher
-            .pod_namespace(&running.cluster, &cfg.pod_namespace)
-            .await?;
-        if !turn_pod_adoptable(
-            dispatcher.as_ref(),
-            &running.cluster,
-            &running_ns,
-            &running.pod_name,
-        )
-        .await
-        {
-            return Ok(DispatchOutcome::Launched);
-        }
-        if let Some(outcome) = adopt_grounded_turn(db, cfg, dispatcher.clone(), issue_key).await? {
-            return Ok(outcome);
-        }
-        // The row vanished between the peek and the collect (a concurrent sweep won it); fall through
-        // to a fresh admission below.
-    }
-
-    let targets: Vec<_> = crate::runs::contract::profile_target(&profile)
-        .into_iter()
-        .collect();
-    if let Err(failure) = cfg.runtime.admit_contract(kind.into(), &targets).await {
-        let rejection = failure.into_rejection()?;
-        crate::issues::transitions::refuse(db, issue_key, &rejection).await?;
-        return Ok(DispatchOutcome::Failed);
-    }
-
-    // The model's key, read before anything is written: a turn that cannot pay for the service
-    // it was pointed at must leave no work-pod row and no pod behind.
-    let models: Vec<_> = dispatch.iter().map(|d| d.inference()).collect();
-    let delivery = match crate::secrets::deliver::inference_delivery(
-        db.pool(),
-        cfg.secret_provider.as_ref(),
-        &models,
-    )
-    .await?
-    {
-        Ok(delivery) => delivery,
-        Err(refusal) => {
-            tracing::warn!(%issue_key, %refusal, "grounded rank refused its provider");
-            return Ok(DispatchOutcome::Failed);
-        }
-    };
-
-    // Resolve the overridable caps once (default < env < override).
-    let eff = cfg.effective();
-    // Cap + budget check, layered under the global ceiling the reconcile already enforced.
-    let active =
-        crate::runs::work_pods::count_active_work_pods(db.pool(), kind.label_value()).await?;
-    let today = crate::clock::today_utc();
-    let turns_today =
-        crate::runs::work_pods::count_work_pod_turns_on_day(db.pool(), kind.label_value(), &today)
-            .await?;
-
-    let cluster = crate::runs::workpod::issue_dispatch_cluster(db, cfg, issue_key).await?;
-    // An earlier over-cap dispatch may have left a queued row for this issue: reuse its reserved
-    // pod name (so queue → spawn consumes ONE row) and never insert a duplicate.
-    let queued_row =
-        crate::runs::work_pods::find_queued_work_pod(db.pool(), kind.label_value(), issue_key)
-            .await?;
-    let pod_name = queued_row
-        .as_ref()
-        .map(|r| r.pod_name.clone())
-        .unwrap_or_else(|| grounded_rank_pod_name(issue_key));
-    let spec = WorkPodSpec::grounded_rank(
-        pod_name,
-        issue_key.to_string(),
-        repo_url.to_string(),
-        eff.per_reconcile_cost,
-        sandbox_image,
-        git_ref.map(str::to_string),
-    )
-    .with_agent(crate::playbooks::providers::AgentSelection::from_resolved(
-        dispatch,
-    ));
-
-    if admit(
-        active,
-        eff.grounded_rank_pod_cap,
-        turns_today,
-        eff.grounded_rank_daily_turns,
-    ) == Admission::Queue
-    {
-        // Backpressure: persist a queued row (no TTL, one per issue) so the turn isn't lost, and
-        // defer. The reconcile re-drives the issue later; the dispatch above drains the row when a
-        // slot/budget frees.
-        if queued_row.is_none() {
-            crate::runs::work_pods::insert_work_pod(
-                db.pool(),
-                &spec.new_row(WorkPodState::Queued, &cluster),
-            )
-            .await?;
-        }
-        if let Some(m) = db.metrics() {
-            m.record_turn(kind.label_value(), "queued");
-        }
-        return Ok(DispatchOutcome::Queued);
-    }
-
-    // Spawn: record the running row BEFORE creating the pod, so a crash mid-create still leaves a row
-    // the startup sweep can reconcile against the cluster. A queued row is promoted in place
-    // (consuming it — nothing stays `queued` once its turn actually runs); its `created_at` resets to
-    // now, so the daily turn budget counts the day the turn actually dispatched, not the day it queued.
-    if let Some(queued) = &queued_row {
-        crate::runs::work_pods::promote_queued_work_pod(db.pool(), &spec.pod_name).await?;
-        // The drain is where the queue wait is observable — the row's age is how long it waited.
-        if let Some(m) = db.metrics()
-            && let Ok(waited) = elapsed_secs_since(&queued.created_at)
-        {
-            m.observe_queue_wait(waited);
-        }
-    } else {
-        crate::runs::work_pods::insert_work_pod(
-            db.pool(),
-            &spec.new_row(WorkPodState::Running, &cluster),
-        )
-        .await?;
-    }
-
-    // Non-blocking launch: render + create the pod, then RETURN `Launched`. The running row is
-    // already persisted (above), so a crash mid-create leaves a row the startup sweep reconciles.
-    // The render/create/launch-failure machinery is the shared turn-dispatch tail
-    // ([`spec::spawn_turn_pod`]/[`spec::fail_launch`]) — only the admission/queue block above stays
-    // bespoke to grounded rank (scope has none).
-    let namespace = dispatcher
-        .pod_namespace(&cluster, &cfg.pod_namespace)
-        .await?;
-    match spec::spawn_turn_pod(
-        dispatcher.as_ref(),
-        &spec,
-        spec::GroundedRankSpec.pod_noun(),
-        &profile,
-        &cfg.profile_cache,
-        cfg.digest_resolver(),
-        &cluster,
-        &namespace,
-        &delivery,
-        GROUNDED_RANK_TIMEOUT,
-    )
-    .await?
-    {
-        Ok(()) => {
-            if let Some(m) = db.metrics() {
-                m.record_turn(kind.label_value(), "launched");
-            }
-            Ok(DispatchOutcome::Launched)
-        }
-        Err(e) => {
-            spec::fail_launch(
-                db,
-                dispatcher.as_ref(),
-                kind,
-                &spec.pod_name,
-                &cfg.pod_namespace,
-                &e,
-                eff.failed_pod_keep,
-                issue_key,
-            )
-            .await;
-            Ok(DispatchOutcome::Failed)
-        }
-    }
-}
-
-/// The adopt-only entry for a grounded turn: if a `running` work-pod row exists for this issue,
-/// re-enter the watch/collect on its existing pod and fold the result through the single shared
-/// collection tail ([`crate::runs::workpod::spec::TurnSpec::adopt`]). `None` = no running row (the caller
-/// decides whether to dispatch fresh; the adopt-first reconcile pre-pass then does NOTHING — this
-/// entry never renders, creates, or queues a pod, so calling it can never turn into new spend).
-///
-/// Traced: the caller only reaches it once the pod is terminal, so entering here means a real
-/// collection (scrape the pod's logs, parse the verdict, book the cost), never an idle poll.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(skip(db, cfg, dispatcher), fields(%issue_key))]
-pub(crate) async fn adopt_grounded_turn(
-    db: &Db,
-    cfg: &ControllerCfg,
-    dispatcher: Arc<dyn PodDispatcher>,
-    issue_key: &str,
-) -> Result<Option<DispatchOutcome>> {
-    Ok(spec::GroundedRankSpec
-        .adopt(db, cfg, dispatcher, issue_key)
-        .await?
-        .map(grounded_into_dispatch_outcome))
-}
-
-/// [`spec::TurnCollected`] → [`DispatchOutcome`]: `Failed` drops the reason (the unit variant here
-/// keeps the caller on the text tier without a string to thread), `AlreadyCollected` maps straight
-/// across.
-#[cfg(feature = "autoresearch")]
-fn grounded_into_dispatch_outcome(collected: spec::TurnCollected<Ruled>) -> DispatchOutcome {
-    match collected {
-        spec::TurnCollected::Result { result, .. } => DispatchOutcome::Verdict(result),
-        spec::TurnCollected::Failed { .. } => DispatchOutcome::Failed,
-        spec::TurnCollected::AlreadyCollected => DispatchOutcome::AlreadyCollected,
-    }
-}
-
-/// The outcome of a scope turn dispatched on the WorkPod primitive.
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, Clone)]
-pub enum ScopeOutcome {
-    /// The scope turn completed and produced a ScopeReport, with its cost already booked.
-    /// `pod_name` is the turn pod that ran it, so the caller can persist the report with the
-    /// operator's handle for cluster-log correlation.
-    Report {
-        report: Box<engine::Scraped>,
-        pod_name: String,
-    },
-    /// The turn failed (no usable report), with the reason. The caller events it on the issue.
-    Failed(String),
-    /// A scope turn pod was created (fresh, non-blocking) OR one was already in flight for this
-    /// issue: no report exists yet. The caller does NOTHING and leaves the issue at its current
-    /// status — the completion watch re-drives it on the pod's terminal edge, where the adopt-first
-    /// pre-pass collects the report and transitions the issue.
-    Launched,
-    /// A concurrent collector (a timeout sweep, or another re-drive of the key) won the row's
-    /// terminal CAS and is folding the report + booking the cost; this caller must do NOTHING (the
-    /// winner persists the report and transitions the issue).
-    AlreadyCollected,
-}
-
-/// Dispatch one scope-propose turn on the WorkPod primitive: render a turn pod that runs
-/// `crucible scope --propose --json --marker` and CREATE it, then RETURN [`ScopeOutcome::Launched`]
-/// without awaiting. Same non-blocking discipline as [`dispatch_grounded_rank`]: a scope turn runs
-/// 40-120+ minutes (longer with gaming-review cycles), so the single serial worker must never park
-/// on one. Collection is out-of-band — the completion watch re-drives the issue on the pod's terminal
-/// edge and the adopt-first pre-pass scrapes the report off the logs. A hung pod is reaped by
-/// [`sweep_timed_out_turns`], whose scope deadline scales with the gaming allowance ([`scope_deadline`]).
-///
-/// Unlike grounded ranking, scope turns have no per-kind concurrency cap or daily turn budget (those
-/// gates are enforced by the reconcile cascade: scopes/day, daily ceiling, etc.), so there is no
-/// admission/queue step here — scope IS the generic no-queue dispatcher,
-/// [`spec::dispatch_turn`]`(&ScopeSpec, ...)`.
-// PRODUCER so Tempo's service-graph processor pairs this dispatch with the turn pod's CONSUMER
-// `scope` span and draws the async controller → crucible edge.
-#[tracing::instrument(
-    skip(db, cfg, dispatcher, inputs),
-    fields(otel.kind = "producer", %issue_key)
-)]
-#[cfg(feature = "autoresearch")]
-pub async fn dispatch_scope(
-    db: &Db,
-    cfg: &ControllerCfg,
-    dispatcher: Arc<dyn PodDispatcher>,
-    issue_key: &str,
-    repo_url: &str,
-    max_cost: f64,
-    inputs: TurnInputs,
-) -> Result<ScopeOutcome> {
-    Ok(scope_dispatch_into_outcome(
-        spec::dispatch_turn(
-            &spec::ScopeSpec,
-            db,
-            cfg,
-            dispatcher,
-            issue_key,
-            repo_url,
-            max_cost,
-            inputs,
-        )
-        .await?,
-    ))
-}
-
-/// [`spec::TurnDispatch`] → [`ScopeOutcome`]: `Launched` maps straight across, `Collected` folds
-/// through the existing [`scope_into_outcome`] tail mapper, `Failed{reason}` keeps the reason
-/// (`ScopeOutcome::Failed` carries a `String`, matching the launch-fail create-context string
-/// surviving into the reconcile event).
-#[cfg(feature = "autoresearch")]
-fn scope_dispatch_into_outcome(dispatch: spec::TurnDispatch<engine::Scraped>) -> ScopeOutcome {
-    match dispatch {
-        spec::TurnDispatch::Launched => ScopeOutcome::Launched,
-        spec::TurnDispatch::Collected(collected) => scope_into_outcome(collected),
-        spec::TurnDispatch::Failed { reason } => ScopeOutcome::Failed(reason),
-    }
-}
-
-/// The reconcile adopt-first pre-pass's PEEK: is there a `running` work-pod row for this
-/// `(kind, issue_key)` whose pod can be adopted right now — already terminal, or vanished —
-/// without blocking the single queue worker on a still-running turn? Folds
-/// `find_running_work_pod` + [`turn_pod_adoptable`] into the one guard both the scope and
-/// grounded pre-pass blocks repeated. `Some(row)` only when adoption is safe NOW; a still-running
-/// orphan (or no orphan at all) is `None` — left for the shared pod-completion watch to re-drive
-/// this key when the pod goes terminal.
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn peek_running_adoptable(
-    db: &Db,
-    cfg: &ControllerCfg,
-    dispatcher: &dyn PodDispatcher,
-    kind: &str,
-    issue_key: &str,
-) -> Result<Option<WorkPodRow>> {
-    let Some(row) =
-        crate::runs::work_pods::find_running_work_pod(db.pool(), kind, issue_key).await?
-    else {
-        return Ok(None);
-    };
-    let ns = dispatcher
-        .pod_namespace(&row.cluster, &cfg.pod_namespace)
-        .await?;
-    if turn_pod_adoptable(dispatcher, &row.cluster, &ns, &row.pod_name).await {
-        Ok(Some(row))
-    } else {
-        Ok(None)
-    }
-}
-
-/// The adopt-only entry for a scope turn: if a `running` work-pod row exists for this issue,
-/// re-enter the watch/collect on its existing pod and fold the result through the single shared
-/// collection tail ([`crate::runs::workpod::spec::TurnSpec::adopt`]). `None` = no running row. Same
-/// contract as [`adopt_grounded_turn`]: never renders, creates, or queues a pod.
-///
-/// Traced for the same reason as [`adopt_grounded_turn`]: reaching it means collecting a finished
-/// scope turn, which is work worth a trace.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(skip(db, cfg, dispatcher), fields(%issue_key))]
-pub(crate) async fn adopt_scope_turn(
-    db: &Db,
-    cfg: &ControllerCfg,
-    dispatcher: Arc<dyn PodDispatcher>,
-    issue_key: &str,
-) -> Result<Option<ScopeOutcome>> {
-    Ok(spec::ScopeSpec
-        .adopt(db, cfg, dispatcher, issue_key)
-        .await?
-        .map(scope_into_outcome))
-}
-
-/// [`spec::TurnCollected`] → [`ScopeOutcome`]: `Failed` keeps the reason (`ScopeOutcome::Failed`
-/// carries a `String`, unlike the grounded mapper's unit variant), `AlreadyCollected` maps straight
-/// across.
-#[cfg(feature = "autoresearch")]
-fn scope_into_outcome(collected: spec::TurnCollected<engine::Scraped>) -> ScopeOutcome {
-    match collected {
-        spec::TurnCollected::Result { result, pod_name } => ScopeOutcome::Report {
-            report: Box::new(result),
-            pod_name,
-        },
-        spec::TurnCollected::Failed { reason } => ScopeOutcome::Failed(reason),
-        spec::TurnCollected::AlreadyCollected => ScopeOutcome::AlreadyCollected,
-    }
-}
-
-/// Prefer the kubelet-captured termination-message envelope for the scope report, falling back to
-/// the marker log scrape (compat, exactly as [`collect_verdict`]). A parseable scope-report envelope
-/// is authoritative; only an absent/unparseable/wrong-kind message reaches the marker scrape.
-#[cfg(feature = "autoresearch")]
-pub(crate) fn collect_scope_report(message: Option<&str>, logs: &str) -> Result<engine::Scraped> {
-    if let Some(result) = message.and_then(|m| scope_report_from_termination(m, logs)) {
-        return result;
-    }
-    parse_scope_report_logs(logs)
-}
-
-/// Decode a scope report from the termination message: `Some` once the message parses to a
-/// scope-report envelope, `None` when it isn't our envelope so the caller falls back to the marker.
-#[cfg(feature = "autoresearch")]
-fn scope_report_from_termination(message: &str, logs: &str) -> Option<Result<engine::Scraped>> {
-    let env: Envelope = serde_json::from_str(message.trim()).ok()?;
-    if env.kind != EnvelopeKind::ScopeReport {
-        return None;
-    }
-    Some(scope_report_from_envelope(env, logs))
-}
-
-/// Reconstruct the scope report from the kubelet-captured envelope: the report core rides the
-/// termination message, but the pack + transcript are log markers, so they attach from the logs
-/// exactly as [`parse_scope_report_logs`] does. `raw` is the report's own JSON (what the
-/// `scope_reports` store keeps), matching the marker path where `raw` is the marker line body.
-#[cfg(feature = "autoresearch")]
-fn scope_report_from_envelope(env: Envelope, logs: &str) -> Result<engine::Scraped> {
-    let raw = serde_json::to_string(&env.payload)
-        .context("re-serializing the scope report from the termination envelope")?;
-    let report = serde_json::from_value(env.payload)
-        .context("parsing the scope report from the termination envelope")?;
-    let (pack_tgz, pack_error) = parse_scope_pack_logs(logs);
-    Ok(engine::Scraped {
-        report,
-        raw,
-        transcript_gz: parse_scope_transcript_logs(logs),
-        pack_tgz,
-        pack_error,
-    })
-}
-
-/// The Tier 1 artifacts manifest carried by a scope-report termination message, or empty when the
-/// message is absent/unparseable/not our envelope (the old-engine marker path — no manifest, so the
-/// uploaded artifacts are not consulted and the log-scraped payloads stand).
-#[cfg(feature = "autoresearch")]
-pub(crate) fn manifest_from_message(message: Option<&str>) -> Vec<ArtifactRef> {
-    let Some(m) = message else {
-        return Vec::new();
-    };
-    let Ok(env) = serde_json::from_str::<Envelope>(m.trim()) else {
-        return Vec::new();
-    };
-    if env.kind != EnvelopeKind::ScopeReport {
-        return Vec::new();
-    }
-    env.artifacts
-}
-
-/// Prefer the turn's uploaded artifacts over log-scraped payloads, validating each against its
-/// manifest digest. The controller trusts the kubelet-authenticated manifest, then checks what the
-/// turn uploaded against it, so a missing, undelivered, or digest-mismatched artifact is caught
-/// without trusting the upload path at all.
-///
-/// A surviving scope's PACK is required: if the manifest lists it but the store can't hand back
-/// the exact bytes, this returns `Err` with a loud reason (→ a NoReport that lands on the work_pods
-/// row). The transcript is best-effort — a problem there is logged, not fatal, matching the marker
-/// path's long-standing discipline (a garbled transcript never failed a report).
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn apply_turn_artifacts(
-    report: &mut engine::Scraped,
-    manifest: &[ArtifactRef],
-    blobs: &crate::runs::blob_store::BlobStore,
-    pod: &str,
-) -> Result<(), String> {
-    let survived = report.survived();
-    for art in manifest {
-        match art.kind {
-            ArtifactKind::ScopePack => match resolve_turn_artifact(blobs, pod, art).await {
-                Ok(bytes) => {
-                    report.pack_tgz = Some(bytes);
-                    report.pack_error = None;
-                }
-                Err(problem) => {
-                    // A dead proposal has no pack to deliver; only a survival's missing pack is fatal.
-                    if survived {
-                        return Err(format!(
-                            "scope pack not recovered from the turn's upload: {problem}"
-                        ));
-                    }
-                }
-            },
-            ArtifactKind::ScopeTranscript => match resolve_turn_artifact(blobs, pod, art).await {
-                Ok(bytes) => report.transcript_gz = Some(bytes),
-                Err(problem) => {
-                    tracing::warn!(
-                        pod,
-                        %problem,
-                        "scope transcript not recovered from the turn's upload (best-effort)"
-                    );
-                }
-            },
-            // A scope turn never uploads a loop run's evidence or (in R2) an otel-log; ignore any
-            // stray entry.
-            ArtifactKind::RunSession
-            | ArtifactKind::RunFiles
-            | ArtifactKind::RunCommits
-            | ArtifactKind::OtelLog => {}
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "autoresearch")]
-const TURN_READ_RETRIES: u32 = 12;
-#[cfg(feature = "autoresearch")]
-const TURN_READ_DELAY: Duration = Duration::from_secs(10);
-
-/// Resolve one manifest entry to the bytes the turn uploaded, validating the content digest. `Err` when the
-/// pod marked it undelivered, no artifact is stored, or the stored digest doesn't match the
-/// manifest.
-#[cfg(feature = "autoresearch")]
-async fn resolve_turn_artifact(
-    blobs: &crate::runs::blob_store::BlobStore,
-    pod: &str,
-    art: &ArtifactRef,
-) -> Result<Vec<u8>, String> {
-    if !art.delivered {
-        return Err(format!(
-            "the manifest marks {} delivered:false (the pod's upload failed after retries)",
-            art.kind
-        ));
-    }
-    let owner = crate::runs::blob_store::ArtifactOwner::PodEvidence {
-        pod: pod.to_string(),
-    };
-    let mut attempt = 0;
-    let read = loop {
-        let read = crate::runs::blob_store::get_artifact(blobs, &owner, art.kind.as_str()).await;
-        match &read {
-            Err(e)
-                if e.is::<crate::runs::blob_store::objects::StorageUnavailable>()
-                    && attempt < TURN_READ_RETRIES =>
-            {
-                attempt += 1;
-                tracing::warn!(
-                    pod,
-                    attempt,
-                    error = format!("{e:#}"),
-                    "reading a turn's upload, retrying"
-                );
-                tokio::time::sleep(TURN_READ_DELAY).await;
-            }
-            _ => break read,
-        }
-    };
-    let payload = read
-        .map_err(|e| format!("reading the uploaded {}: {e:#}", art.kind))?
-        .ok_or_else(|| format!("the turn uploaded no {}", art.kind))?;
-    let digest = content_digest(&payload.data);
-    if digest != art.digest {
-        return Err(format!(
-            "{} digest {digest} != manifest {} (integrity mismatch)",
-            art.kind, art.digest
-        ));
-    }
-    Ok(payload.data)
-}
-
-/// Seconds elapsed since an RFC3339 `…Z` stamp (the ledger's format), for observing how long a
-/// queued turn waited before it drained. Never negative (a clock skew clamps to zero).
-#[cfg(feature = "autoresearch")]
-pub(crate) fn elapsed_secs_since(ts: &str) -> Result<f64> {
-    let then = parse_ts(ts)?;
-    Ok(std::time::SystemTime::now()
-        .duration_since(then)
-        .unwrap_or(Duration::ZERO)
-        .as_secs_f64())
-}
-
-/// A turn's wall-clock duration at collection, from its running row's `created_at` dispatch stamp —
-/// the turn-duration metric's source now that collection is out-of-band (the start isn't on this
-/// stack). A skewed or unparseable stamp yields 0 rather than a bogus negative/huge sample.
-#[cfg(feature = "autoresearch")]
-pub(crate) fn turn_age_secs(created_at: &str) -> f64 {
-    elapsed_secs_since(created_at).unwrap_or(0.0)
 }

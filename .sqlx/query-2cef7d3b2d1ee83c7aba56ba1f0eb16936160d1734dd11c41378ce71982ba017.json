@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT issue, session_uri, status FROM runs WHERE run_id = 'adopted-1'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "issue",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "issue"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "session_uri",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "session_uri"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "2cef7d3b2d1ee83c7aba56ba1f0eb16936160d1734dd11c41378ce71982ba017"
+}

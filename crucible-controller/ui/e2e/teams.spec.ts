@@ -24,17 +24,17 @@ test.describe('acting as a team', () => {
     await stubApi(page);
     await ready(page, '/');
     const rail = page.getByTestId('category-rail');
-    await expect(rail.getByRole('link', { name: 'Dashboard' })).toBeVisible();
+    await expect(rail.getByRole('link', { name: 'Approvals' })).toBeVisible();
     await expect(page.getByTestId('owner-switcher')).not.toHaveAttribute('data-acting-as');
 
     await switchTo(page, 'team:llm-d');
     await expect(page.getByTestId('owner-switcher')).toHaveAttribute('data-acting-as', 'team:llm-d');
     await expect(page.getByTestId('owner-switcher')).toContainText('Acting as');
-    await expect(rail.getByRole('link', { name: 'Dashboard' })).toHaveCount(0);
+    await expect(rail.getByRole('link', { name: 'Approvals' })).toHaveCount(0);
     expect(named.at(-1)).toBe('team:llm-d');
 
     await switchTo(page, 'user:wren');
-    await expect(rail.getByRole('link', { name: 'Dashboard' })).toBeVisible();
+    await expect(rail.getByRole('link', { name: 'Approvals' })).toBeVisible();
     await expect(page.getByTestId('owner-switcher')).not.toHaveAttribute('data-acting-as');
     expect(named.at(-1)).toBeUndefined();
   });
@@ -47,7 +47,7 @@ test.describe('acting as a team', () => {
     await page.goto('/');
     await expect(page.getByTestId('owner-switcher')).toContainText('All');
     await expect(page.getByTestId('owner-switcher')).not.toHaveAttribute('data-acting-as');
-    await expect(page.getByTestId('category-rail').getByRole('link', { name: 'Dashboard' })).toBeVisible();
+    await expect(page.getByTestId('category-rail').getByRole('link', { name: 'Approvals' })).toBeVisible();
     await expect(page.getByTestId('act-as-refused')).toHaveText('you are not a member of team:ghost');
 
     await switchTo(page, 'user:wren');

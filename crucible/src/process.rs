@@ -14,18 +14,6 @@ static FLUSH: OnceLock<Mutex<Vec<FlushHook>>> = OnceLock::new();
 /// One registered exit-time flush.
 type FlushHook = Box<dyn Fn() + Send>;
 
-/// Register `f` to run before an exit-signal leaves the process. Only the stream reporter
-/// (autoresearch) registers, so the registrar is gated with it; the flush-all side stays
-/// ungated for the plan runner's ctrl-c handler.
-#[cfg(feature = "autoresearch")]
-pub(crate) fn flush_before_exit(f: FlushHook) {
-    FLUSH
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(f);
-}
-
 pub(crate) fn stop_and_flush() {
     STOP.store(true, Ordering::SeqCst);
     flush_all_before_exit();

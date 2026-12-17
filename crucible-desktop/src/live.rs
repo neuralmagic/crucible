@@ -177,8 +177,6 @@ pub struct Identity {
     pub role: String,
     /// What the user may own things as: themself, then each of their teams.
     pub owners: Vec<String>,
-    /// The controller's own issue lane is open to the user.
-    pub autoresearch: bool,
 }
 
 impl Identity {
@@ -844,7 +842,6 @@ mod tests {
                 user: "wren".into(),
                 role: String::new(),
                 owners: vec!["user:wren".into()],
-                autoresearch: false,
             },
             now: NOW,
             launches,

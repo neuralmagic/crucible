@@ -266,7 +266,7 @@ impl VertexConfig {
 
 /// A base URL as the sandbox policy's `host:port:full` entry.
 pub fn egress_endpoint(base_url: &str) -> Result<Endpoint> {
-    crate::manifest::broker_endpoint_from_url(base_url)
+    crucible::openshell::endpoint::endpoint_from_url(base_url)
 }
 
 #[cfg(test)]

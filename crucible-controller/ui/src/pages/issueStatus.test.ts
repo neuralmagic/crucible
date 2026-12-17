@@ -5,11 +5,7 @@ describe('ISSUE_STATUSES', () => {
   it('pins the exact kebab-case vocabulary Status::parse accepts (model.rs)', () => {
     expect([...ISSUE_STATUSES]).toEqual([
       'new',
-      'scoped',
-      'awaiting-approval',
-      'building',
       'running',
-      'pr-open',
       'parked',
       'done',
     ]);

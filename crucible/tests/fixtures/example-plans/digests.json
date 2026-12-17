@@ -4,16 +4,16 @@
     "plan": "sha256:57a93047894cb2f31daeea243b62c51c74752fc92af973bf68326cb238f9a01d"
   },
   "adversarial-review": {
-    "json": "sha256:90585d4be99322908edc02b757156c8c3d7205c65ab0ce847b31ab53aa9dc90d",
-    "plan": "sha256:1f3853f3ec4814ab64b00d6d5a001dcd23a30bc266caa32553d4f26fddfabe83"
+    "json": "sha256:0b12ae2d0573ba2688f9050db3f791c6dcbb9dfc53202428cd511dcdea8d92ea",
+    "plan": "sha256:bf4b394e62520764fe54da4326d1f6e4cf920318b58c8275f2377fd58abf4202"
   },
   "blocks": {
     "json": "sha256:d9e13d04c8f51731d228657952f64e979da2429d27b1a1c55950550b988a7c5f",
     "plan": "sha256:af3a4df93fee3a0514be3500f7cb142bc4f8eb3277d1de8d5df85f4af1e0b051"
   },
   "counter": {
-    "json": "sha256:132551eeaf83eca82a7b787bf4d76d3734101eb4d9ed7b78a10a68465ae9a4e6",
-    "plan": "sha256:13007a1b2407c1154295f8467b8954f41b65b212b28ced9d91e380d2b6025f4d"
+    "json": "sha256:f713bda04caab28065afe4c1cae17622ccabbe3c0a7c192160926dd057480db6",
+    "plan": "sha256:15055841d0085866e340855a1f721b990e0e84056816cc45847a6927a7d4ca43"
   },
   "fips-watch": {
     "json": "sha256:aed75da46a4817830363b1c3b1b2c426d45c311385da089b5b1f61bf60189df4",
@@ -58,10 +58,6 @@
   "schema-repair": {
     "json": "sha256:d23bcb619d4849fa828fe416f5f1aa8a2fc4975a03223ef71f8da8040eecc45d",
     "plan": "sha256:b5d951984d86709c1986fd76bcf28dfb345fc6e9b43c6e12985aa0a7bef8ca25"
-  },
-  "selfhost": {
-    "json": "sha256:308178c9880feb8bcf0af6c526e6ce0828d2ff677e55947edea925438591a721",
-    "plan": "sha256:feba7b61706d0bb600a5e669eb93b309e85cde3ebb4e915d0f67ee0d3cead9c2"
   },
   "stack": {
     "json": "sha256:473da543a539f6afcae11307925c8d29983603859e2dd2c5734157058890b5be",

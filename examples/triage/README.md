@@ -1,6 +1,6 @@
 # triage
 
-Workflow automation in the playbook lane: point it at a GitHub repository and it triages
+Workflow automation as a playbook: point it at a GitHub repository and it triages
 the newest open issues. A `scan` agent discovers the issues, `over = scan.issues` fans
 out one **isolated triage instance per issue** inside a real sandbox image, and a free
 deterministic command assembles `REPORT.md` from what the passing instances captured.
@@ -17,7 +17,7 @@ accepted parameters without evaluating a line of the graph.
 
 ## What it exercises
 
-Everything the lane has, on one small graph:
+Playbook features exercised on one small graph:
 
 - **Runtime fan-out**: `scan` emits the issue list and `triage` maps over it, keyed by
   issue number, so instance `triage[123]` means issue 123 on every retry and report row.

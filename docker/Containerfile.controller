@@ -1,6 +1,6 @@
 # produces: ghcr.io/neuralmagic/crucible-controller
-# The control plane on the runtime image: the runtime already carries the crucible engine,
-# crucible-broker and forge (the binaries the controller links against and launches), the
+# The control plane on the runtime image: the runtime already carries the crucible engine and
+# forge (the binaries the controller links against and launches), the
 # OpenShell gateway/CLI, podman/buildah and the control-plane tools. This overlay adds the
 # controller (with the SPA embedded) and the crux CLI.
 #

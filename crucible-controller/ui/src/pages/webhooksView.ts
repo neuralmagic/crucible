@@ -1,6 +1,6 @@
 import type { components } from '../api/schema.d';
 import type { StatusTone } from '../ui';
-import { relativeTime } from './journeyView';
+import { relativeTime } from './time';
 
 export type WebhookDto = components['schemas']['WebhookDto'];
 export type WebhookDeliveryDto = components['schemas']['WebhookDeliveryDto'];

@@ -6,7 +6,6 @@ sends the draft back for a second round. The first run uses a stand-in for the a
 costs nothing. The second run uses a real agent.
 
 You need a `crucible` binary on `PATH` ([installation](https://github.com/neuralmagic/crucible#installation)).
-Every build includes the playbook lane. Only the scored loop needs `--features autoresearch`.
 
 ## The pack
 
@@ -417,7 +416,7 @@ level or more severe, plus every line that is not a `tracing` line, such as a pa
 are `off`, `error`, `warn` (the default), `info`, `debug`, and `trace`. A server that fails to
 start reports its last 50 stderr lines whatever the level. Every turn gets a new token
 for each server. The engine writes the token to `MCP_TOKENS_FILE` with the sandbox and workdir
-of the turn ([format](crucible-contract.md#62-mcp-token-file-mcp_tokens_file)). The engine
+of the turn ([format](crucible-contract.md#42-mcp-token-file-mcp_tokens_file)). The engine
 revokes the token when it deletes the sandbox. The server identifies the caller from the token
 alone.
 

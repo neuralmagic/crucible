@@ -468,7 +468,6 @@ impl LanguageServer for Backend {
             snapshot.index.as_deref(),
             callee,
             offset,
-            snapshot.context.lane,
             snapshot.context.edition,
         ) else {
             return Ok(None);

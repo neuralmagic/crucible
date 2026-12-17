@@ -5,20 +5,11 @@ pub(crate) mod check;
 pub(crate) mod init;
 pub(crate) mod ps;
 pub(crate) mod run;
-#[cfg(feature = "autoresearch")]
-pub(crate) mod scored;
-pub(crate) mod selftest;
 pub(crate) mod setup;
 pub(crate) use crucible::workspace;
 
 use crate::args::Args;
-#[cfg(feature = "autoresearch")]
-use crate::control::pr_watch;
 use crate::openshell;
-#[cfg(feature = "autoresearch")]
-use crate::scope;
-#[cfg(feature = "autoresearch")]
-use crate::scope::rank_grounded;
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -81,13 +72,6 @@ pub(crate) enum Cmd {
         #[arg(long)]
         clusters: Option<PathBuf>,
     },
-    /// The scoping pipeline: ingest the goal, optionally `--propose` a fresh
-    /// pack via one agent turn, validate the manifest (`crucible check`), and freeze a `SCOPE.md`
-    /// recording the goal source, the check outcome, and the pack's `RunIdentity` digest. No
-    /// isolation preflight (S3), no draft-PR approval (S4), the freeze report names those as
-    /// pending.
-    #[cfg(feature = "autoresearch")]
-    Scope(scope::ScopeArgs),
     /// List every crucible loop pod in the cluster (kube-native): NAME, NAMESPACE, PHASE, AGE,
     /// RESTARTS, and a best-effort ITER (ships as `-` for now, see `ps.rs`'s module doc). Selects
     /// on the `app.kubernetes.io/managed-by=crucible` label every rendered loop pod carries.
@@ -119,50 +103,6 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: DepsAction,
     },
-    /// Print the loop's control states: the transition table the driver runs on, as the
-    /// reference page (`docs/loop-states.md` is generated from it), as Graphviz dot (the
-    /// page's diagram), or as mermaid.
-    #[cfg(feature = "autoresearch")]
-    LoopStates {
-        #[arg(long, default_value = "markdown")]
-        format: StatesFormat,
-    },
-    /// Watch one or more draft PRs' review comments and either steer a live run or reseed the next
-    /// one: each NEW human comment is delivered either to a live run's control bridge as a `steer`,
-    /// or appended to a reseed file that the next run's first turn reads, exactly one of
-    /// `--control-addr`/`--reseed` is required. A kept composite candidate is a SET of linked PRs
-    /// (one per component fork); pass `--pr` more than once to watch them all in one process.
-    #[cfg(feature = "autoresearch")]
-    WatchPr {
-        /// The PR to watch, e.g. `https://github.com/owner/repo/pull/42` (repeatable, a composite
-        /// candidate opens one linked PR per component).
-        #[arg(long = "pr", required = true)]
-        pr: Vec<String>,
-        /// The live run's control-bridge address (host:port, from its `--control-port`). Exactly one of
-        /// this or `--reseed` is required.
-        #[arg(long)]
-        control_addr: Option<String>,
-        /// A file (typically the NEXT run's `STEER.md`) to append fresh comments to instead of steering
-        /// a live run, "start with reseed": no run needs to be up. Exactly one of this or
-        /// `--control-addr` is required.
-        #[arg(long)]
-        reseed: Option<PathBuf>,
-        /// Our own bot login to ignore, so the watcher never steers on the publisher's own comments.
-        #[arg(long, default_value = "")]
-        bot_user: String,
-        /// Allowlist a specific commenter login (repeatable). When ANY are given, ONLY these logins may
-        /// steer. Otherwise the default gate applies: only commenters GitHub reports with write access
-        /// (author_association OWNER/MEMBER/COLLABORATOR), a steer drives an agent that edits + deploys.
-        #[arg(long = "allow-user")]
-        allow_user: Vec<String>,
-        /// Seconds between polls.
-        #[arg(long, default_value_t = pr_watch::DEFAULT_POLL_SECS)]
-        poll_secs: u64,
-        /// Fetch once and exit instead of polling forever, the scripting shape: collect whatever
-        /// review a PR has accumulated (with no live run to baseline against) and reseed the next run.
-        #[arg(long)]
-        once: bool,
-    },
     /// Download one published object at an exact `s3://bucket/key` URI to a local file, the general
     /// GetObject the controller's artifact proxy shells so no S3 client leaks into
     /// `crucible-controller`. Nothing is appended to the URI; the caller passes the exact key.
@@ -174,13 +114,6 @@ pub(crate) enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
-    /// Grounded triage ranking: run ONE code-grounded ranking turn over an existing checkout and
-    /// print the verdict JSON `{tier,rationale,confidence,cost_usd,over_budget}`. The controller's
-    /// cheap text-only ranker escalates to this when it is unsure; the turn is read-only (a
-    /// throwaway worktree contains any write). The caller owns `--workspace`, this command never
-    /// clones or mutates it.
-    #[cfg(feature = "autoresearch")]
-    RankGrounded(rank_grounded::RankGroundedArgs),
     /// Dispatch a named `[build.<name>]` from the domain manifest, wait for it, and print the
     /// digest-pinned ref. The cluster backend renders a detached rootless-buildah Job; the
     /// `github-actions` backend dispatches a `workflow_dispatch`, correlates + polls the run, and pins
@@ -188,36 +121,6 @@ pub(crate) enum Cmd {
     /// workflow (introspection) and exits. This is the exact code path the controller dispatches later
     /// (one implementation, two callers).
     Build(build::BuildArgs),
-    /// Post-hoc run explainability: fold a run's `session.jsonl` (plus an optional Datadog span
-    /// export) into a small flow-model IR and emit it as `.json` (the IR itself), `.dot`
-    /// (Graphviz run overview), `.mmd` (mermaid flowchart), or `.html` (self-contained
-    /// explainer page) — picked by the `--out` extension.
-    Flow(FlowArgs),
-}
-
-/// `crucible flow`: post-hoc run explainability, a file-to-file fold over the session log (see
-/// [`flow::render`]).
-#[derive(clap::Args)]
-pub(crate) struct FlowArgs {
-    /// The run's session log (`state/session.jsonl`).
-    #[arg(long)]
-    pub session: PathBuf,
-    /// Datadog span export for the same run (spans API v2 objects, a JSON array or
-    /// `{"data": [...]}`). Optional: adds real timings and the per-tool-call timeline.
-    #[arg(long, conflicts_with = "dd_trace")]
-    pub spans: Option<PathBuf>,
-    /// Fetch the span export straight from the Datadog API for this trace id instead
-    /// of a `--spans` file. Needs `DD_API_KEY` + `DD_APP_KEY` in the environment
-    /// (`DD_SITE` for a non-US1 org).
-    #[arg(long)]
-    pub dd_trace: Option<String>,
-    /// How far back the `--dd-trace` search looks (a Datadog duration: `48h`, `7d`).
-    #[arg(long, default_value = "48h")]
-    pub dd_window: String,
-    /// Output path; the extension picks the format: `.json` (the IR), `.dot`, `.mmd`,
-    /// `.html` (self-contained explainer page).
-    #[arg(long)]
-    pub out: PathBuf,
 }
 
 /// `crucible deps vendor`.
@@ -542,93 +445,6 @@ pub(crate) enum DeployAction {
     Render(DeployArgs),
     /// Render then `kubectl apply -f -` (the thin convenience over `render`).
     Apply(DeployArgs),
-    /// Emit one grounded-rank turn pod (WorkPod primitive) to stdout: a single one-shot
-    /// pod that clones a repo and runs `crucible rank-grounded` in the openshell sandbox, printing
-    /// the verdict marker. The controller shells this, then stamps the work-pod labels + its
-    /// ownerReference before creating the pod.
-    RenderTurn(RenderTurnArgs),
-}
-
-/// The tiers a scope turn proposes a pack for; the ranker's other tiers never reach one.
-pub(crate) fn proposed_tier(s: &str) -> Result<crucible_contract::Tier, String> {
-    use crucible_contract::Tier;
-    match Tier::parse_lower(s).map_err(|e| e.to_string())? {
-        tier @ (Tier::T0 | Tier::T1) => Ok(tier),
-        other => Err(format!(
-            "a scope turn proposes a t0 or t1 pack, not {}",
-            other.as_str_lower()
-        )),
-    }
-}
-
-#[derive(clap::Args)]
-pub(crate) struct RenderTurnArgs {
-    /// The per-cluster deploy profile (namespaces, secrets, resources, loop image, supervisor image).
-    #[arg(long)]
-    pub profile: PathBuf,
-    /// The pod's k8s object name (the caller owns it, its work-pod row + ownerRef key on it).
-    #[arg(long)]
-    pub name: String,
-    /// The issue to rank/scope, `owner/repo#N` (or a non-upstream scenario's synthetic key). Always
-    /// required, it names the turn's `work_pods` row/pod even when `--goal-file` supplies the
-    /// scope turn's actual goal content.
-    #[arg(long)]
-    pub issue: String,
-    /// A non-upstream scenario's ledgered goal text, read from this local file and rendered into
-    /// the in-pod `crucible scope --propose --goal-file …` (base64'd into the pod's wrapper script,
-    /// since the file itself can't ride into a remote pod). `scope` turn kind only; when set, the
-    /// in-pod invocation uses `--goal-file` instead of `--issue` (mirrors the non-pod executor's
-    /// local-file `Ingest` arm in `engine::scope_propose`).
-    #[arg(long)]
-    pub goal_file: Option<PathBuf>,
-    /// The clone URL of the repo under test (cloned fresh into the turn pod).
-    #[arg(long)]
-    pub repo_url: String,
-    /// Branch or tag to clone `--repo-url` at. Omitted: the repo's default branch.
-    #[arg(long)]
-    pub repo_ref: Option<String>,
-    /// A pack the checkout already carries, relative to its root. `scope` turn kind only; when set,
-    /// the in-pod invocation validates and freezes that pack (`crucible scope --pack`) instead of
-    /// drafting one, so the turn spends no agent and needs no sandbox.
-    #[arg(long)]
-    pub pack_path: Option<String>,
-    /// The agent sandbox image carrying the claude CLI (the openshell backend pulls it).
-    #[arg(long)]
-    pub sandbox_image: String,
-    /// Cap on the turn's cost in USD.
-    #[arg(long, default_value_t = 5.0)]
-    pub max_cost: f64,
-    /// Emit image tags verbatim instead of resolving to `@sha256:…` (air-gapped render).
-    #[arg(long)]
-    pub no_pin: bool,
-    /// What the turn pod does: `rank` (grounded ranking, default) or `scope` (scope-propose).
-    #[arg(long, default_value = "rank")]
-    pub turn_kind: String,
-    /// The issue's confirmed tier, forwarded to the in-pod `crucible scope --propose --tier …`.
-    /// `scope` turn kind only; absent = the engine's t0 default.
-    #[arg(long, value_parser = proposed_tier)]
-    pub tier: Option<crucible_contract::Tier>,
-    /// Max gaming-review concern→refine→re-review cycles, forwarded to the in-pod
-    /// `crucible scope --propose --gaming-refine-rounds …`. `scope` turn kind only.
-    #[arg(long, default_value_t = 1)]
-    pub gaming_refine_rounds: u32,
-    /// Skip the adversarial gaming review entirely, forwarded to the in-pod `crucible scope
-    /// --propose --skip-gaming-review`. `scope` turn kind only; overrides `gaming_refine_rounds`
-    /// when set (an operator escape hatch for demo/bring-up postures).
-    #[arg(long)]
-    pub skip_gaming_review: bool,
-    /// The goal is an authoritative brief, forwarded to the in-pod `crucible scope --propose
-    /// --authoritative`. `scope` turn kind only.
-    #[arg(long)]
-    pub authoritative: bool,
-    /// The agent harness the in-pod turn runs, forwarded as `--harness …`. Absent = the in-pod
-    /// engine's own default.
-    #[arg(long, value_enum)]
-    pub harness: Option<crate::knobs::Harness>,
-    /// The model the in-pod turn runs, forwarded as `--model …`. Absent = the model the in-pod
-    /// engine derives from its harness.
-    #[arg(long)]
-    pub model: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -849,54 +665,6 @@ mod tests {
     }
 
     #[test]
-    fn spans_and_dd_trace_are_mutually_exclusive() {
-        let err = Cli::try_parse_from([
-            "crucible",
-            "flow",
-            "--session",
-            "s.jsonl",
-            "--spans",
-            "x.json",
-            "--dd-trace",
-            "abc123",
-            "--out",
-            "f.html",
-        ])
-        .err()
-        .expect("--spans + --dd-trace must be rejected");
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-        let cli = Cli::try_parse_from([
-            "crucible",
-            "flow",
-            "--session",
-            "s.jsonl",
-            "--dd-trace",
-            "abc123",
-            "--out",
-            "f.html",
-        ])
-        .unwrap();
-        let Some(Cmd::Flow(args)) = cli.command else {
-            panic!("flow parses as its subcommand");
-        };
-        assert_eq!(args.dd_trace.as_deref(), Some("abc123"));
-        assert_eq!(args.dd_window, "48h");
-        assert!(
-            Cli::try_parse_from([
-                "crucible",
-                "flow",
-                "--session",
-                "s.jsonl",
-                "--spans",
-                "x.json",
-                "--out",
-                "f.html",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
     fn plan_run_takes_a_dispatch_ceiling_above_zero() {
         let ceiling = |extra: &[&str]| {
             let argv = ["crucible", "plan", "run", "--file", "plan.json"]
@@ -974,19 +742,6 @@ mod tests {
             engine(&["--engine", "agentless"]),
             Err(clap::error::ErrorKind::InvalidValue)
         );
-    }
-
-    #[test]
-    fn a_scope_turn_takes_only_the_tiers_it_proposes_a_pack_for() {
-        use crucible_contract::Tier;
-        assert_eq!(proposed_tier("t0"), Ok(Tier::T0));
-        assert_eq!(proposed_tier("T1"), Ok(Tier::T1));
-        for refused in ["t2", "t3"] {
-            let err = proposed_tier(refused).expect_err("not a proposable tier");
-            assert!(err.contains(refused), "{err}");
-        }
-        assert!(proposed_tier("n").is_err());
-        assert!(proposed_tier("t9").is_err());
     }
 
     #[test]

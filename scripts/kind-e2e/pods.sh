@@ -86,26 +86,6 @@ wait_for 90 "the run pod to be collected" no_run_objects
 wait_for 90 "the run pod's Secret to be collected with it" tls_secret_count 0
 pass "[H] the Secret was collected with its pod"
 
-log "[H] a rendered turn pod boots the gateway"
-kubectl -n "$NS" run crucible-e2e-gitd --image "$LOOP_IMAGE" --port 9418 --restart Never --command -- sh -c \
-    'mkdir -p /srv/code && cd /srv/code && git init -q && git -c user.name=e2e -c user.email=e2e@example.com commit -q --allow-empty -m init && exec git daemon --base-path=/srv --export-all --reuseaddr /srv' >/dev/null
-kubectl -n "$NS" expose pod crucible-e2e-gitd --port 9418 >/dev/null
-kubectl -n "$NS" wait --for=condition=Ready pod/crucible-e2e-gitd --timeout=120s >/dev/null
-echo "Boot the gateway." >"$WORK/goal-H.txt"
-H_TURN=crucible-turn-e2e-tls
-"$BIN/crucible" deploy render-turn --profile "$WORK/profile.toml" --name "$H_TURN" --issue e2e/tls#1 \
-    --turn-kind scope --goal-file "$WORK/goal-H.txt" --repo-url "git://crucible-e2e-gitd.$NS.svc:9418/code" \
-    --sandbox-image ghcr.io/org/sandbox:latest --no-pin >"$WORK/turn-H.yaml"
-watch_start H-turn
-secrets_watch_start H-turn
-kubectl apply -f "$WORK/turn-H.yaml" >/dev/null
-wait_for 120 "the turn pod to finish" pods_in ".metadata.name == \"$H_TURN\" and (.status.phase == \"Succeeded\" or .status.phase == \"Failed\")" 1
-watch_stop
-expect_pod_secrets H-turn "$H_TURN" H-turn
-kubectl -n "$NS" delete pod "$H_TURN" crucible-e2e-gitd --grace-period=1 --wait=true >/dev/null
-kubectl -n "$NS" delete service crucible-e2e-gitd >/dev/null
-wait_for 90 "the turn pod's Secret to be collected with it" tls_secret_count 0
-pass "[H] the turn pod's Secret was collected with it"
 
 # ---- scenario R ----------------------------------------------------------------------------
 small_pack "$WORK/short" "sleep 10
@@ -135,60 +115,9 @@ for run in "R-short $SHORT $SHORT_RUN" "R-long $LONG $LONG_RUN"; do
 done
 pass "[R] both runs were collected, not re-dispatched"
 
-# ---- scenario S ----------------------------------------------------------------------------
 stop_controller
 CONTROLLER_ENV=(CONTROLLER_MAX_CONCURRENT_PODS=1)
 start_controller
-log "[S] holding the only run slot while three launches wait for steering"
-small_pack "$WORK/blocker" "sleep 30
-$OK_JSON"
-small_pack "$WORK/steer" "test \"\$(head -n 1 STEER.md)\" = frozen
-grep -qx kind-steer-marker STEER.md
-$OK_JSON" '["check.sh", "STEER.md"]'
-echo frozen >"$WORK/steer/STEER.md"
-small_pack "$WORK/heavysteer" "$OK_JSON"
-for f in 1 2; do head -c 337500 /dev/urandom | base64 | tr -d '\n' >"$WORK/heavysteer/blob$f.txt"; done
-small_pack "$WORK/bare" "grep -qx kind-steer-marker STEER.md
-$OK_JSON" '["check.sh", "STEER.md"]'
-for d in blocker steer heavysteer bare; do new_draft "$DRAFT-$d" "$WORK/$d"; done
-
-watch_start S
-launch S-block draft-launch "$DRAFT-blocker"
-BLOCK="$KEY"
-wait_for 120 "the blocker's pod to run" pods_in '.status.containerStatuses[]?.state.running' 1
-launch S draft-launch "$DRAFT-steer"
-STEERED="$KEY"
-launch S-budget draft-launch "$DRAFT-heavysteer"
-HEAVY_KEY="$KEY"
-launch S-bare draft-launch "$DRAFT-bare"
-BARE="$KEY"
-for key in "$STEERED" "$HEAVY_KEY" "$BARE"; do
-    [ "$(crux playbook-run "$key" | jq -r '.launch.status + " " + (.runs | length | tostring)')" = "new 0" ] ||
-        fail "[S] $key dispatched while the blocker held the only slot"
-done
-insert_steering "$STEERED" 1 kind-steer-marker
-insert_steering "$HEAVY_KEY" 1 "$(head -c 300000 /dev/urandom | base64 | tr -d '\n')"
-insert_steering "$BARE" 1 kind-steer-marker
-settle S-block "$BLOCK"
-expect_finished S-block
-settle S "$STEERED"
-expect_finished S
-settle S-budget "$HEAVY_KEY"
-expect_parked S-budget "delivery budget"
-settle S-bare "$BARE"
-expect_finished S-bare
-watch_stop
-delivered S "$STEERED" inputs S
-[ "$(tar -xzOf "$WORK/delivered-S.tar.gz" STEER.md)" = frozen ] || fail "[S] the pack key's STEER.md is not the frozen one"
-[ "$(listing "$WORK/inputs-S.tar.gz")" = STEER.md ] || fail "[S] the inputs key lists $(listing "$WORK/inputs-S.tar.gz")"
-[ "$(tar -xzOf "$WORK/inputs-S.tar.gz" STEER.md)" = "frozen
-$STEER_STAMP
-kind-steer-marker" ] || fail "[S] the inputs key's STEER.md is: $(tar -xzOf "$WORK/inputs-S.tar.gz" STEER.md)"
-pass "[S] steering rode the inputs key over the frozen STEER.md, leaving the pack key the pack's own"
-delivered S-bare "$BARE" inputs S
-tree_paths "$LAUNCH_TREE" | grep -qx STEER.md && fail "[S] the bare pack ships a STEER.md"
-pass "[S] an inject of STEER.md the pack does not ship is satisfied by the inputs key"
-expect_no_pod S-budget "$HEAVY_KEY" S
 
 # ---- scenario K ----------------------------------------------------------------------------
 log "[K] firing schedules whose cursor files were advanced"
@@ -417,74 +346,6 @@ pass "[JP] the rerun pod read its parent's session, files and commits, reused fi
 [ "$(run_artifacts "$RERUN")" = "run-commits run-engine-log run-files run-session" ] ||
     fail "[JP] the rerun owns: $(run_artifacts "$RERUN")"
 
-# ---- scenario JT ----------------------------------------------------------------------------
-log "[JT] a scope pod uploads its pack and transcript on its turn's pod token"
-JT_POD=crucible-turn-e2e-jt
-JT_ID=$(openssl rand -hex 16)
-JT_SECRET=$(openssl rand -hex 32)
-JT_HASH=$(printf %s "$JT_SECRET" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
-sql -c "INSERT INTO pod_tokens (id, turn_pod, secret_hash, created_at, expires_at)
-        VALUES ('$JT_ID', '$JT_POD', '$JT_HASH', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z')" >/dev/null
-JT_TOKEN="crr_${JT_ID}_${JT_SECRET}"
-kubectl -n "$NS" create configmap "$JT_POD-pack" --from-file="$FIX/packs/scope/workflow.star" >/dev/null
-kubectl -n "$NS" apply -f - >/dev/null <<YAML
-apiVersion: v1
-kind: Pod
-metadata:
-  name: $JT_POD
-spec:
-  restartPolicy: Never
-  containers:
-  - name: scope
-    image: $LOOP_IMAGE
-    env:
-    - { name: CRUCIBLE_CONTROLLER_URL, value: "http://$J_HOST:$PORT" }
-    - { name: CRUCIBLE_POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
-    - { name: CRUCIBLE_POD_TOKEN, value: "$JT_TOKEN" }
-    command: [sh, -c]
-    args:
-    - |
-      set -e
-      mkdir -p /tmp/code /tmp/pack && cd /tmp/code && git init -q && echo code >README
-      git -c user.name=e2e -c user.email=e2e@example.com add -A
-      git -c user.name=e2e -c user.email=e2e@example.com commit -qm code
-      cp /fixture/workflow.star /tmp/pack/
-      printf '#!/bin/sh\necho %s\n' "'{\"valid\": true, \"score\": 1, \"pass\": true}'" >/tmp/pack/measure.sh
-      chmod +x /tmp/pack/measure.sh
-      printf '[repo]\npath = "/tmp/code"\n\n[workspace]\ninject = ["measure.sh"]\n\n[agent]\nbackend = "openshell"\ngoal = "Freeze the pack."\nsandbox_image = "ghcr.io/org/sandbox:latest"\n\n[judge]\nmeasure_cmd = "./measure.sh"\ndirection = "higher"\nobjective = "score"\n\n[workflow]\ntype = "autoresearch"\nfile = "workflow.star"\n' >/tmp/pack/crucible.toml
-      crucible scope --pack /tmp/pack --json --marker >/dev/null
-    volumeMounts: [{ name: fixture, mountPath: /fixture }]
-  volumes: [{ name: fixture, configMap: { name: $JT_POD-pack } }]
-YAML
-wait_for 120 "the scope pod to finish" pods_in ".metadata.name == \"$JT_POD\" and (.status.phase == \"Succeeded\" or .status.phase == \"Failed\")" 1
-kubectl -n "$NS" get pod "$JT_POD" -o jsonpath='{.status.containerStatuses[0].state.terminated.message}' >"$WORK/JT-message.json"
-jt_manifest() { jq -r --arg k "$1" '.artifacts[] | select(.kind == $k) | .digest + " " + (.delivered | tostring)' "$WORK/JT-message.json"; }
-jt_held() { sql -c "SELECT digest FROM pod_artifacts WHERE pod = '$JT_POD' AND kind = 'scope-pack'"; }
-[ "$(jt_manifest scope-pack)" = "$(jt_held) true" ] ||
-    fail "[JT] the manifest says '$(jt_manifest scope-pack)'; the controller holds '$(jt_held)'; the pod said: $(kubectl -n "$NS" logs "$JT_POD" 2>&1 | tail -5)"
-pass "[JT] the pod's pack landed under its name, matching the digest its manifest reports"
-
-# jt_put <path> <bearer>: PUT a body to an evidence route, printing the status.
-jt_put() {
-    curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $2" \
-        -H 'content-type: application/gzip' --data-binary @"$WORK/JT-message.json" "$CONTROLLER_URL$1"
-}
-[ "$(jt_put "/api/evidence/turns/$JT_POD/scope-transcript" "$JT_TOKEN")" = 200 ] ||
-    fail "[JT] the turn's token did not upload its transcript"
-[ "$(sql -c "SELECT count(*) FROM artifacts WHERE owner_kind = 'pod-evidence' AND owner_id = '$JT_POD'")" = 2 ] ||
-    fail "[JT] the pack and transcript were not stored under the pod"
-[ "$(jt_put "/api/evidence/turns/crucible-turn-other/scope-pack" "$JT_TOKEN")" = 403 ] ||
-    fail "[JT] a turn's token wrote another pod's pack"
-[ "$(jt_put "/api/evidence/runs/$PARENT/run-session" "$JT_TOKEN")" = 403 ] ||
-    fail "[JT] a turn's token wrote a run's evidence"
-[ "$(jt_put "/api/evidence/turns/$JT_POD/scope-pack" "$CONTROLLER_API_TOKEN")" = 403 ] ||
-    fail "[JT] a person wrote a turn's pack"
-sql -c "UPDATE pod_tokens SET revoked_at = '2026-01-01T00:00:00Z' WHERE id = '$JT_ID'" >/dev/null
-[ "$(jt_put "/api/evidence/turns/$JT_POD/scope-pack" "$JT_TOKEN")" = 401 ] ||
-    fail "[JT] a revoked turn token still uploaded"
-kubectl -n "$NS" delete pod "$JT_POD" --grace-period=1 --wait=true >/dev/null
-kubectl -n "$NS" delete configmap "$JT_POD-pack" >/dev/null
-pass "[JT] the turn's token writes only its own pod's pack and transcript, and not once revoked"
 stop_controller
 unset CONTROLLER_API_TOKEN
 CONTROLLER_ENV=()

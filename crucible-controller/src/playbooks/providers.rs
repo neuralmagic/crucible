@@ -9,8 +9,8 @@
 //! A run reaches up to one model per [`ModelRole`]: the one its agent turns think with, and the
 //! one its route tasks ask. Each role resolves on its own, through a four-step chain tried in order
 //! and answered by the first step that has an answer: the override the launch pinned on its row
-//! (agent only), the default for the domain it belongs to, the platform default for its workload
-//! class, and finally nothing at all. Nothing is a real answer:
+//! (agent only), the default for the domain it belongs to, the platform default, and finally
+//! nothing at all. Nothing is a real answer:
 //! it means render as before providers existed, letting the pack manifest's `[agent]` table decide.
 //! An empty registry therefore changes no dispatch.
 //!
@@ -325,24 +325,6 @@ impl ProviderKind {
     }
 }
 
-/// What kind of work a dispatch is, and therefore which default applies to it. The two classes get
-/// separate defaults because they want different models: an autoresearch loop wants the heavier
-/// one, a playbook run does not.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
-)]
-#[serde(rename_all = "snake_case")]
-#[derive(strum::EnumIter)]
-pub enum WorkloadClass {
-    Playbook,
-    Autoresearch,
-}
-
-wire_enum!(WorkloadClass, "workload class", both, {
-    WorkloadClass::Playbook => "playbook",
-    WorkloadClass::Autoresearch => "autoresearch",
-});
-
 /// Upper bound on a model name. Long enough for every vendor's fully-qualified spelling, short
 /// enough that a stored pin stays an identifier.
 pub const MODEL_NAME_MAX_LEN: usize = 128;
@@ -558,13 +540,12 @@ pub struct ProviderSecretRef {
     pub owner: crate::authz::model::Principal,
 }
 
-/// One `dispatch_defaults` row: which provider a scope's dispatches of one class take for one role.
+/// One `dispatch_defaults` row: which provider a scope's dispatches take for one role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchDefault {
     pub scope_kind: DefaultScope,
     /// The domain name, or empty for the platform-wide row.
     pub scope_ref: String,
-    pub workload_class: WorkloadClass,
     pub role: ModelRole,
     pub provider_id: String,
     /// `None` takes the provider's own `default_model`.
@@ -773,11 +754,9 @@ fn provider_from_row(row: &sqlx::postgres::PgRow) -> Result<ModelProvider> {
 
 fn default_from_row(row: &sqlx::postgres::PgRow) -> Result<DispatchDefault> {
     let scope_kind: String = row.try_get("scope_kind")?;
-    let workload_class: String = row.try_get("workload_class")?;
     Ok(DispatchDefault {
         scope_kind: DefaultScope::parse(&scope_kind)?,
         scope_ref: row.try_get("scope_ref")?,
-        workload_class: WorkloadClass::parse(&workload_class)?,
         role: row.try_get("role")?,
         provider_id: row.try_get("provider_id")?,
         model: row.try_get("model")?,
@@ -1108,22 +1087,19 @@ pub async fn delete(ex: impl PgExecutor<'_>, id: &str) -> Result<bool> {
     Ok(deleted.rows_affected() > 0)
 }
 
-/// Point a scope's dispatches of one class at a provider for one role, replacing whatever it
-/// pointed at.
 #[tracing::instrument(name = "db.set_dispatch_default", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", provider = %row.provider_id), err)]
 pub async fn set_default(ex: impl PgExecutor<'_>, row: &DispatchDefault) -> Result<()> {
     sqlx::query(
-        "INSERT INTO dispatch_defaults (scope_kind, scope_ref, workload_class, role, provider_id, \
-         model, fallback_provider_id, fallback_model) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         ON CONFLICT (scope_kind, scope_ref, workload_class, role) \
+        "INSERT INTO dispatch_defaults (scope_kind, scope_ref, role, provider_id, model, \
+         fallback_provider_id, fallback_model) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (scope_kind, scope_ref, role) \
          DO UPDATE SET provider_id = EXCLUDED.provider_id, model = EXCLUDED.model, \
          fallback_provider_id = EXCLUDED.fallback_provider_id, \
          fallback_model = EXCLUDED.fallback_model",
     )
     .bind(row.scope_kind.as_str())
     .bind(&row.scope_ref)
-    .bind(row.workload_class.as_str())
     .bind(row.role)
     .bind(&row.provider_id)
     .bind(&row.model)
@@ -1135,22 +1111,19 @@ pub async fn set_default(ex: impl PgExecutor<'_>, row: &DispatchDefault) -> Resu
     Ok(())
 }
 
-/// Clear one scope's default for one class and role. `false` when it had none.
 #[tracing::instrument(name = "db.clear_dispatch_default", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
 pub async fn clear_default(
     ex: impl PgExecutor<'_>,
     scope_kind: DefaultScope,
     scope_ref: &str,
-    class: WorkloadClass,
     role: ModelRole,
 ) -> Result<bool> {
     let deleted = sqlx::query(
         "DELETE FROM dispatch_defaults \
-         WHERE scope_kind = $1 AND scope_ref = $2 AND workload_class = $3 AND role = $4",
+         WHERE scope_kind = $1 AND scope_ref = $2 AND role = $3",
     )
     .bind(scope_kind.as_str())
     .bind(scope_ref)
-    .bind(class.as_str())
     .bind(role)
     .execute(ex)
     .await
@@ -1158,15 +1131,14 @@ pub async fn clear_default(
     Ok(deleted.rows_affected() > 0)
 }
 
-const DEFAULT_COLS: &str = "scope_kind, scope_ref, workload_class, role, provider_id, model, \
-     fallback_provider_id, fallback_model";
+const DEFAULT_COLS: &str =
+    "scope_kind, scope_ref, role, provider_id, model, fallback_provider_id, fallback_model";
 
 /// Every default, so the launch pickers can preselect the one that would apply.
 #[tracing::instrument(name = "db.list_dispatch_defaults", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
 pub async fn list_defaults(ex: impl PgExecutor<'_>) -> Result<Vec<DispatchDefault>> {
     let sql = const_format::formatcp!(
-        "SELECT {DEFAULT_COLS} FROM dispatch_defaults ORDER BY scope_kind, scope_ref, \
-         workload_class, role"
+        "SELECT {DEFAULT_COLS} FROM dispatch_defaults ORDER BY scope_kind, scope_ref, role"
     );
     let rows = sqlx::query(sql)
         .fetch_all(ex)
@@ -1179,17 +1151,15 @@ async fn get_default(
     ex: impl PgExecutor<'_>,
     scope_kind: DefaultScope,
     scope_ref: &str,
-    class: WorkloadClass,
     role: ModelRole,
 ) -> Result<Option<DispatchDefault>> {
     let sql = const_format::formatcp!(
         "SELECT {DEFAULT_COLS} FROM dispatch_defaults \
-         WHERE scope_kind = $1 AND scope_ref = $2 AND workload_class = $3 AND role = $4"
+         WHERE scope_kind = $1 AND scope_ref = $2 AND role = $3"
     );
     let row = sqlx::query(sql)
         .bind(scope_kind.as_str())
         .bind(scope_ref)
-        .bind(class.as_str())
         .bind(role)
         .fetch_optional(ex)
         .await
@@ -1205,12 +1175,8 @@ pub async fn resolve_dispatch(
     pool: &PgPool,
     over: Option<DispatchOverride<'_>>,
     domain: Option<&str>,
-    class: WorkloadClass,
 ) -> Result<Option<ResolvedDispatch>> {
-    Ok(resolve_chain(pool, over, domain, class)
-        .await?
-        .into_iter()
-        .next())
+    Ok(resolve_chain(pool, over, domain).await?.into_iter().next())
 }
 
 /// Every provider this dispatch's agent may run against, in the order to try them. See
@@ -1219,30 +1185,26 @@ pub async fn resolve_chain(
     pool: &PgPool,
     over: Option<DispatchOverride<'_>>,
     domain: Option<&str>,
-    class: WorkloadClass,
 ) -> Result<Vec<ResolvedDispatch>> {
-    Ok(role_chain(pool, ModelRole::Agent, over, domain, class)
+    Ok(role_chain(pool, ModelRole::Agent, over, domain)
         .await?
         .into_iter()
         .map(ResolvedDispatch::from)
         .collect())
 }
 
-/// What a dispatch's route tasks ask: the decision default its domain or the platform names for
-/// `class`, or `None` when neither does. A launch pins no decision model.
 pub async fn resolve_decision(
     pool: &PgPool,
     domain: Option<&str>,
-    class: WorkloadClass,
 ) -> Result<Option<ResolvedModel>> {
-    Ok(role_chain(pool, ModelRole::Decision, None, domain, class)
+    Ok(role_chain(pool, ModelRole::Decision, None, domain)
         .await?
         .into_iter()
         .next())
 }
 
 /// Every provider one role of this dispatch may run against, in the order to try them: the
-/// override the launch pinned, else the domain's default for this class and role, else the
+/// override the launch pinned, else the domain's default for this role, else the
 /// platform's. Empty means no answer.
 ///
 /// A pin is one entry and never falls back: the work was committed to a specific service, and a
@@ -1259,7 +1221,6 @@ async fn role_chain(
     role: ModelRole,
     over: Option<DispatchOverride<'_>>,
     domain: Option<&str>,
-    class: WorkloadClass,
 ) -> Result<Vec<ResolvedModel>> {
     if let Some(over) = over {
         let Some(provider) = get(pool, over.provider_id).await? else {
@@ -1283,7 +1244,7 @@ async fn role_chain(
         Some((DefaultScope::Platform, "")),
     ];
     for (scope_kind, scope_ref) in scopes.into_iter().flatten() {
-        let Some(row) = get_default(pool, scope_kind, scope_ref, class, role).await? else {
+        let Some(row) = get_default(pool, scope_kind, scope_ref, role).await? else {
             continue;
         };
         return default_chain(pool, &row).await;
@@ -1330,7 +1291,6 @@ async fn default_chain(pool: &PgPool, row: &DispatchDefault) -> Result<Vec<Resol
             tracing::warn!(
                 primary = %primary.id,
                 fallback = %fallback.id,
-                class = row.workload_class.as_str(),
                 role = role.as_str(),
                 "dispatch default's primary provider cannot take new work; using its fallback"
             );
@@ -1439,20 +1399,15 @@ pub async fn lookup_key(pool: &PgPool, provider: &ModelProvider) -> Result<KeyLo
     Ok(KeyLookup::Found { row })
 }
 
-/// What one issue's dispatch of `class` runs against: the first entry of [`chain_for_issue`].
 pub async fn resolve_for_issue(
     pool: &PgPool,
     issue: &crate::issues::model::Issue,
-    class: WorkloadClass,
 ) -> Result<Option<ResolvedDispatch>> {
-    Ok(chain_for_issue(pool, issue, class)
-        .await?
-        .into_iter()
-        .next())
+    Ok(chain_for_issue(pool, issue).await?.into_iter().next())
 }
 
-/// Every provider one issue's dispatch of `class` may run against, in order: the pair its row
-/// pinned at launch, else the chain of the default its repo and class inherit.
+/// Every provider one issue's dispatch may run against, in order: the pair its row pinned at
+/// launch, else the chain of the default its repo inherits.
 ///
 /// A domain default is keyed by the issue's `owner/repo`, which is the only name a dispatch has to
 /// scope by, so [`crate::api::providers`] holds a domain `scope_ref` to that same spelling. Keying
@@ -1460,13 +1415,12 @@ pub async fn resolve_for_issue(
 pub async fn chain_for_issue(
     pool: &PgPool,
     issue: &crate::issues::model::Issue,
-    class: WorkloadClass,
 ) -> Result<Vec<ResolvedDispatch>> {
     let over = DispatchOverride::from_columns(
         issue.agent_provider.as_deref(),
         issue.agent_model.as_deref(),
     );
-    resolve_chain(pool, over, Some(&issue.repo), class).await
+    resolve_chain(pool, over, Some(&issue.repo)).await
 }
 
 #[cfg(test)]
@@ -1701,7 +1655,6 @@ mod tests {
                 model: None,
             }),
             None,
-            WorkloadClass::Playbook,
         )
         .await?
         .expect("resolves");
@@ -1764,7 +1717,6 @@ mod tests {
                 model: None,
             }),
             None,
-            WorkloadClass::Playbook,
         )
         .await?
         .expect("resolves");
@@ -1997,7 +1949,6 @@ mod tests {
 
     fn decision_row(scope_kind: DefaultScope, scope_ref: &str, primary: &str) -> DispatchDefault {
         DispatchDefault {
-            workload_class: WorkloadClass::Playbook,
             role: ModelRole::Decision,
             ..default_row(scope_kind, scope_ref, primary, None)
         }
@@ -2012,13 +1963,12 @@ mod tests {
         set_default(
             &pool,
             &DispatchDefault {
-                workload_class: WorkloadClass::Playbook,
                 ..default_row(DefaultScope::Platform, "", "openai", None)
             },
         )
         .await?;
         assert_eq!(
-            resolve_decision(&pool, None, WorkloadClass::Playbook).await?,
+            resolve_decision(&pool, None).await?,
             None,
             "an agent default is not a decision default"
         );
@@ -2029,7 +1979,7 @@ mod tests {
             &decision_row(DefaultScope::Domain, "org/cve", "openai-eu"),
         )
         .await?;
-        let platform = resolve_decision(&pool, Some("org/other"), WorkloadClass::Playbook)
+        let platform = resolve_decision(&pool, Some("org/other"))
             .await?
             .expect("the platform decision default");
         assert_eq!(
@@ -2040,12 +1990,12 @@ mod tests {
             ),
             (ModelRole::Decision, "openai", "gpt-6-luna")
         );
-        let domain = resolve_decision(&pool, Some("org/cve"), WorkloadClass::Playbook)
+        let domain = resolve_decision(&pool, Some("org/cve"))
             .await?
             .expect("the domain decision default");
         assert_eq!(domain.provider.id, "openai-eu");
 
-        let agent = resolve_dispatch(&pool, None, Some("org/cve"), WorkloadClass::Playbook)
+        let agent = resolve_dispatch(&pool, None, Some("org/cve"))
             .await?
             .expect("the agent default stands beside it");
         assert_eq!(
@@ -2053,17 +2003,8 @@ mod tests {
             ("openai", "gpt-5.6-luna")
         );
 
-        assert!(
-            clear_default(
-                &pool,
-                DefaultScope::Domain,
-                "org/cve",
-                WorkloadClass::Playbook,
-                ModelRole::Decision
-            )
-            .await?
-        );
-        let inherited = resolve_decision(&pool, Some("org/cve"), WorkloadClass::Playbook)
+        assert!(clear_default(&pool, DefaultScope::Domain, "org/cve", ModelRole::Decision).await?);
+        let inherited = resolve_decision(&pool, Some("org/cve"))
             .await?
             .expect("the platform row again");
         assert_eq!(inherited.provider.id, "openai");
@@ -2093,7 +2034,7 @@ mod tests {
         .await?;
 
         set_default(&pool, &decision_row(DefaultScope::Platform, "", "vertex")).await?;
-        let err = resolve_decision(&pool, None, WorkloadClass::Playbook)
+        let err = resolve_decision(&pool, None)
             .await
             .expect_err("vertex serves no decision");
         assert!(err.to_string().contains("cannot serve that role"), "{err}");
@@ -2105,7 +2046,6 @@ mod tests {
                 model: None,
             }),
             None,
-            WorkloadClass::Playbook,
         )
         .await
         .expect_err("a decision-only provider runs no agent");
@@ -2122,14 +2062,7 @@ mod tests {
             },
         )
         .await?;
-        let chain = role_chain(
-            &pool,
-            ModelRole::Decision,
-            None,
-            None,
-            WorkloadClass::Playbook,
-        )
-        .await?;
+        let chain = role_chain(&pool, ModelRole::Decision, None, None).await?;
         assert_eq!(
             chain
                 .iter()
@@ -2145,28 +2078,20 @@ mod tests {
     /// what leaves the pack manifest deciding the harness and the model exactly as it did before.
     #[sqlx::test(migrator = "crate::MIGRATOR")]
     async fn an_empty_registry_resolves_to_nothing(pool: PgPool) -> anyhow::Result<()> {
-        for class in [WorkloadClass::Playbook, WorkloadClass::Autoresearch] {
-            assert_eq!(resolve_dispatch(&pool, None, None, class).await?, None);
-            assert_eq!(
-                resolve_dispatch(&pool, None, Some("org/vllm"), class).await?,
-                None
-            );
-        }
+        assert_eq!(resolve_dispatch(&pool, None, None).await?, None);
+        assert_eq!(resolve_dispatch(&pool, None, Some("org/vllm")).await?, None);
         // A registered provider that nothing points at is still not a default.
         upsert(
             &pool,
             &new_provider("anthropic-plat", ProviderKind::Anthropic),
         )
         .await?;
-        assert_eq!(
-            resolve_dispatch(&pool, None, Some("org/vllm"), WorkloadClass::Playbook).await?,
-            None
-        );
+        assert_eq!(resolve_dispatch(&pool, None, Some("org/vllm")).await?, None);
         Ok(())
     }
 
     /// The chain, one step at a time: platform, then domain over platform, then the launch override
-    /// over both. Each step only moves the class and domain it names.
+    /// over both. Each step only moves the domain it names.
     #[sqlx::test(migrator = "crate::MIGRATOR")]
     async fn resolution_prefers_the_narrowest_choice(pool: PgPool) -> anyhow::Result<()> {
         upsert(&pool, &new_provider("plat", ProviderKind::Anthropic)).await?;
@@ -2178,7 +2103,6 @@ mod tests {
             &DispatchDefault {
                 scope_kind: DefaultScope::Platform,
                 scope_ref: String::new(),
-                workload_class: WorkloadClass::Autoresearch,
                 role: ModelRole::Agent,
                 provider_id: "plat".to_string(),
                 model: None,
@@ -2187,7 +2111,7 @@ mod tests {
             },
         )
         .await?;
-        let resolved = resolve_dispatch(&pool, None, Some("org/vllm"), WorkloadClass::Autoresearch)
+        let resolved = resolve_dispatch(&pool, None, Some("org/vllm"))
             .await?
             .expect("the platform default answers");
         assert_eq!(resolved.provider.id, "plat");
@@ -2196,18 +2120,12 @@ mod tests {
             "a default naming no model takes the provider's own"
         );
         assert_eq!(resolved.harness, Harness::Claude);
-        assert_eq!(
-            resolve_dispatch(&pool, None, Some("org/vllm"), WorkloadClass::Playbook).await?,
-            None,
-            "a default is per workload class and reaches no other"
-        );
 
         set_default(
             &pool,
             &DispatchDefault {
                 scope_kind: DefaultScope::Domain,
                 scope_ref: "org/vllm".to_string(),
-                workload_class: WorkloadClass::Autoresearch,
                 role: ModelRole::Agent,
                 provider_id: "dom".to_string(),
                 model: Some("claude-sonnet-5".to_string()),
@@ -2216,13 +2134,13 @@ mod tests {
             },
         )
         .await?;
-        let resolved = resolve_dispatch(&pool, None, Some("org/vllm"), WorkloadClass::Autoresearch)
+        let resolved = resolve_dispatch(&pool, None, Some("org/vllm"))
             .await?
             .expect("the domain default answers");
         assert_eq!(resolved.provider.id, "dom");
         assert_eq!(resolved.model, "claude-sonnet-5");
         assert_eq!(
-            resolve_dispatch(&pool, None, Some("org/epp"), WorkloadClass::Autoresearch)
+            resolve_dispatch(&pool, None, Some("org/epp"))
                 .await?
                 .expect("another domain still takes the platform default")
                 .provider
@@ -2234,14 +2152,9 @@ mod tests {
             provider_id: "pinned",
             model: Some("gpt-5.6-sol"),
         };
-        let resolved = resolve_dispatch(
-            &pool,
-            Some(over),
-            Some("org/vllm"),
-            WorkloadClass::Autoresearch,
-        )
-        .await?
-        .expect("the override answers");
+        let resolved = resolve_dispatch(&pool, Some(over), Some("org/vllm"))
+            .await?
+            .expect("the override answers");
         assert_eq!(resolved.provider.id, "pinned");
         assert_eq!(resolved.model, "gpt-5.6-sol");
         assert_eq!(
@@ -2255,15 +2168,10 @@ mod tests {
             model: None,
         };
         assert_eq!(
-            resolve_dispatch(
-                &pool,
-                Some(bare),
-                Some("org/vllm"),
-                WorkloadClass::Autoresearch
-            )
-            .await?
-            .expect("provider without model")
-            .model,
+            resolve_dispatch(&pool, Some(bare), Some("org/vllm"))
+                .await?
+                .expect("provider without model")
+                .model,
             "gpt-5.6-luna",
             "an override naming only a provider takes that provider's default model"
         );
@@ -2290,7 +2198,7 @@ mod tests {
             model: None,
         };
         assert_eq!(
-            resolve_dispatch(&pool, Some(over), None, WorkloadClass::Autoresearch)
+            resolve_dispatch(&pool, Some(over), None)
                 .await?
                 .expect("still resolves")
                 .provider
@@ -2303,9 +2211,7 @@ mod tests {
             model: None,
         };
         assert!(
-            resolve_dispatch(&pool, Some(gone), None, WorkloadClass::Autoresearch)
-                .await
-                .is_err(),
+            resolve_dispatch(&pool, Some(gone), None).await.is_err(),
             "a deregistered provider is an error, not a silent fall-through to the defaults"
         );
         Ok(())
@@ -2323,7 +2229,6 @@ mod tests {
             &DispatchDefault {
                 scope_kind: DefaultScope::Platform,
                 scope_ref: String::new(),
-                workload_class: WorkloadClass::Autoresearch,
                 role: ModelRole::Agent,
                 provider_id: "retiring".to_string(),
                 model: None,
@@ -2332,16 +2237,12 @@ mod tests {
             },
         )
         .await?;
-        assert!(
-            resolve_dispatch(&pool, None, None, WorkloadClass::Autoresearch)
-                .await?
-                .is_some()
-        );
+        assert!(resolve_dispatch(&pool, None, None).await?.is_some());
 
         let mut off = new_provider("retiring", ProviderKind::Anthropic);
         off.enabled = false;
         upsert(&pool, &off).await?;
-        let err = resolve_dispatch(&pool, None, None, WorkloadClass::Autoresearch)
+        let err = resolve_dispatch(&pool, None, None)
             .await
             .expect_err("a disabled default is refused, not silently taken");
         assert!(format!("{err:#}").contains("disabled"), "{err:#}");
@@ -2357,7 +2258,6 @@ mod tests {
         DispatchDefault {
             scope_kind,
             scope_ref: scope_ref.to_string(),
-            workload_class: WorkloadClass::Autoresearch,
             role: ModelRole::Agent,
             provider_id: primary.to_string(),
             model: None,
@@ -2389,7 +2289,7 @@ mod tests {
             ),
         )
         .await?;
-        let chain = resolve_chain(&pool, None, None, WorkloadClass::Autoresearch).await?;
+        let chain = resolve_chain(&pool, None, None).await?;
         let primary_model = get(&pool, "primary").await?.expect("row").default_model;
         assert_eq!(
             chain_ids(&chain),
@@ -2398,14 +2298,8 @@ mod tests {
                 ("backup", "claude-haiku-4-5")
             ]
         );
-        let first = resolve_dispatch(&pool, None, None, WorkloadClass::Autoresearch).await?;
+        let first = resolve_dispatch(&pool, None, None).await?;
         assert_eq!(first.as_ref(), chain.first());
-        assert!(
-            resolve_chain(&pool, None, None, WorkloadClass::Playbook)
-                .await?
-                .is_empty(),
-            "the fallback belongs to the class its row names"
-        );
         Ok(())
     }
 
@@ -2426,7 +2320,7 @@ mod tests {
             ),
         )
         .await?;
-        let chain = resolve_chain(&pool, None, None, WorkloadClass::Autoresearch).await?;
+        let chain = resolve_chain(&pool, None, None).await?;
         assert_eq!(
             chain
                 .iter()
@@ -2438,7 +2332,7 @@ mod tests {
         let mut backup_off = new_provider("backup", ProviderKind::Vertex);
         backup_off.enabled = false;
         upsert(&pool, &backup_off).await?;
-        let err = resolve_chain(&pool, None, None, WorkloadClass::Autoresearch)
+        let err = resolve_chain(&pool, None, None)
             .await
             .expect_err("both disabled is refused");
         assert!(
@@ -2467,7 +2361,7 @@ mod tests {
             &default_row(DefaultScope::Platform, "", "primary", None),
         )
         .await?;
-        let alone = resolve_chain(&pool, None, None, WorkloadClass::Autoresearch).await?;
+        let alone = resolve_chain(&pool, None, None).await?;
         assert_eq!(
             alone
                 .iter()
@@ -2487,7 +2381,7 @@ mod tests {
             ),
         )
         .await?;
-        let chain = resolve_chain(&pool, None, None, WorkloadClass::Autoresearch).await?;
+        let chain = resolve_chain(&pool, None, None).await?;
         assert_eq!(
             chain
                 .iter()
@@ -2521,7 +2415,6 @@ mod tests {
                 model: None,
             }),
             None,
-            WorkloadClass::Autoresearch,
         )
         .await?;
         assert_eq!(
@@ -2553,8 +2446,7 @@ mod tests {
             &default_row(DefaultScope::Domain, "org/vllm", "dom", None),
         )
         .await?;
-        let chain =
-            resolve_chain(&pool, None, Some("org/vllm"), WorkloadClass::Autoresearch).await?;
+        let chain = resolve_chain(&pool, None, Some("org/vllm")).await?;
         assert_eq!(
             chain
                 .iter()
@@ -2586,7 +2478,7 @@ mod tests {
         assert_eq!(defaults.len(), 1);
         assert_eq!(defaults[0].provider_id, "primary");
         assert_eq!(defaults[0].fallback_provider_id, None);
-        let chain = resolve_chain(&pool, None, None, WorkloadClass::Autoresearch).await?;
+        let chain = resolve_chain(&pool, None, None).await?;
         assert_eq!(
             chain
                 .iter()
@@ -2611,7 +2503,6 @@ mod tests {
             &DispatchDefault {
                 scope_kind: DefaultScope::Platform,
                 scope_ref: String::new(),
-                workload_class: WorkloadClass::Playbook,
                 role: ModelRole::Agent,
                 provider_id: "plat".to_string(),
                 model: None,
@@ -2620,7 +2511,7 @@ mod tests {
             },
         )
         .await?;
-        let inherited = resolve_dispatch(&pool, None, None, WorkloadClass::Playbook)
+        let inherited = resolve_dispatch(&pool, None, None)
             .await?
             .expect("the platform default applies");
         assert_eq!(inherited.provider.id, "plat");
@@ -2630,7 +2521,7 @@ mod tests {
             provider_id: "vertex",
             model: Some("claude-haiku-4-5"),
         };
-        let pinned = resolve_dispatch(&pool, Some(over), None, WorkloadClass::Playbook)
+        let pinned = resolve_dispatch(&pool, Some(over), None)
             .await?
             .expect("the pin applies");
         assert_eq!(pinned.provider.id, "vertex");
@@ -2656,7 +2547,6 @@ mod tests {
                 &DispatchDefault {
                     scope_kind,
                     scope_ref: scope_ref.to_string(),
-                    workload_class: WorkloadClass::Playbook,
                     role: ModelRole::Agent,
                     provider_id: "vertex".to_string(),
                     model: None,
@@ -2687,7 +2577,7 @@ mod tests {
         let pinned = crate::issues::store::get_issue(&pool, "playbook:survey:pinned")
             .await?
             .expect("issue row");
-        let resolved = resolve_for_issue(&pool, &pinned, WorkloadClass::Playbook)
+        let resolved = resolve_for_issue(&pool, &pinned)
             .await?
             .expect("the pin answers");
         assert_eq!(resolved.provider.id, "openai");
@@ -2704,7 +2594,7 @@ mod tests {
         let bare = crate::issues::store::get_issue(&pool, "playbook:survey:bare")
             .await?
             .expect("issue row");
-        let inherited = resolve_for_issue(&pool, &bare, WorkloadClass::Playbook)
+        let inherited = resolve_for_issue(&pool, &bare)
             .await?
             .expect("the default answers");
         assert_eq!(inherited.provider.id, "vertex");
@@ -2738,13 +2628,6 @@ mod tests {
             &crate::issues::model::NewIssue {
                 key: "owner/repo#1".to_string(),
                 repo: "owner/repo".to_string(),
-                priority: 0,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
             },
         )
         .await?;
@@ -2792,7 +2675,6 @@ mod tests {
         let row = DispatchDefault {
             scope_kind: DefaultScope::Platform,
             scope_ref: String::new(),
-            workload_class: WorkloadClass::Playbook,
             role: ModelRole::Agent,
             provider_id: "plat".to_string(),
             model: None,
@@ -2804,10 +2686,7 @@ mod tests {
 
         assert!(delete(&pool, "plat").await?);
         assert!(list_defaults(&pool).await?.is_empty());
-        assert_eq!(
-            resolve_dispatch(&pool, None, None, WorkloadClass::Playbook).await?,
-            None
-        );
+        assert_eq!(resolve_dispatch(&pool, None, None).await?, None);
         assert!(!delete(&pool, "plat").await?);
         Ok(())
     }
@@ -2824,7 +2703,6 @@ mod tests {
         let row = DispatchDefault {
             scope_kind: DefaultScope::Domain,
             scope_ref: "org/vllm".to_string(),
-            workload_class: WorkloadClass::Autoresearch,
             role: ModelRole::Agent,
             provider_id: "openai".to_string(),
             model: None,
@@ -2833,24 +2711,12 @@ mod tests {
         };
         set_default(&pool, &row).await?;
         assert!(
-            resolve_dispatch(&pool, None, Some("org/vllm"), WorkloadClass::Autoresearch)
+            resolve_dispatch(&pool, None, Some("org/vllm"))
                 .await?
                 .is_some()
         );
-        assert!(
-            clear_default(
-                &pool,
-                DefaultScope::Domain,
-                "org/vllm",
-                WorkloadClass::Autoresearch,
-                ModelRole::Agent
-            )
-            .await?
-        );
-        assert_eq!(
-            resolve_dispatch(&pool, None, Some("org/vllm"), WorkloadClass::Autoresearch).await?,
-            None
-        );
+        assert!(clear_default(&pool, DefaultScope::Domain, "org/vllm", ModelRole::Agent).await?);
+        assert_eq!(resolve_dispatch(&pool, None, Some("org/vllm")).await?, None);
         Ok(())
     }
 
@@ -2925,7 +2791,6 @@ mod tests {
                 model: None,
             }),
             None,
-            WorkloadClass::Playbook,
         )
         .await?
         .expect("the pinned provider");
@@ -3056,7 +2921,6 @@ mod tests {
                 model: None,
             }),
             None,
-            WorkloadClass::Playbook,
         )
         .await?
         .expect("the pinned provider");
@@ -3208,7 +3072,6 @@ mod tests {
                 model: None,
             }),
             None,
-            WorkloadClass::Playbook,
         )
         .await?
         .expect("the pinned provider");

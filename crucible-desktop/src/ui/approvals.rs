@@ -1,5 +1,4 @@
-//! The Approvals page: pack imports to register or discard, scope packs waiting on their approval
-//! PR, and kept candidate PRs to review.
+//! The Approvals page: pack imports to register or discard.
 
 use rune::{El, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
@@ -11,12 +10,7 @@ use crate::ui::{Paint, Tone, flag, tag};
 
 pub(crate) fn page(app: &App, p: &Paint) -> El {
     let note = match &app.remote.admin.approvals {
-        Some(Ok(queue)) => format!(
-            "{} imports \u{b7} {} scopes \u{b7} {} kept PRs",
-            queue.pending_imports.len(),
-            queue.awaiting_approval.len(),
-            queue.kept_prs.len()
-        ),
+        Some(Ok(queue)) => format!("{} imports", queue.pending_imports.len()),
         _ => String::new(),
     };
     let page = frame("approvals", "Approvals", note, None, app, p);
@@ -24,10 +18,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
         Err(standin) => return page.child(*standin),
         Ok(queue) => queue,
     };
-    if queue.pending_imports.is_empty()
-        && queue.awaiting_approval.is_empty()
-        && queue.kept_prs.is_empty()
-    {
+    if queue.pending_imports.is_empty() {
         return page.child(none("approvals-none", "Nothing waits on approval", p));
     }
     let now = now();
@@ -45,61 +36,6 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
             p,
         ));
     }
-    if !queue.awaiting_approval.is_empty() {
-        let rows = queue
-            .awaiting_approval
-            .iter()
-            .map(|scope| {
-                let mut title = row().gap(8.0).center_y().child(
-                    text(scope.key.clone())
-                        .font(p.k.ty.ui_medium)
-                        .color(p.c.text_base),
-                );
-                if scope.stale {
-                    title = title.child(flag("stale", Tone::Warning, None, p));
-                }
-                link_row(
-                    &format!("scope-{}", scope.scope_id),
-                    title,
-                    format!("scope {}", scope.scope_id),
-                    &scope.approval_pr,
-                    p,
-                )
-            })
-            .collect();
-        sections = sections.child(section(
-            "scopes",
-            "Scope packs",
-            stacked("scopes-list", rows, p),
-            p,
-        ));
-    }
-    if !queue.kept_prs.is_empty() {
-        let rows = queue
-            .kept_prs
-            .iter()
-            .enumerate()
-            .map(|(i, pr)| {
-                link_row(
-                    &format!("kept-{i}"),
-                    row().child(
-                        text(pr_label(&pr.pr_url).unwrap_or_else(|| pr.pr_url.clone()))
-                            .font(p.k.ty.ui_medium)
-                            .color(p.c.text_base),
-                    ),
-                    pr.issue.clone(),
-                    &pr.pr_url,
-                    p,
-                )
-            })
-            .collect();
-        sections = sections.child(section(
-            "kept",
-            "Kept PRs",
-            stacked("kept-list", rows, p),
-            p,
-        ));
-    }
     page.child(scrolled("approvals-scroll", sections, p))
 }
 
@@ -114,50 +50,6 @@ fn section(key: &str, title: &str, body: El, p: &Paint) -> El {
                 .color(p.c.text_muted),
         )
         .child(card(&format!("{key}-card"), body, p))
-}
-
-/// A row that opens `url` in the browser.
-fn link_row(key: &str, title: El, detail: String, url: &str, p: &Paint) -> El {
-    let url = url.to_string();
-    row()
-        .key(key.to_string())
-        .w_full()
-        .py(10.0)
-        .gap(12.0)
-        .center_y()
-        .child(
-            col().grow(1.0).min_w(0.0).gap(3.0).child(title).child(
-                text(detail)
-                    .font(p.mono(11.0, 400.0))
-                    .color(p.c.text_muted)
-                    .truncate(),
-            ),
-        )
-        .child(
-            Button::new("Open PR")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .disabled(url.is_empty())
-                .on_press(move |app: &mut App| {
-                    app.editor_error = crate::editor::open_url(&url).err();
-                })
-                .build(p.k)
-                .key(format!("{key}-open")),
-        )
-}
-
-/// `owner/repo#7` for a pull request's URL on any forge that puts it at `/owner/repo/pull/7`.
-fn pr_label(url: &str) -> Option<String> {
-    let (_, path) = url.split_once("://")?.1.split_once('/')?;
-    let mut parts = path.trim_end_matches('/').split('/');
-    let (owner, repo, "pull", number) =
-        (parts.next()?, parts.next()?, parts.next()?, parts.next()?)
-    else {
-        return None;
-    };
-    let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-    (numbered && parts.next().is_none() && !owner.is_empty() && !repo.is_empty())
-        .then(|| format!("{owner}/{repo}#{number}"))
 }
 
 /// The registry id an import suggests: its pack folder's name.
@@ -352,32 +244,7 @@ fn register_form(
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::approvals::{pr_label, suggested_id};
-
-    #[test]
-    fn a_pull_request_is_named_by_its_repository_and_number() {
-        let label = |url| pr_label(url).unwrap();
-        assert_eq!(
-            label("https://github.com/acme/relay/pull/2"),
-            "acme/relay#2"
-        );
-        assert_eq!(
-            label("https://git.example.com/acme/relay/pull/41/"),
-            "acme/relay#41"
-        );
-        for url in [
-            "",
-            "acme/relay/pull/2",
-            "https://github.com/acme/relay",
-            "https://github.com/acme/relay/issues/2",
-            "https://github.com/acme/relay/pull/",
-            "https://github.com/acme/relay/pull/two",
-            "https://github.com/acme/relay/pull/2/files",
-            "https://github.com//relay/pull/2",
-        ] {
-            assert_eq!(pr_label(url), None, "{url}");
-        }
-    }
+    use crate::ui::approvals::suggested_id;
 
     #[test]
     fn an_import_suggests_its_folder_as_the_registry_id() {

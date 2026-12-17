@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crucible::plan::diag::suggest;
-use crucible::plan::workflow::WorkflowType;
 use starlark::analysis::{AstModuleLint, EvalSeverity};
 use starlark_syntax::codemap::{Pos, Span};
 use starlark_syntax::syntax::AstModule;
@@ -17,8 +16,6 @@ use crate::pack::{Pack, Want};
 
 pub struct LintContext<'a> {
     pub reference: &'a Reference,
-    /// The lane the pack's entry declares; `None` when there is no entry to ask.
-    pub lane: Option<WorkflowType>,
     pub edition: Option<crucible::manifest::edition::Edition>,
     pub pack: &'a Pack,
     pub sandboxes: Option<&'a BTreeSet<String>>,
@@ -30,7 +27,6 @@ pub struct LintContext<'a> {
 pub const SHADOWS_COMPILE: &[&str] = &[
     "using-undefined",
     "missing-pack-file",
-    "wrong-lane",
     "unknown-argument",
     "unknown-module",
 ];
@@ -64,8 +60,7 @@ const DEFAULTS: &[(&[&str], &str, Default)] = &[
     (&["route"], "required", Default::Bool(true)),
     (&["route"], "join", Default::Str("all")),
     (&["route"], "stage", Default::Str("iteration")),
-    (&["grade"], "join", Default::Str("passed")),
-    (&["top_k", "report"], "required", Default::Bool(true)),
+    (&["report"], "required", Default::Bool(true)),
 ];
 
 pub fn run(module: &AstModule, index: &Index, cx: &LintContext<'_>) -> Vec<Finding> {
@@ -94,7 +89,7 @@ fn span(range: &Range<usize>) -> Span {
 fn starlark_lints(module: &AstModule, cx: &LintContext<'_>) -> Vec<Finding> {
     let globals = cx
         .reference
-        .globals(cx.lane.unwrap_or(WorkflowType::Custom), cx.edition)
+        .globals(cx.edition)
         .clone()
         .into_iter()
         .collect();
@@ -165,13 +160,9 @@ impl Lints<'_> {
                 .is_none()
     }
 
-    /// Only names the lane installs count.
     fn shadowed_builtins(&mut self) {
         let reference = self.cx.reference;
-        let globals = reference.globals(
-            self.cx.lane.unwrap_or(WorkflowType::Custom),
-            self.cx.edition,
-        );
+        let globals = reference.globals(self.cx.edition);
         let shadows: Vec<_> = self
             .index
             .bindings
@@ -206,7 +197,6 @@ impl Lints<'_> {
                         Some(self.index),
                         &call.callee,
                         call.span.start,
-                        self.cx.lane,
                         self.cx.edition,
                     )
                     .is_some()
@@ -217,21 +207,8 @@ impl Lints<'_> {
             }
             if self.cx.edition == Some(crucible::manifest::edition::Edition::Three)
                 && !call.callee.contains('.')
-                && let Some(replacement) = match self.cx.lane {
-                    Some(lane) => {
-                        crucible::plan::starlark::namespaces::modern_name(&call.callee, lane)
-                    }
-                    None => crucible::plan::starlark::namespaces::modern_name(
-                        &call.callee,
-                        WorkflowType::Playbook,
-                    )
-                    .or_else(|| {
-                        crucible::plan::starlark::namespaces::modern_name(
-                            &call.callee,
-                            WorkflowType::Custom,
-                        )
-                    }),
-                }
+                && let Some(replacement) =
+                    crucible::plan::starlark::namespaces::modern_name(&call.callee)
             {
                 self.push(
                     call.callee_span.clone(),
@@ -243,7 +220,6 @@ impl Lints<'_> {
                     ),
                 );
             }
-            self.wrong_lane(call);
             self.unknown_arguments(call);
             self.deprecated_arguments(call);
             self.implied_dependencies(call);
@@ -253,34 +229,11 @@ impl Lints<'_> {
         }
     }
 
-    fn wrong_lane(&mut self, call: &Call) {
-        let (Some(lane), Some(function)) = (self.cx.lane, self.cx.reference.function(&call.callee))
-        else {
-            return;
-        };
-        if function.lane.includes(lane) {
-            return;
-        }
-        let message = format!(
-            "`{}()` is only available in the {}; this workflow is `type = \"{}\"`",
-            call.callee,
-            crate::docs::lanes(function.lane),
-            lane_name(lane)
-        );
-        self.push(
-            call.callee_span.clone(),
-            DiagnosticSeverity::ERROR,
-            "wrong-lane",
-            message,
-        );
-    }
-
     fn unknown_arguments(&mut self, call: &Call) {
         let Some(function) = self.cx.reference.resolve(
             Some(self.index),
             &call.callee,
             call.span.start,
-            self.cx.lane,
             self.cx.edition,
         ) else {
             return;
@@ -555,14 +508,6 @@ impl Lints<'_> {
     }
 }
 
-fn lane_name(lane: WorkflowType) -> &'static str {
-    match lane {
-        WorkflowType::Autoresearch => "autoresearch",
-        WorkflowType::Custom => "custom",
-        WorkflowType::Playbook => "playbook",
-    }
-}
-
 /// Every parameter `index` reads; `None` when a computed `param()` name or a command or
 /// evaluate task, which receives every parameter, makes that unknowable.
 pub fn literal_param_reads(index: &Index) -> Option<BTreeSet<String>> {
@@ -625,7 +570,6 @@ mod tests {
             &index,
             &LintContext {
                 reference: &fixture.reference,
-                lane: index.lane,
                 edition: None,
                 pack: &fixture.pack,
                 sandboxes: sandboxes.as_ref(),
@@ -657,27 +601,8 @@ mod tests {
     }
 
     #[test]
-    fn workflow_members_drive_lane_and_argument_diagnostics() {
+    fn workflow_members_drive_argument_diagnostics() {
         let fixture = fixture();
-        for (source, callee) in [
-            (
-                "m = scored.Measure(\"m\")\nworkflow.Playbook([m])\n",
-                "scored.Measure",
-            ),
-            (
-                "r = route.Model()\nworkflow.Autoresearch([])\n",
-                "route.Model",
-            ),
-            (
-                "b = task.Block(\"b\", tasks = [])\nworkflow.Custom([b])\n",
-                "task.Block",
-            ),
-        ] {
-            let found = lint(&fixture, source, None);
-            let wrong = coded(&found, "wrong-lane");
-            assert_eq!(wrong.len(), 1, "{found:?}");
-            assert_eq!(covered(source, wrong[0]), callee);
-        }
         let found = lint(
             &fixture,
             "workflow.Playbook(tasks = [], type = \"custom\")",
@@ -699,34 +624,6 @@ mod tests {
             "{}",
             shadows[0].message
         );
-    }
-
-    #[test]
-    fn a_name_the_lane_does_not_install_is_free_to_bind() {
-        let fixture = fixture();
-        let source = "score = evaluate(name = \"score\", run = \"x\")\nworkflow(type = \"autoresearch\", tasks = [score])\n";
-        assert!(coded(&lint(&fixture, source, None), "shadowed-builtin").is_empty());
-        let playbook = source.replace("autoresearch", "playbook");
-        assert_eq!(
-            coded(&lint(&fixture, &playbook, None), "shadowed-builtin").len(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_constructor_outside_its_lane_is_an_error_at_the_callee() {
-        let fixture = fixture();
-        let source = "m = measure(name = \"m\")\nworkflow(type = \"playbook\", tasks = [m])\n";
-        let found = lint(&fixture, source, None);
-        let wrong = coded(&found, "wrong-lane");
-        assert_eq!(wrong.len(), 1);
-        assert_eq!(covered(source, wrong[0]), "measure");
-        assert!(
-            wrong[0].message.contains("autoresearch and custom"),
-            "{}",
-            wrong[0].message
-        );
-        assert_eq!(wrong[0].severity, DiagnosticSeverity::ERROR);
     }
 
     #[test]
@@ -1095,9 +992,9 @@ mod tests {
     }
 
     #[test]
-    fn edition_three_diagnostics_are_unique_across_unattached_helper_lanes() {
+    fn edition_three_diagnostics_are_unique_in_an_unattached_helper() {
         let fixture = fixture();
-        let source = "task.Command(\"a\", run = \"true\", max_rounds = 2)\nblock(\"b\", tasks = [])\nloop(again = x.more, rounds = 2)\nmeasure(\"m\")\n";
+        let source = "task.Command(\"a\", run = \"true\", max_rounds = 2)\nblock(\"b\", tasks = [])\nloop(again = x.more, rounds = 2)\ncommand(\"m\", run = \"true\")\n";
         let module = parse(source, &fixture.pack.dir.join("helper.star")).unwrap();
         let index = Index::build(&module);
         let findings = run(
@@ -1105,7 +1002,6 @@ mod tests {
             &index,
             &LintContext {
                 reference: &fixture.reference,
-                lane: None,
                 edition: Some(crucible::manifest::edition::Edition::Three),
                 pack: &fixture.pack,
                 sandboxes: None,

@@ -10,7 +10,7 @@ action "team:read" in [Action::"read"] appliesTo { principal: [UserPrincipal], r
 `;
 
 const VOCABULARY: CedarVocabulary = {
-  actions: ['autoresearch:access', 'playbook:launch', 'access', 'launch'],
+  actions: ['policy_set:activate', 'playbook:launch', 'activate', 'launch'],
   entityTypes: ['UserPrincipal', 'Team'],
 };
 

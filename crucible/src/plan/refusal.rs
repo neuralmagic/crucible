@@ -193,11 +193,9 @@ workflow(type = "playbook", tasks = [read, gate, page])
         assert!(
             said(Refusal::AsksModel {
                 task: task.clone(),
-                ask: ModelAsk::ProposeTurn,
+                ask: ModelAsk::AgentTurn,
             })
-            .starts_with(
-                "task t asks the scored loop's propose turn, and crucible-runner calls no model"
-            )
+            .starts_with("task t asks an agent turn, and crucible-runner calls no model")
         );
         assert!(
             said(Refusal::CallTask { task: task.clone() }).starts_with(

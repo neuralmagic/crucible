@@ -50,9 +50,7 @@ The admission caps limit what the daemon can spend without a person:
 | Variable | Default | Bounds |
 | --- | --- | --- |
 | `CONTROLLER_MAX_CONCURRENT_PODS` | 2 | loop pods running at once |
-| `CONTROLLER_MAX_SCOPES_PER_DAY` | 20 | scopes admitted per UTC day |
 | `CONTROLLER_DAILY_COST_CEILING_USD` | 50 | agent spend per UTC day |
-| `CONTROLLER_PER_RECONCILE_COST_USD` | 10 | spend one reconcile may commit |
 
 You can disable autopilot at run time on the admin page. This pauses only the spend that the
 daemon starts.
@@ -131,25 +129,6 @@ longer be read.
 
 Add a lifecycle rule that aborts incomplete multipart uploads after a day. An upload aborts
 itself when it fails, but not if the controller is killed mid-upload.
-
-## The autoresearch lane
-
-Playbooks are the core of the controller: the registry, drafts, launches, schedules,
-watches, and their runs. The autoresearch lane is separate and disabled by default. It
-contains GitHub discovery and triage, ranking, scope proposal and its approval gate, image
-builds, and scored loop runs. Two settings enable it:
-
-- the `autoresearch` cargo feature, which compiles the lane
-  (`cargo build -p crucible-controller --features autoresearch`). The published image and
-  release binaries include it.
-- `CONTROLLER_AUTORESEARCH=true`, which enables the lane in a build that has it. If the
-  variable is set on a build without the feature, the controller does not start.
-
-When the lane is disabled, the controller does not serve its routes or run its discovery
-polls, and it does not change rows that are not playbook launches. `GET /api/version` reports
-`autoresearch`, and the UI hides the pages of the lane. The engine has a matching
-`autoresearch` feature for the scored loop and `crucible scope`. A deployment that enables
-the lane needs both.
 
 ## On Kubernetes
 

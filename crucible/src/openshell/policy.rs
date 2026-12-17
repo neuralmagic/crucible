@@ -130,25 +130,9 @@ pub const IDENTITY_RELAY_KEYS: &[&str] = &[
 ///   residue is reported by `crucible check` rather than silently honored here.
 ///
 /// A deny entry with no parseable `host:port` prefix falls back to exact-string equality.
-///
-/// `broker_endpoint`, when `Some`, is the engine-resolved broker `host:port:access` entry. It is
-/// appended **after** the deny subtraction and regardless of `inherit_defaults`, because the
-/// broker is engine plumbing the domain opted into by enabling `[agent.broker]`, not a built-in
-/// the domain can subtract. A broker-less domain (no broker_endpoint) with
-/// `inherit_defaults = false` still resolves to exactly what its manifest lists.
-pub fn resolve_endpoints(
-    cfg: &OpenshellCfg,
-    defaults: &[&str],
-    broker_endpoint: Option<&Endpoint>,
-) -> Vec<String> {
+pub fn resolve_endpoints(cfg: &OpenshellCfg, defaults: &[&str]) -> Vec<String> {
     let merged = merge(inherited(cfg, defaults), &cfg.endpoints);
-    let mut out = subtract_endpoints(merged, &cfg.deny_endpoints);
-    if let Some(ep) = broker_endpoint.map(Endpoint::to_string)
-        && !out.contains(&ep)
-    {
-        out.push(ep);
-    }
-    out
+    subtract_endpoints(merged, &cfg.deny_endpoints)
 }
 
 /// The harness's agent-CLI binaries (`defaults`, see `HarnessSpec::binaries`)
@@ -266,7 +250,7 @@ mod tests {
     fn defaults_when_no_extras() {
         let c = OpenshellCfg::default();
         assert_eq!(
-            resolve_endpoints(&c, DEFAULT_ENDPOINTS, None).len(),
+            resolve_endpoints(&c, DEFAULT_ENDPOINTS).len(),
             DEFAULT_ENDPOINTS.len()
         );
         assert_eq!(resolve_binaries(&c, DEFAULT_BINARIES), DEFAULT_BINARIES);
@@ -278,7 +262,7 @@ mod tests {
             &["api.internal.example:443:read-write"],
             &["/usr/local/bin/kubectl"],
         );
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert_eq!(eps.first().unwrap(), DEFAULT_ENDPOINTS[0], "defaults first");
         assert_eq!(eps.last().unwrap(), "api.internal.example:443:read-write");
         assert!(
@@ -293,7 +277,7 @@ mod tests {
             &["/usr/local/bin/claude"],
         );
         assert_eq!(
-            resolve_endpoints(&c, DEFAULT_ENDPOINTS, None),
+            resolve_endpoints(&c, DEFAULT_ENDPOINTS),
             ["registry.internal:443:read-only"]
         );
         assert_eq!(
@@ -309,7 +293,7 @@ mod tests {
         // of #192, `deny_endpoints` can too without losing the rest of the built-ins).
         let appended = cfg(&["registry.internal:443:read-only"], &[]);
         assert!(
-            resolve_endpoints(&appended, DEFAULT_ENDPOINTS, None)
+            resolve_endpoints(&appended, DEFAULT_ENDPOINTS)
                 .iter()
                 .any(|e| e.contains("github.com"))
         );
@@ -319,7 +303,7 @@ mod tests {
             &["/usr/local/bin/claude"],
         );
         assert!(
-            !resolve_endpoints(&c, DEFAULT_ENDPOINTS, None)
+            !resolve_endpoints(&c, DEFAULT_ENDPOINTS)
                 .iter()
                 .any(|e| e.contains("github.com")),
             "github must not survive an opt-out"
@@ -331,7 +315,7 @@ mod tests {
         // A total air-gap is expressible: no endpoints, and no binary may open a socket.
         // The broker is NOT enabled here, so no broker_endpoint is passed.
         let c = sealed(&[], &[]);
-        assert!(resolve_endpoints(&c, DEFAULT_ENDPOINTS, None).is_empty());
+        assert!(resolve_endpoints(&c, DEFAULT_ENDPOINTS).is_empty());
         assert!(resolve_binaries(&c, DEFAULT_BINARIES).is_empty());
     }
 
@@ -341,7 +325,7 @@ mod tests {
         let c = OpenshellCfg::default();
         assert!(c.inherit_defaults);
         assert_eq!(
-            resolve_endpoints(&c, DEFAULT_ENDPOINTS, None).len(),
+            resolve_endpoints(&c, DEFAULT_ENDPOINTS).len(),
             DEFAULT_ENDPOINTS.len()
         );
     }
@@ -350,7 +334,7 @@ mod tests {
     fn duplicate_extras_are_dropped() {
         // An extra that repeats a default must not appear twice.
         let c = cfg(&["github.com:443:full", "github.com:443:full"], &[]);
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert_eq!(
             eps.iter().filter(|e| *e == "github.com:443:full").count(),
             1,
@@ -360,64 +344,6 @@ mod tests {
             eps.len(),
             DEFAULT_ENDPOINTS.len(),
             "no net growth from a dup"
-        );
-    }
-
-    // --- broker endpoint auto-append ---
-
-    #[test]
-    fn broker_endpoint_appended_with_defaults() {
-        // A domain that inherits defaults AND enables the broker gets the broker endpoint
-        // auto-appended at the end, without duplicates.
-        let c = OpenshellCfg::default();
-        let ep = "host.containers.internal:8849:full";
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, Some(&ep.parse().unwrap()));
-        assert_eq!(eps.len(), DEFAULT_ENDPOINTS.len() + 1);
-        assert_eq!(eps.last().unwrap(), ep);
-    }
-
-    #[test]
-    fn broker_endpoint_appended_after_opt_out() {
-        // A domain that opts out of defaults but enables the broker still gets the broker
-        // endpoint: the broker is engine plumbing, not a domain-subtractable built-in.
-        let c = sealed(&[], &[]);
-        let ep = "host.containers.internal:8849:full";
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, Some(&ep.parse().unwrap()));
-        assert_eq!(eps, vec![ep]);
-    }
-
-    #[test]
-    fn broker_endpoint_deduped_when_already_listed() {
-        // If a (legacy) manifest still hand-lists the broker endpoint AND the engine passes
-        // it, it must not appear twice.
-        let ep = "host.containers.internal:8849:full";
-        let c = cfg(&[ep], &[]);
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, Some(&ep.parse().unwrap()));
-        assert_eq!(
-            eps.iter().filter(|e| *e == ep).count(),
-            1,
-            "deduped: {eps:?}"
-        );
-    }
-
-    #[test]
-    fn kubernetes_broker_endpoint_appended() {
-        // Under the kubernetes driver, the broker host is `host.openshell.internal`.
-        let c = OpenshellCfg::default();
-        let ep = "host.openshell.internal:8849:full";
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, Some(&ep.parse().unwrap()));
-        assert!(eps.contains(&ep.to_string()));
-        assert_eq!(eps.len(), DEFAULT_ENDPOINTS.len() + 1);
-    }
-
-    #[test]
-    fn no_broker_no_append() {
-        // A broker-less domain: None broker_endpoint, nothing extra appended.
-        let c = OpenshellCfg::default();
-        assert_eq!(
-            resolve_endpoints(&c, DEFAULT_ENDPOINTS, None).len(),
-            DEFAULT_ENDPOINTS.len(),
-            "no broker means no extra endpoint"
         );
     }
 
@@ -431,7 +357,7 @@ mod tests {
             deny_endpoints: vec!["github.com:443:full".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(
             !eps.iter().any(|e| e.contains("github.com")),
             "apex deny must take the wildcard too: {eps:?}"
@@ -450,7 +376,7 @@ mod tests {
             ],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(!eps.iter().any(|e| e.contains("github.com")));
         assert_eq!(eps.len(), DEFAULT_ENDPOINTS.len() - 2);
     }
@@ -461,7 +387,7 @@ mod tests {
             deny_endpoints: vec!["*.github.com:443:full".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(eps.contains(&"github.com:443:full".to_string()));
         assert!(!eps.contains(&"*.github.com:443:full".to_string()));
         assert!(
@@ -477,7 +403,7 @@ mod tests {
             deny_endpoints: vec!["registry.internal:443:read-only".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(!eps.iter().any(|e| e.starts_with("registry.internal:")));
     }
 
@@ -492,7 +418,7 @@ mod tests {
             deny_endpoints: vec!["registry.internal:443:full".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(eps.contains(&"registry.internal:8443:full".to_string()));
         assert!(eps.contains(&"*.registry.internal:8443:full".to_string()));
         assert!(!eps.contains(&"registry.internal:443:full".to_string()));
@@ -508,7 +434,7 @@ mod tests {
             deny_endpoints: vec!["github.com:443:full".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(!eps.contains(&"api.github.com:443:full".to_string()));
         assert!(
             eps.contains(&"raw.githubusercontent.com:443:full".to_string()),
@@ -522,7 +448,7 @@ mod tests {
             deny_endpoints: vec!["GitHub.COM:443:full".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(!eps.iter().any(|e| e.to_lowercase().contains("github.com")));
     }
 
@@ -532,7 +458,7 @@ mod tests {
             deny_endpoints: vec!["api.github.com:443:full".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(eps.contains(&"*.github.com:443:full".to_string()));
         let shadowed = shadowed_denies(&eps, &c.deny_endpoints);
         assert_eq!(shadowed.len(), 1);
@@ -546,7 +472,7 @@ mod tests {
             deny_endpoints: vec!["github.com:443:full".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(shadowed_denies(&eps, &c.deny_endpoints).is_empty());
     }
 
@@ -556,7 +482,7 @@ mod tests {
             endpoints: vec!["*.registry.internal:8443:full".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(
             shadowed_denies(&eps, &["one.registry.internal:443:full".to_string()]).is_empty(),
             "a :443 deny is not shadowed by an :8443 allow"
@@ -574,7 +500,7 @@ mod tests {
             deny_endpoints: vec!["registry.internal:443:read-only".to_string()],
             ..OpenshellCfg::default()
         };
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, None);
+        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS);
         assert!(!eps.contains(&"registry.internal:443:read-only".to_string()));
         assert_eq!(eps.len(), DEFAULT_ENDPOINTS.len());
     }
@@ -586,7 +512,7 @@ mod tests {
             ..OpenshellCfg::default()
         };
         assert_eq!(
-            resolve_endpoints(&c, DEFAULT_ENDPOINTS, None).len(),
+            resolve_endpoints(&c, DEFAULT_ENDPOINTS).len(),
             DEFAULT_ENDPOINTS.len()
         );
 
@@ -595,21 +521,6 @@ mod tests {
             ..OpenshellCfg::default()
         };
         assert_eq!(resolve_binaries(&cb, DEFAULT_BINARIES), DEFAULT_BINARIES);
-    }
-
-    #[test]
-    fn deny_beats_default_but_broker_endpoint_still_appended() {
-        // deny_endpoints only subtracts from defaults/extras; the broker entry is appended
-        // after, same as the existing opt-out behavior.
-        let c = OpenshellCfg {
-            deny_endpoints: vec!["github.com:443:full".to_string()],
-            ..OpenshellCfg::default()
-        };
-        let ep = "host.containers.internal:8849:full";
-        let eps = resolve_endpoints(&c, DEFAULT_ENDPOINTS, Some(&ep.parse().unwrap()));
-        assert!(!eps.iter().any(|e| e.contains("github.com")));
-        assert_eq!(eps.last().unwrap(), ep);
-        assert_eq!(eps.len(), DEFAULT_ENDPOINTS.len() - 1);
     }
 
     #[test]

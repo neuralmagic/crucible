@@ -1,13 +1,11 @@
 # Work graphs
 
 A **plan** is a versioned DAG of **tasks** that a deterministic executor runs. A task is an
-agent turn, a command that the plan defines, or a reducer that the engine owns. The executor
+agent turn, a command, an evaluation, or a control task that the engine owns. The executor
 advances the plan. A task does not select the next task.
 
-The engine supplies a default loop graph and a wide-tournament template. A person or a pack
-can supply a plan as TOML or JSON through the `plan` CLI. Workflow admission keeps the graph
-shape separate from authority. An orchestrator must declare each workflow type and each engine
-operation that it can execute safely.
+A person or a pack can supply a plan as TOML or JSON through the `plan` CLI, or compile one from
+`workflow.star`. Workflow admission keeps the graph shape separate from authority.
 
 ## Running a plan
 
@@ -44,7 +42,7 @@ usd = 5.0                   # required, positive; execution fails closed on over
 topic = "slag"
 
 [[task]]
-name = "propose"            # unique within the plan
+name = "edit"               # unique within the plan
 kind = "agent"
 prompt = "..."
 model = "claude-opus-4-6"   # optional per-task overrides of the manifest's [agent]
@@ -56,7 +54,7 @@ session = "solver"         # optional durable logical conversation
 name = "measure"
 kind = "command"
 command = "./bench.sh"
-depends_on = ["propose"]
+depends_on = ["edit"]
 needs = "gpu"               # default "any"
 required = true             # default true
 isolation = "worktree"      # optional
@@ -64,13 +62,6 @@ join = "all"                # default "all"
 emits = ["score"]           # optional declared output fields; absent = undeclared
                             # or typed: emits = { score = "number", tier = ["high", "low"] }
 timeout = "20m"             # optional per-attempt limit; agent, command, and evaluate only
-
-[[task]]
-name = "pick"
-kind = "top_k"
-k = 1
-direction = "lower"         # or "higher"
-depends_on = ["measure"]
 ```
 
 ### Task kinds
@@ -80,13 +71,6 @@ depends_on = ["measure"]
 | `agent` | One agent turn. `harness`, `model`, and `effort` override the `[agent]` defaults of the manifest for the task. `session` enables durable continuation. |
 | `command` | A command that the plan defines. It returns JSON on its last stdout line. |
 | `evaluate` | A measurement command. `pass = false` rejects the result. A `threshold` with a `direction` grades a numeric `score`. |
-| `top_k` | A reducer that the engine owns. It keeps the `k` best inputs by their `score` field. It needs at least one dependency. |
-| `engine` | An operation that a capability owns (`propose`, `apply`, `measure`, `grade`, `decide`, or `measure_diff`). Only an orchestrator that admits it can execute it. |
-
-A workflow can declare and order engine nodes, but that does not give it authority to run
-them. Admission needs the matching capabilities, for example `workflow.autoresearch`,
-`engine.apply`, and `engine.measure`. The generic plan runner rejects engine nodes because it
-has no `World` and no frozen `Judge`.
 
 A command string alone is not a trust boundary. If a command runs a script that must stay
 trusted after an agent task edits the workspace, declare that script as a frozen
@@ -132,16 +116,13 @@ too, such as an evaluate's verdict with `pass = false`. `crux graph <run>` print
 latest attempt emitted, `crux graph <run> --json` (`GET /api/runs/{run_id}/graph`) returns every
 attempt's `output`, and the run view's task panel shows it as the task's payload.
 
-`top_k` reads a finite numeric `score` from each input, so an upstream task that ranks must
-emit a score. You can declare this: `emits = ["score"]` on an `agent`, `command`, or `evaluate`
-task names the fields that its JSON output must contain. Before the run starts, validation
-rejects these tasks if their declared emits do not include `score`: a `top_k` dependency, a
-`grade` score source or tiebreak, and a thresholded `evaluate`. At run time, if a passing
-attempt does not have a declared field, the engine changes it to a measured failure at the
-producing task. The engine does not retry it, and it blocks dependents. The error appears at
-the task that caused it, not downstream. An empty or absent `emits` declares nothing, and the
-engine does not check it. `top_k` and `engine` tasks cannot declare emits, because the engine
-defines their outputs.
+You can declare required output fields: `emits = ["score"]` on an `agent`, `command`, or
+`evaluate` task names the fields that its JSON output must contain. Before the run starts,
+validation rejects a thresholded `evaluate` whose declared emits does not include `score`. At run
+time, if a passing attempt does not have a declared field, the engine changes it to a measured
+failure at the producing task. The engine does not retry it, and it blocks dependents. The error
+appears at the task that caused it, not downstream. An empty or absent `emits` declares nothing,
+and the engine does not check it.
 
 `emits` can also declare the type of each field, as a dict from field name to type:
 
@@ -168,8 +149,7 @@ graph reads a field:
 
 - `over = scan.targets` needs a field declared `"list"`. The error points to the `over`
   argument.
-- A `top_k` dependency, a `grade` score source or tiebreak, and a thresholded `evaluate` need
-  `score` declared `"number"` or `"integer"`.
+- A thresholded `evaluate` needs `score` declared `"number"` or `"integer"`.
 - `route(decider = output(scan), ...)` needs the field of each question declared as labels that the
   question answers (its options, or `yes`/`no`, plus `uncertain`), or as `"boolean"` for a
   `noul`. The compiler rejects `"string"`, because it does not limit which label arrives.
@@ -328,8 +308,10 @@ dependency can run or pass, the task fails.
 
 ### `revise`
 
-A reviewer sends a failing verdict back to the tasks that it names, for a limited number of
-rounds. Only playbooks support `revise`. It is the only repetition that the graph declares.
+A reviewer sends a failing verdict back to the tasks that it names, for a bounded number of
+rounds. For general iterative loops (propose, evaluate, keep or discard), wrap a subgraph in a
+`task.Block()` with `loop = task.Loop(...)`; see
+[Autoresearch with playbooks](./autoresearch.md).
 
 ```python
 author = agent(
@@ -402,162 +384,32 @@ The limit is 2 to 5, and it has no default. Validation rejects:
 If the number of repetitions depends on what a task finds, put that repetition inside one
 task.
 
-## The loop as a plan
+## Loops
 
-Each loop iteration runs as an `autoresearch` workflow that capabilities admit. Without an
-authored workflow, the default workflow expands to normal tasks:
+To repeat a subgraph while a condition holds, wrap the tasks in a `task.Block()` with
+`loop = task.Loop(again = ..., rounds = N)`. Each round runs the block in dependency order and
+commits its workspace changes, carrying workspace state and the remaining budget forward. See
+[Autoresearch with playbooks](./autoresearch.md) for the full pattern.
 
-```mermaid
-flowchart LR
-    propose["propose (engine)"] --> apply["apply"] --> measure["measure"] --> decide["decide"]
-```
+## Epilogue tasks
 
-The author defines the task names and the tasks between the engine operations. The result of
-an `autoresearch` workflow must be a decision that a frozen measurement feeds, with apply and
-proposal ancestors. A `custom` workflow has no shape requirement. The outer orchestrator
-admits it only if it declares `workflow.custom`.
-
-```toml
-[workflow]
-type = "autoresearch"
-result = "keep-if-better"
-
-[[workflow.task]]
-name = "invent"
-kind = "engine"
-op = "propose"
-session = "solver"
-
-[[workflow.task]]
-name = "review"
-kind = "command"
-command = "./review.sh"
-depends_on = ["invent"]
-
-[[workflow.task]]
-name = "deploy-preview"
-kind = "engine"
-op = "apply"
-depends_on = ["review"]
-
-[[workflow.task]]
-name = "benchmark"
-kind = "engine"
-op = "measure"
-depends_on = ["deploy-preview"]
-
-[[workflow.task]]
-name = "keep-if-better"
-kind = "engine"
-op = "decide"
-source = "benchmark"
-depends_on = ["benchmark"]
-```
-
-To admit this workflow, the orchestrator needs `workflow.autoresearch`, `engine.propose`,
-`engine.apply`, `engine.measure`, and `engine.decide`. Because the workflow binds `solver`, it
-also needs `agent.session.persist`. A custom orchestrator can admit `type = "custom"` and any
-subset of the operations that it implements. Task-level `needs` still controls where an
-admitted task can run. Workflow capabilities control which operations the orchestrator is
-authorized to run.
-
-Each iteration writes `plan_admitted` and `task_result` lines to the session log, in addition
-to the decision and session events. The loop driver keeps cross-round state, keep/discard,
-and all controls between rounds (parking, steering, re-scoping, budget). The wide round runs
-as a template that the engine compiles from `[search]`.
-
-The templates have no budget of their own. The driver owns the run budget and checks it
-between rounds, so the engine still measures and decides a turn that goes over the limit.
-
-### Authored measurement subgraphs
-
-You can still use `measure()`. To make the measurement steps visible in the graph, use
-`evaluate()` and `grade()`. Dependencies define the rungs, isolated peers can run
-concurrently, and `grade()` selects the score source for `decide()`.
-
-```python
-candidate = propose(name = "invent")
-live = apply(name = "deploy", depends_on = [candidate])
-
-refcheck = evaluate(
-    name = "cpu-reference",
-    run = "./refcheck.sh",
-    depends_on = [live],
-)
-diff = evaluate(
-    name = "single-gpu-diff",
-    run = "./diff.sh",
-    depends_on = [refcheck],
-    threshold = at_most(0.001),
-    needs = "gpu",
-    isolated = True,
-)
-latency = evaluate(
-    name = "latency",
-    run = "./latency.sh",
-    depends_on = [diff],
-    threshold = at_most(12.5),
-    isolated = True,
-)
-racecheck = evaluate(
-    name = "racecheck",
-    run = "./racecheck.sh",
-    depends_on = [diff],
-    required = False,
-    isolated = True,
-)
-measurement = grade(
-    name = "final-grade",
-    evidence = [diff, latency, racecheck],
-    score = latency,
-)
-decision = decide(name = "choose", measurement = measurement)
-workflow(
-    type = "autoresearch",
-    tasks = [candidate, live, refcheck, diff, latency, racecheck, measurement, decision],
-    result = decision,
-)
-```
-
-The renderer groups `evaluate` and `grade` as **Measurement** and keeps the edges. During
-`crucible scope`, validation writes the admitted graph to `WORKFLOW.png`. Agents cannot
-replace this file.
-
-### Run-scoped epilogue tasks
-
-`stage = "epilogue"` on a `[[workflow.task]]` removes the task from the graph of each
-iteration. In Starlark, set `stage = "epilogue"` on `agent()`, `command()`, or `evaluate()`.
-The epilogue subgraph runs one time, after the loop ends cleanly (finished, budget, or
-solved). It runs against the final kept candidate, and only if the run kept a candidate. Use
-it for slow checks, for example a 90-minute `compute-sanitizer` racecheck or a slow
-performance benchmark.
-
-The `CRUCIBLE_INPUTS` of each task holds the kept candidate under the reserved `kept` key:
-`{"iter", "score", "tiebreak", "sha", "snapshot", "note"}`. Dependencies cannot cross stages.
-Engine operations cannot be in the epilogue. The workflow `result` must be in the iteration
-stage.
-
-In a playbook, the epilogue runs after the main graph completes or fails. It reads the
-reserved `outcome` input: `{"exit", "tasks": {name: {"status", "note", "output", "files"}}}`.
-Each entry is the same as the value that a `join = "settled"` consumer gets, with
-`per_instance`. The engine stages the declared files of each main-graph task under
+In a playbook, an epilogue task (`stage = "epilogue"`) runs after the main graph completes or
+fails. It reads the reserved `outcome` input: `{"exit", "tasks": {name: {"status", "note",
+"output", "files"}}}`. Each entry is the same as the value that a `join = "settled"` consumer
+gets, with `per_instance`. The engine stages the declared files of each main-graph task under
 `inputs/<name>/` (for a mapped node, under `inputs/<node>[<key>]/`, where `%`, `/`, `\`, NUL,
 and a leading `.` in the key are written `%25`, `%2F`, `%5C`, `%00`, and `%2E`, so
-`llm-d/router` stages under `inputs/<node>[llm-d%2Frouter]/`). It stages files from
-failed tasks and from passing tasks. `files` tells if the files of that task are present. A
-skipped, blocked, or transport-failed task stages no files.
+`llm-d/router` stages under `inputs/<node>[llm-d%2Frouter]/`). It stages files from failed tasks
+and from passing tasks. `files` tells if the files of that task are present. A skipped, blocked,
+or transport-failed task stages no files. Dependencies cannot cross stages, and the workflow
+`result` must be in the main graph.
 
 `stage = "epilogue"` is deprecated in a playbook source; the compiler warns and names `ensure`
 on a block that holds the graph as the replacement. The epilogue still runs, after every
 block's ensure has settled. Its `outcome` and staged files cover tasks in the root scope only,
 with a block listed by its own row.
 
-Epilogue results are advisory. They cannot undo the keep of the candidate. The engine writes
-their rows to the session log and RESULTS.md (`epilogue` / `epilogue-skip` /
-`epilogue-fail`). The PR body gets an "Epilogue checks (advisory)" section, with failures
-marked **FAILED**.
-
-`report(name = "publish-report", destination = {"kind": "slack"}, template = "reports/slack.md.j2",
+`task.Report(name = "publish-report", destination = report.Slack(), template = "reports/slack.md.j2",
 result = roundup, required = True)` is the publication epilogue that the engine owns. A
 destination is a key that the engine knows, not a URL or a secret name. `slack` is the only
 destination. The optional `result` selector puts only the declared JSON fields of that
@@ -592,8 +444,8 @@ for each entry point and declared variant before changing files. Pinned librarie
 their own source editions.
 
 Edition 1 packs can migrate directly. The command warns that workflow commands and
-evaluate tasks, judge commands, and world hooks will stop inheriting undeclared host
-environment variables. Scripts that depend on inherited credentials, proxy settings, or
-tool configuration may need entries in `[workflow].env`, `[judge].env`, or `[world].env`.
+evaluate tasks will stop inheriting undeclared host environment variables. Scripts that
+depend on inherited credentials, proxy settings, or tool configuration may need entries in
+`[workflow].env`.
 `NAME` requires a variable at run time; `NAME?` forwards it when present. The warning does
 not block migration, and Edition 3's runtime environment restrictions still apply.

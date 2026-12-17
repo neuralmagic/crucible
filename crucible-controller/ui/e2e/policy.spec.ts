@@ -13,7 +13,7 @@ async function ready(page: Page, path: string): Promise<void> {
 
 async function appendToEditor(page: Page, text: string): Promise<void> {
   const editor = page.getByTestId('policy-editor');
-  await expect(editor.locator('.view-lines')).toContainText('operators-access-autoresearch');
+  await expect(editor.locator('.view-lines')).toContainText('operators-activate-policy');
   await editor.locator('.view-lines').click();
   await page.keyboard.press('ControlOrMeta+End');
   await page.keyboard.insertText(text);
@@ -25,8 +25,8 @@ function rgb(hex: string): string {
 }
 
 const GRANT = `
-@id("llm-d-devs-autoresearch")
-permit(principal, action == Action::"autoresearch:access", resource)
+@id("llm-d-devs-launch")
+permit(principal, action == Action::"playbook:launch", resource)
 when { principal.hasTag("group:inference-eng-llm-d-devs") };
 `;
 
@@ -44,7 +44,7 @@ test.describe('policy', () => {
     const rules = page.getByTestId('active-rules').locator('li');
     await expect(rules).toHaveCount(2);
     await expect(rules.nth(0)).toContainText('platform-admin-all');
-    await expect(rules.nth(1)).toContainText('operators-access-autoresearch');
+    await expect(rules.nth(1)).toContainText('operators-activate-policy');
     await expect(rules.nth(1)).toContainText('hasTag("team:platform-operators")');
 
     await page.getByLabel('Filter rules').fill('operators');
@@ -68,10 +68,10 @@ test.describe('policy', () => {
       const palette = PALETTES.crucible[theme];
       const lines = page.getByTestId('policy-editor').locator('.view-lines');
       const token = (text: RegExp) => lines.locator('span[class^="mtk"]', { hasText: text }).first();
-      await expect(lines).toContainText('operators-access-autoresearch');
+      await expect(lines).toContainText('operators-activate-policy');
       await expect(token(/^permit$/)).toHaveCSS('color', rgb(palette.red));
       await expect(token(/^UserPrincipal$/)).toHaveCSS('color', rgb(palette.blue));
-      await expect(token(/^"autoresearch:access"$/)).toHaveCSS('color', rgb(palette.green));
+      await expect(token(/^"policy_set:activate"$/)).toHaveCSS('color', rgb(palette.green));
       await expect(token(/^@id$/)).toHaveCSS('color', rgb(palette.blue));
       await expect(token(/^"platform-admin-all"$/)).toHaveCSS('color', rgb(palette.blue));
       await expect(token(/^\/\/.The.shipped.set\.$/)).toHaveCSS('color', rgb(palette.ink3));
@@ -86,7 +86,7 @@ test.describe('policy', () => {
       if (request.method() === 'POST') posts.push(request.url());
     });
     await ready(page, '/policy');
-    await appendToEditor(page, '\n@id("typo")\npermit(principal, action == Action::"autoresearch:acess", resource);\n');
+    await appendToEditor(page, '\n@id("typo")\npermit(principal, action == Action::"policy_set:activat", resource);\n');
     await expect(page.getByTestId('policy-errors')).toHaveText('1 error');
     const editor = page.getByTestId('policy-editor');
     await expect(editor.locator('.squiggly-error')).toHaveCount(1);
@@ -125,7 +125,7 @@ test.describe('policy', () => {
     await page.keyboard.type('Action::', { delay: 50 });
     await page.keyboard.press('Shift+Quote');
     const suggest = page.locator('.suggest-widget');
-    await expect(suggest).toContainText('autoresearch:access');
+    await expect(suggest).toContainText('policy_set:activate');
     await expect(suggest).toContainText('playbook:launch');
     await page.keyboard.type('play');
     await page.keyboard.press('Enter');
@@ -160,7 +160,7 @@ test.describe('policy', () => {
     await page.getByRole('button', { name: 'Save version' }).click();
     const diff = page.getByTestId('rule-diff');
     await expect(diff).toContainText('added 1');
-    await expect(diff).toContainText('llm-d-devs-autoresearch');
+    await expect(diff).toContainText('llm-d-devs-launch');
     await expect(diff).not.toContainText('removed');
     await page.locator('[data-testid^="activate-0123456789ab"]').click();
 
@@ -171,9 +171,9 @@ test.describe('policy', () => {
 
     await explain(page, 'reed');
     await expect(page.locator('main')).toContainText('allowed');
-    await page.getByRole('button', { name: 'llm-d-devs-autoresearch' }).click();
-    await expect(page.locator('#rule-llm-d-devs-autoresearch')).toHaveClass(/bg-hi/);
-    await expect(page.locator('#rule-llm-d-devs-autoresearch')).toBeInViewport();
+    await page.getByRole('button', { name: 'llm-d-devs-launch' }).click();
+    await expect(page.locator('#rule-llm-d-devs-launch')).toHaveClass(/bg-hi/);
+    await expect(page.locator('#rule-llm-d-devs-launch')).toBeInViewport();
   });
 
   test('an older set rolls back from its history row', async ({ page }) => {
@@ -182,7 +182,7 @@ test.describe('policy', () => {
     const history = page.getByTestId('policy-history');
     await history.locator('tbody tr').nth(1).getByRole('button').first().click();
     await expect(history.getByTestId('rule-diff')).toContainText('removed 1');
-    await expect(history.getByTestId('rule-diff')).toContainText('operators-access-autoresearch');
+    await expect(history.getByTestId('rule-diff')).toContainText('operators-activate-policy');
     await history.getByRole('button', { name: 'Activate' }).click();
     await expect(page.getByTestId('active-rules').locator('li')).toHaveCount(1);
   });
@@ -197,7 +197,6 @@ test.describe('policy', () => {
           role: 'viewer',
           groups: [],
           proves_groups: true,
-          entitlements: [],
           teams: [],
         },
       }),

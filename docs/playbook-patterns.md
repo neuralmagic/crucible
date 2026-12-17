@@ -687,7 +687,7 @@ field that `result` does not declare in `emits`.
 <div class="cru-grid">
   <a class="cru-card" href="./dsl-reference.html">
     <p class="cru-card-title">DSL reference <span class="arrow">→</span></p>
-    <p>Every constructor, its lane, and its arguments.</p>
+    <p>Every constructor and its arguments.</p>
   </a>
   <a class="cru-card" href="./work-graphs.html">
     <p class="cru-card-title">Work graphs <span class="arrow">→</span></p>

@@ -1,4 +1,4 @@
-# crucible, goal-directed autoresearch loops over real systems. The engine is domain-neutral;
+# crucible, a workflow engine over real systems. The engine is domain-neutral;
 # domain packs live in their own (private or public) repos and are mounted at runtime.
 # See README.md and docs/ (the mdbook) for the architecture.
 
@@ -55,12 +55,12 @@ clean:
     cargo clean --manifest-path examples/report/ui/report/Cargo.toml
     cargo clean --manifest-path examples/stack/ui/stack/Cargo.toml
 
-# Build the whole Rust workspace, the scored loop included.
+# Build the whole Rust workspace.
 build-loop:
     cd crucible-controller/ui && bun install --frozen-lockfile && bun run build
-    cargo build --release --features crucible/autoresearch
+    cargo build --release
 
-# Score the agent-stream decoder (examples/selfhost's gate): ns/line over the synthetic corpus.
+# Score the agent-stream decoder: ns/line over the synthetic corpus.
 bench-stream:
     cargo bench -p crucible-harness --bench stream_json -q
 
@@ -97,12 +97,10 @@ modgraph *ARGS:
 # the checked-in `.sqlx/` cache rather than whatever the dev database was last migrated to.
 build-controller:
     SQLX_OFFLINE=true cargo build -p crucible-controller
-    SQLX_OFFLINE=true cargo build -p crucible-controller --features autoresearch
 
 test-controller:
     SQLX_OFFLINE=true cargo test -p crucible-controller
-    SQLX_OFFLINE=true cargo test -p crucible-controller --features autoresearch
-    SQLX_OFFLINE=true cargo test -p crucible-controller --features autoresearch --lib -- --ignored an_idle_tick_creates_no_span_but_an_ingest_still_traces
+    SQLX_OFFLINE=true cargo test -p crucible-controller --lib -- --ignored an_idle_tick_creates_no_span_but_an_ingest_still_traces
 
 lint-controller:
     cargo fmt --check && SQLX_OFFLINE=true cargo clippy -p crucible-controller -p crux --all-targets --all-features -- -D warnings
@@ -182,7 +180,6 @@ controller-local port="8870" user=env_var("USER"):
         CONTROLLER_CALLS_GITHUB_TOKEN=person \
         CONTROLLER_CALLS_GITLAB_TOKEN=person \
         CONTROLLER_GITLAB_HOSTS="${CONTROLLER_GITLAB_HOSTS:-gitlab.com}" \
-        CONTROLLER_SCOPE_EXECUTOR=disabled \
         CONTROLLER_STATE_DIR="$state" \
         CRUCIBLE_BIN="$bin/crucible" \
         RUST_LOG="${RUST_LOG:-info}" \
@@ -354,12 +351,6 @@ gov-docs:
 hooks:
     prek run --all-files
 
-# End-to-end proof of forge-layer-capture: throwaway registry:2 + unprivileged userns capture in a
-# Linux container (add a file, delete one) + docker-run verification of the derived digest ref.
-# Observable step by step; re-runs are fast (cargo caches in named docker volumes).
-forge-capture-e2e:
-    scripts/forge-capture-e2e.sh
-
 # Tests the CI job selection (`cargo xtask ci plan`) against its rules and this tree.
 ci-jobs-test:
     scripts/ci-jobs-test.sh
@@ -451,15 +442,6 @@ optimize-loop context ctl_ns gpu="false" rounds="3" min_speedup="5":
 vllm-build-bench-test:
     cargo test -q -p buildit --test it vllm_build_bench::
     SQLX_OFFLINE=true cargo test -q -p crucible --test it vllm_build_bench_example::
-
-# Spoke smoketest (hub-spoke delegated jobs): submit a CPU-only sentinel Job to <cluster> through
-# the full production submit/stream/parse path and print the typed result JSON. `cluster` is a
-# [clusters.<name>] entry in the deploy profile; pass `context` to run it against a local
-# kubecontext instead of the in-cluster fleet secret:
-#   just spoke-smoke gpu-east crucible-system crucible-measure my-kubecontext
-spoke-smoke cluster namespace="crucible-system" queue="crucible-measure" context="":
-    cargo run -q -p crucible-broker --bin crucible-broker -- spoke-smoke {{cluster}} \
-      --namespace {{namespace}} --queue {{queue}} {{ if context != "" { "--context " + context } else { "" } }}
 
 # Steer a running loop: append guidance picked up before the next iteration (audited).
 steer text source="operator": install-tools

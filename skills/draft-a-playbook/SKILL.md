@@ -87,7 +87,6 @@ each task to run again; everything downstream of those runs again too.
 crux playbook-run <key>                 # the launch whole: status, cost, its runs and their ids
 crux graph <run>                        # each task's latest status, in dependency order
 crux run-log <run> -f                   # the engine's output, followed until the run settles
-crux turns --issue <key>                # the agent turns; crux turn <pod> shows one in full
 crux run-files <run>                    # what the tasks captured, once the run ends
 crux run-file <run> '<task>/REPORT.md' --out REPORT.md
 ```

@@ -215,7 +215,7 @@ mod tests {
     use crate::client::*;
     use crate::issues::model::NewIssue;
     use crate::model::{ParkedBy, Status};
-    use crate::runs::model::{NewCandidate, NewRun};
+    use crate::runs::model::NewRun;
 
     /// Shipped migrations are immutable: sqlx checksums their bytes, so editing one — even a
     /// comment — makes every existing database fail to open ("migration N was previously
@@ -630,6 +630,18 @@ mod tests {
                 "0101_run_queue.sql",
                 "b9dfa47c3497aaf43a2667d041a8e0c9bbabe1ec7c3589511dd90e117582ec13",
             ),
+            (
+                "0102_dispatch_defaults_one_class.sql",
+                "c542474c8d489c4f3bcff3de3865fcc11f1ff33d08ead3aa7ef19fdd32ebcf35",
+            ),
+            (
+                "0103_retire_turn_work_pods.sql",
+                "dc0f1968f534b9484600bd52cc33348083eaee728180219a8ee6f2cbd6646992",
+            ),
+            (
+                "0104_retire_issue_pipeline_statuses.sql",
+                "5996cd608d0940fb678bada2e04ed0c8def8b20855d9a21265c8e01bd70deecb",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {
@@ -658,13 +670,6 @@ mod tests {
         NewIssue {
             key: key.to_string(),
             repo: "owner/repo".to_string(),
-            priority: 5,
-            evidence_url: Some("https://github.com/owner/repo/issues/1".to_string()),
-            title: Some("a sample issue".to_string()),
-            author: Some("octocat".to_string()),
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
         }
     }
 
@@ -678,183 +683,13 @@ mod tests {
             .expect("issue exists");
         assert_eq!(got.key, "owner/repo#1");
         assert_eq!(got.repo, "owner/repo");
-        assert!(
-            got.tier.is_none(),
-            "triage is pure discovery: no tier guess"
-        );
         assert_eq!(got.status, Status::New, "enters at new");
-        assert_eq!(got.priority, 5);
         assert!(got.parked_by.is_none());
         assert!(
             crate::issues::store::get_issue(db.pool(), "nope#9")
                 .await?
                 .is_none()
         );
-        Ok(())
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn upsert_never_overwrites_a_ranked_tier(pool: PgPool) -> Result<()> {
-        let db = Db::new(pool);
-        crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-        assert!(
-            crate::issues::store::claim_issue(
-                db.pool(),
-                "owner/repo#1",
-                Status::New,
-                Status::Scoped
-            )
-            .await?
-        );
-        crate::issues::store::set_ranked_tier(db.pool(), "owner/repo#1", "T2", "perf", "somehash")
-            .await?;
-
-        // A re-triage sweep (same tracked issue): status, tier, and priority must all survive.
-        let mut re = sample_issue("owner/repo#1");
-        re.priority = 9;
-        crate::issues::store::upsert_issue(db.pool(), &re).await?;
-
-        let got = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-            .await?
-            .expect("issue");
-        assert_eq!(
-            got.status,
-            Status::Scoped,
-            "re-triage must not reset status"
-        );
-        assert_eq!(
-            got.tier.as_deref(),
-            Some("T2"),
-            "re-triage must not clobber a tier the ranker already set"
-        );
-        assert_eq!(
-            got.priority, 5,
-            "re-triage must not clobber a priority the human set"
-        );
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn upsert_refreshes_body(pool: PgPool) -> Result<()> {
-        let db = Db::new(pool);
-        let mut iss = sample_issue("owner/repo#1");
-        iss.body = Some("original body".to_string());
-        crate::issues::store::upsert_issue(db.pool(), &iss).await?;
-        assert_eq!(
-            crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-                .await?
-                .expect("issue")
-                .body
-                .as_deref(),
-            Some("original body")
-        );
-
-        // A re-sweep with an edited body refreshes it, like title/author/labels.
-        iss.body = Some("edited body".to_string());
-        crate::issues::store::upsert_issue(db.pool(), &iss).await?;
-        assert_eq!(
-            crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-                .await?
-                .expect("issue")
-                .body
-                .as_deref(),
-            Some("edited body")
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "autoresearch")]
-    fn comment(id: i64, key: &str, body: &str) -> crate::issues::model::IssueComment {
-        crate::issues::model::IssueComment {
-            id,
-            issue_key: key.to_string(),
-            author: Some("octocat".to_string()),
-            created_at: format!("2026-07-01T00:00:{:02}Z", id),
-            updated_at: format!("2026-07-01T00:00:{:02}Z", id),
-            body: body.to_string(),
-        }
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn issue_comments_upsert_edit_and_delete_vanished(pool: PgPool) -> Result<()> {
-        let db = Db::new(pool);
-        crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-
-        // First sweep: two comments land, oldest first on read-back.
-        crate::issues::store::replace_issue_comments(
-            db.pool(),
-            "owner/repo#1",
-            &[
-                comment(2, "owner/repo#1", "second"),
-                comment(1, "owner/repo#1", "first"),
-            ],
-        )
-        .await?;
-        let got = crate::issues::store::list_issue_comments(db.pool(), "owner/repo#1").await?;
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].id, 1);
-        assert_eq!(got[0].body, "first");
-        assert_eq!(got[1].id, 2);
-
-        // Second sweep: #1 edited, #2 vanished upstream, #3 new.
-        let mut edited = comment(1, "owner/repo#1", "first (edited)");
-        edited.updated_at = "2026-07-02T00:00:00Z".to_string();
-        crate::issues::store::replace_issue_comments(
-            db.pool(),
-            "owner/repo#1",
-            &[edited, comment(3, "owner/repo#1", "third")],
-        )
-        .await?;
-        let got = crate::issues::store::list_issue_comments(db.pool(), "owner/repo#1").await?;
-        assert_eq!(
-            got.iter().map(|c| c.id).collect::<Vec<_>>(),
-            vec![1, 3],
-            "the vanished comment's row is deleted"
-        );
-        assert_eq!(got[0].body, "first (edited)");
-        assert_eq!(got[0].updated_at, "2026-07-02T00:00:00Z");
-
-        // A sweep seeing zero comments clears the set.
-        crate::issues::store::replace_issue_comments(db.pool(), "owner/repo#1", &[]).await?;
-        assert!(
-            crate::issues::store::list_issue_comments(db.pool(), "owner/repo#1")
-                .await?
-                .is_empty()
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn issue_comments_are_scoped_per_issue(pool: PgPool) -> Result<()> {
-        let db = Db::new(pool);
-        crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-        crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#2")).await?;
-        crate::issues::store::replace_issue_comments(
-            db.pool(),
-            "owner/repo#1",
-            &[comment(1, "owner/repo#1", "on #1")],
-        )
-        .await?;
-        crate::issues::store::replace_issue_comments(
-            db.pool(),
-            "owner/repo#2",
-            &[comment(2, "owner/repo#2", "on #2")],
-        )
-        .await?;
-
-        // Replacing #1's set never touches #2's rows.
-        crate::issues::store::replace_issue_comments(db.pool(), "owner/repo#1", &[]).await?;
-        assert!(
-            crate::issues::store::list_issue_comments(db.pool(), "owner/repo#1")
-                .await?
-                .is_empty()
-        );
-        let other = crate::issues::store::list_issue_comments(db.pool(), "owner/repo#2").await?;
-        assert_eq!(other.len(), 1);
-        assert_eq!(other[0].body, "on #2");
         Ok(())
     }
 
@@ -868,8 +703,8 @@ mod tests {
             !crate::issues::store::claim_issue(
                 db.pool(),
                 "owner/repo#1",
-                Status::Scoped,
-                Status::Running
+                Status::Running,
+                Status::Done
             )
             .await?
         );
@@ -879,7 +714,7 @@ mod tests {
                 db.pool(),
                 "owner/repo#1",
                 Status::New,
-                Status::Scoped
+                Status::Running
             )
             .await?
         );
@@ -889,7 +724,7 @@ mod tests {
                 db.pool(),
                 "owner/repo#1",
                 Status::New,
-                Status::Scoped
+                Status::Running
             )
             .await?
         );
@@ -898,7 +733,7 @@ mod tests {
                 .await?
                 .unwrap()
                 .status,
-            Status::Scoped
+            Status::Running
         );
         Ok(())
     }
@@ -946,7 +781,7 @@ mod tests {
     async fn park_sets_reason_and_authority(pool: PgPool) -> Result<()> {
         let db = Db::new(pool);
         crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-        crate::issues::transitions::park_and_purge(
+        crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
             "no repro",
@@ -973,7 +808,7 @@ mod tests {
             db.events(),
             "owner/repo#1",
             Status::New,
-            Status::Scoped,
+            Status::Running,
             Some("check passed"),
             Some("s3://run/1"),
         )
@@ -985,7 +820,7 @@ mod tests {
             db.events(),
             "owner/repo#1",
             Status::New,
-            Status::Scoped,
+            Status::Running,
             None,
             None,
         )
@@ -1000,63 +835,34 @@ mod tests {
         );
         let line: serde_json::Value = serde_json::from_str(body.lines().next().unwrap())?;
         assert_eq!(line["from"], "new");
-        assert_eq!(line["to"], "scoped");
+        assert_eq!(line["to"], "running");
         assert_eq!(line["reason"], "check passed");
         Ok(())
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn record_run_and_candidate_round_trip(pool: PgPool) -> Result<()> {
+    async fn record_run_round_trip(pool: PgPool) -> Result<()> {
         let db = Db::new(pool);
         crate::runs::store::insert_run(
             db.pool(),
             &NewRun {
                 run_id: "run-1".to_string(),
-                scope: None,
                 issue: None,
                 identity_digest: Some("deadbeef".to_string()),
                 status: "running".to_string(),
                 pod: Some("loop-abc".to_string()),
                 session_uri: Some("s3://run/1/session.jsonl".to_string()),
-                best_score: Some(234.0),
                 cost_usd: Some(1.25),
             },
         )
         .await?;
-        crate::runs::store::insert_candidate(
-            db.pool(),
-            &NewCandidate {
-                run_id: "run-1".to_string(),
-                kind: Some("wide".to_string()),
-                lane: Some(0),
-                iter: Some(1),
-                score: Some(240.0),
-                decision: Some("keep".to_string()),
-                worktree: Some("/w/lane-0".to_string()),
-                sandbox: Some("sbx-0".to_string()),
-                pr_url: Some("https://github.com/owner/repo/pull/9".to_string()),
-                branch: Some("autoresearch/run-1/0".to_string()),
-            },
-        )
-        .await?;
 
-        // Read back through raw queries (no read verb for these tables).
-        let run = sqlx::query!("SELECT status, best_score, pod FROM runs WHERE run_id = 'run-1'")
+        let run = sqlx::query!("SELECT status, cost_usd, pod FROM runs WHERE run_id = 'run-1'")
             .fetch_one(db.pool())
             .await?;
         assert_eq!(run.status, "running");
-        assert_eq!(run.best_score, Some(234.0));
+        assert_eq!(run.cost_usd, Some(1.25));
         assert_eq!(run.pod.as_deref(), Some("loop-abc"));
-
-        let cand = sqlx::query!(
-            "SELECT kind, decision, score, branch FROM candidates WHERE run_id = 'run-1'"
-        )
-        .fetch_one(db.pool())
-        .await?;
-        assert_eq!(cand.kind.as_deref(), Some("wide"));
-        assert_eq!(cand.decision.as_deref(), Some("keep"));
-        assert_eq!(cand.score, Some(240.0));
-        assert_eq!(cand.branch.as_deref(), Some("autoresearch/run-1/0"));
         Ok(())
     }
 

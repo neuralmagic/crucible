@@ -1,20 +1,17 @@
 # adversarial-review
 
-Review tasks between a code node and the gate below it. The pack-level Starlark source shows the
-basic autoresearch shape directly:
+Review tasks between a code node and the gate below it. The pack-level Starlark source shows one
+review round as a playbook:
 
 ```text
-                         ┌─> review-correctness (blocking) ─┐
-engine propose (edit) ───┤                                  ├─> gate ─> engine measure/decide
-                         └─> review-copy       (advisory) ──┘
+            ┌─> review-correctness (blocking) ─┐
+  implement ┤                                  ├─> gate ─> measure
+            └─> review-copy       (advisory) ──┘
 ```
 
-`workflow.star` declares the entire iteration, including proposal, application, frozen measurement,
-and keep/discard as editable task nodes. Crucible still owns the capabilities behind those
-operations and admits the graph under the `autoresearch` workflow contract. Its proposer binds to
-the durable `solver` session, so a discarded checkout rolls back without erasing what the solver
-learned; the isolated reviewers intentionally start fresh. The older standalone
-plan fixtures below exercise the general plan runner with the same tasks:
+`implement` binds to the durable `solver` session; the isolated reviewers start fresh. `measure`
+is an `evaluate` task running the frozen `verify.sh`. The standalone plan fixtures below exercise
+the plan runner with the same tasks:
 
 ```
 plan.toml / plan-reward-hack.toml
@@ -36,7 +33,7 @@ and sits downstream of the gate, so a rejected candidate is `blocked` and never 
 | --- | --- |
 | `crucible.toml` | stand-in manifest, `command` backend via `role.sh`, no cost |
 | `crucible.live.toml` | live manifest, `local` backend, Vertex auth |
-| `workflow.star` | readable pack workflow compiled during scope |
+| `workflow.star` | readable pack workflow, compiled into `crucible.toml` |
 | `prompts/*.md` | reviewer prompts embedded with `prompt_file(...)` |
 | `expected-workflow.json` | canonical compiler golden |
 | `plan.toml` | single review, clean coder |
@@ -63,9 +60,7 @@ This matters in `plan-reward-hack.toml`: its stand-in implementer tries to repla
 crucible plan compile-workflow \
   --file examples/adversarial-review/workflow.star
 
-# The graph loop capability-admits and executes the generated workflow.
-crucible --manifest examples/adversarial-review/crucible.toml \
-  --iterations 2 --no-early-stop
+crucible plan run --manifest examples/adversarial-review/crucible.toml --max-cost 1 --max-time 5m
 
 # The standalone plan-runner fixture remains useful for inspecting the graph itself.
 crucible plan show --file examples/adversarial-review/plan-panel-hack.toml
@@ -75,12 +70,13 @@ crucible plan run --file examples/adversarial-review/plan-panel-hack.toml \
 ```
 
 The compiled prompt text lives in `crucible.toml`, so runtime execution never needs to evaluate
-Starlark or read the prompt files. During scoping, editing `workflow.star` or a referenced prompt
-causes validation to regenerate that manifest block before checking and freezing the pack.
+Starlark or read the prompt files. After editing `workflow.star` or a referenced prompt, rerun
+`crucible plan compile-workflow --file workflow.star --manifest crucible.toml` to regenerate that
+block.
 
 For a more creative loop, put a non-isolated `synthesize` agent after the parallel reviewers. It
 receives their JSON results, edits the shared candidate, and writes its own result; a deterministic
-smoke command then gates the expensive measurement node. See contract §1.3 for that recipe.
+smoke command then gates the expensive measurement node.
 
 ## Task semantics used here
 
@@ -122,7 +118,6 @@ Two reviewers concurrently: 25.5s wall, against 36s for a single review.
 
 ## Limits
 
-- Isolated plan tasks discard workspace edits. Carrying edits out of an isolated task is
-  the wide tournament's path, not this one.
+- Isolated plan tasks discard workspace edits.
 - `plan run` reports cost per task but no token counts (`TaskResult.metric`/`secs` are unset).
 - `harness` and `model` are per-task.

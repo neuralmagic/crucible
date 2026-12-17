@@ -25,7 +25,7 @@ import {
   useDataTable,
 } from '../ui';
 import type { AppliedFilter, FacetRow } from '../ui';
-import { relativeTime } from './journeyView';
+import { relativeTime } from './time';
 import { launchPath, launchStatusColor, launchStatusLabel, originLabel, relaunchPath } from './launchView';
 import { formatCost, transportLossLabel } from './runReport';
 import {

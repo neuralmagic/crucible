@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Regenerate the control-state pages and their diagrams from the engine's own transition
-# tables: docs/loop-states.md (the run loop) and docs/plan-states.md (the plan executor).
+# Regenerate the control-state page and its diagrams from the engine's own transition
+# tables: docs/plan-states.md (the plan executor).
 #   scripts/state-docs.sh          write the pages, the dot sources, and (with graphviz) the SVGs
 #   scripts/state-docs.sh --check  fail if a page or a dot source is stale, write nothing
 # The SVGs are rendered locally with graphviz `dot` and committed; the check covers the text
@@ -8,12 +8,10 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-crucible=(cargo run --quiet --manifest-path "$root/Cargo.toml" -p crucible --features autoresearch --)
+crucible=(cargo run --quiet --manifest-path "$root/Cargo.toml" -p crucible --)
 
 # page-or-dot path, then the command that produces it.
 outputs=(
-  "docs/loop-states.md|loop-states"
-  "docs/img/loop-states.dot|loop-states --format dot"
   "docs/plan-states.md|plan states"
   "docs/img/plan-task-states.dot|plan states --format dot --graph task"
   "docs/img/plan-states.dot|plan states --format dot --graph plan"

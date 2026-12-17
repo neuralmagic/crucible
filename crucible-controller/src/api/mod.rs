@@ -18,8 +18,6 @@ pub mod state;
 use state::*;
 
 mod agent_auth;
-#[cfg(feature = "autoresearch")]
-mod autoresearch;
 mod conditional;
 
 pub(crate) mod dto;
@@ -49,7 +47,6 @@ pub(crate) mod tests;
         crate::identity::api::prefs::get_picker_prefs,
         crate::identity::api::prefs::put_picker_prefs,
         system::overview,
-        dto::funnel,
         crate::runs::api::runs::list_runs,
         crate::images::api::list_images,
         crate::images::api::refresh_images,
@@ -65,7 +62,6 @@ pub(crate) mod tests;
         crate::identity::api::forge::put_forge_account,
         crate::identity::api::forge::delete_forge_account,
         crate::api::param_files::put,
-        crate::runs::api::runs::get_run_iterations,
         crate::runs::api::runs::get_run_graph,
         crate::runs::api::evidence::get_task_evidence,
         crate::runs::api::evidence::get_run_log,
@@ -74,14 +70,10 @@ pub(crate) mod tests;
         crate::runs::api::evidence::get_run_file,
         crate::runs::api::runs::list_run_artifacts,
         crate::runs::api::runs::get_artifact,
-        crate::runs::api::flow::get_run_flow_enriched,
-        crate::runs::api::runs::export_runs,
-        crate::runs::api::runs::export_iterations,
         crate::runs::api::runs::live_run,
         crate::runs::api::runs::rex_tunnel_run,
         crate::runs::api::runs::attach_run,
         system::ledger_summary,
-        system::ledger_by_tag,
         events::list_events,
         events::events_stream,
         crate::issues::api::approvals::get_approvals,
@@ -166,7 +158,6 @@ pub(crate) mod tests;
         crate::launches::api::webhooks::set_webhook_enabled,
         crate::launches::api::webhooks::rotate_webhook_secret,
         crate::launches::api::webhooks::list_webhook_deliveries,
-        crate::launches::api::emissions::emit_run,
         crate::runs::api::external_runs::put_external_run_session,
         crate::daemon::api::overrides::get_config,
         crate::daemon::api::overrides::put_config_overrides,
@@ -241,15 +232,9 @@ pub(crate) mod tests;
         crate::identity::api::prefs::PickerPrefsDto,
         crate::runs::agent_tools::AgentTool,
         dto::Overview,
-        dto::StatusCount,
-        dto::TierCount,
-        dto::FunnelDto,
-        dto::FunnelStage,
         dto::CapMetric,
         dto::CostMetric,
         dto::LongText,
-        dto::IssueDto,
-        dto::ScopeDto,
         dto::RunDto,
         dto::RunParentDto,
         dto::RunChildDto,
@@ -264,7 +249,6 @@ pub(crate) mod tests;
         crate::playbooks::preflight::RankedImage,
         crate::playbooks::preflight::ExcludedImage,
         crate::playbooks::api::images::RankImagesBody,
-        dto::CandidateDto,
         dto::RunDetail,
         dto::PlanStageDto,
         dto::PlanTaskDto,
@@ -283,17 +267,11 @@ pub(crate) mod tests;
         dto::ExposureDto,
         crate::runs::artifacts::ArtifactManifest,
         crate::runs::artifacts::ArtifactEntry,
-        dto::ScopeDetail,
         dto::EventDto,
         dto::LedgerSummaryDto,
         dto::LedgerDayDto,
-        system::LedgerByTagDto,
-        system::LedgerTagDto,
         dto::ApprovalsDto,
         dto::PendingImportDto,
-        dto::AwaitingApprovalDto,
-        dto::KeptPrDto,
-        dto::RepoHealthDto,
         crate::issues::api::overrides::OverrideAck,
         crate::playbooks::api::tags::SetPlaybookTags,
         crate::playbooks::api::tags::PlaybookTags,
@@ -418,7 +396,6 @@ pub(crate) mod tests;
         crate::playbooks::api::providers::DispatchDefaultBody,
         crate::playbooks::api::providers::DispatchProvidersDto,
         crate::playbooks::providers::ProviderKind,
-        crate::playbooks::providers::WorkloadClass,
         crate::playbooks::providers::DefaultScope,
         crate::secrets::api::SecretDto,
         crate::secrets::api::SecretDetailDto,
@@ -440,7 +417,6 @@ pub(crate) mod tests;
         crate::authz::impersonation::StartImpersonationBody,
         crate::authz::explain::ExplanationDto,
         crate::identity::session::Impersonation,
-        crate::authz::entitlement::Entitlement,
         crate::authz::api::TeamDto,
         crate::authz::api::MemberDto,
         crate::authz::api::MemberBody,
@@ -478,8 +454,6 @@ pub(crate) fn openapi_spec() -> anyhow::Result<String> {
     let mut doc = ApiDoc::openapi();
     doc.merge(agent_auth::IdentityDoc::openapi());
     doc.merge(agent_auth::AgentToolsDoc::openapi());
-    #[cfg(feature = "autoresearch")]
-    doc.merge(autoresearch::AutoresearchDoc::openapi());
     Ok(doc.to_json()?)
 }
 
@@ -503,7 +477,6 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(crate::identity::api::keys::revoke_key))
         .routes(routes!(system::get_access))
         .routes(routes!(system::overview))
-        .routes(routes!(dto::funnel))
         .routes(routes!(crate::runs::api::runs::list_runs))
         .routes(routes!(crate::images::api::list_images))
         .routes(routes!(crate::images::api::refresh_images))
@@ -513,21 +486,16 @@ pub fn router(state: ApiState) -> Router {
             crate::runs::api::cluster_view::list_dispatch_targets
         ))
         .routes(routes!(crate::runs::api::runs::get_run))
-        .routes(routes!(crate::runs::api::runs::get_run_iterations))
         .routes(routes!(crate::runs::api::runs::get_run_graph))
         .routes(routes!(crate::runs::api::evidence::get_task_evidence))
         .routes(routes!(crate::runs::api::evidence::get_run_log))
         .routes(routes!(crate::runs::api::evidence::get_run_files))
         .routes(routes!(crate::runs::api::rerun::preview_rerun))
         .routes(routes!(crate::runs::api::runs::list_run_artifacts))
-        .routes(routes!(crate::runs::api::flow::get_run_flow_enriched))
-        .routes(routes!(crate::runs::api::runs::export_runs))
-        .routes(routes!(crate::runs::api::runs::export_iterations))
         .routes(routes!(crate::runs::api::runs::live_run))
         .routes(routes!(crate::runs::api::runs::rex_tunnel_run))
         .routes(routes!(crate::runs::api::runs::attach_run))
         .routes(routes!(system::ledger_summary))
-        .routes(routes!(system::ledger_by_tag))
         .routes(routes!(events::list_events))
         .routes(routes!(events::events_stream))
         .routes(routes!(crate::issues::api::approvals::get_approvals))
@@ -692,7 +660,6 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(
             crate::launches::api::webhooks::list_webhook_deliveries
         ))
-        .routes(routes!(crate::launches::api::emissions::emit_run))
         .routes(routes!(
             crate::runs::api::external_runs::put_external_run_session
         ))
@@ -774,12 +741,6 @@ pub fn router(state: ApiState) -> Router {
             crate::authz::shares::grant_provider_share,
             crate::authz::shares::revoke_provider_share
         ));
-    #[cfg(feature = "autoresearch")]
-    let router = if state.autoresearch {
-        autoresearch::routes(router)
-    } else {
-        router
-    };
     let router = match state.identities {
         true => agent_auth::identity_routes(router),
         false => router,

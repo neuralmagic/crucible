@@ -6,11 +6,7 @@ use crate::wire_enum::wire_enum;
 // Kebab-case, matching the status vocabulary exactly.
 wire_enum!(Status, "issue status", both, {
     Status::New => "new",
-    Status::Scoped => "scoped",
-    Status::AwaitingApproval => "awaiting-approval",
-    Status::Building => "building",
     Status::Running => "running",
-    Status::PrOpen => "pr-open",
     Status::Parked => "parked",
     Status::Done => "done",
 });
@@ -28,14 +24,7 @@ pub struct LedgerDay {
     pub(crate) total_usd: f64,
 }
 
-/// One cost tag's summed ledger cost within a day (`ledger_day_by_tag`), biggest spender first.
-#[derive(Debug, Clone)]
-pub struct LedgerTagTotal {
-    pub(crate) tag: String,
-    pub(crate) total_usd: f64,
-}
-
-/// Ascending or descending — the `dir=` query param paired with [`SortKey`].
+/// Ascending or descending — the `dir=` query param.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::EnumIter)]
 pub enum SortDir {
     Asc,
@@ -49,7 +38,7 @@ wire_enum!(SortDir, "sort direction", parse_only, {
 });
 
 /// A filesystem- and slug-safe name for an issue key (`owner/repo#7` → `owner_repo_7`) — the
-/// `pack_tarballs`/`pack_steering` key and the pack PR branch token.
+/// `pack_tarballs` key and the pack PR branch token.
 pub(crate) fn sanitize_key(key: &str) -> String {
     key.replace(['/', '#', ':'], "_")
 }
@@ -73,16 +62,7 @@ pub(crate) fn truncate_chain(chain: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
 pub enum Status {
     New,
-    Scoped,
-    AwaitingApproval,
-    /// An approved pack whose image builds are in flight: the run is blocked until every
-    /// `[build.<name>]` the pack declares has a pinned digest. Success launches the run
-    /// (`building` → `running`); a failed/timed-out build parks it with the build-log pointer.
-    /// Between `awaiting-approval` and `running`, and only entered by a pack that declares builds
-    /// — a pack with none launches directly, exactly as before.
-    Building,
     Running,
-    PrOpen,
     Parked,
     Done,
 }
@@ -105,35 +85,6 @@ pub enum ParkedBy {
 /// `Legacy`, verbatim, so an old row is never mistaken for a new variant and never blocks a read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParkReason {
-    /// The upstream issue closed. The `upstream=` filter's exact-match bind and the reopen edge's
-    /// revival check both key off this variant (equality, not prefix).
-    UpstreamClosed,
-    /// Beyond the configured rank horizon with no upstream activity. The ONLY auto-unparkable
-    /// machine park — `reconcile_parked`'s stale auto-unpark matches this variant, not a prefix.
-    StaleRankHorizon { days: u32 },
-    /// The grounded ranker found the ask already implemented in the current checkout. Actionable:
-    /// a human should close the upstream issue. The SPA's "closable upstream" badge keys off this
-    /// variant via a server-computed field (`IssueDto::stale_closable`) instead of re-matching text.
-    StaleAlreadyImplemented { rationale: String },
-    /// The grounded ranker demoted the issue to tier N.
-    DemotedToN { rationale: String },
-    /// The text-only ranker (no grounded confirmation reached) said tier N: unscopeable.
-    Unscopeable,
-    /// The ranker judged the issue off-affinity for the performance loop (docs, CI, chores,
-    /// general feature work): parked before any grounded escalation or scope turn spends on it.
-    Unrelated { rationale: String },
-    /// The scope's declared build set exceeds `build_pod_cap` and can never be admitted together.
-    BuildCapUnadmittable { declared: usize, cap: u32 },
-    /// A declared image build failed or timed out. `evidence` is the build-log pointer when the
-    /// backend published one. The admin rebuild endpoint matches this variant (not a prefix) to
-    /// decide whether a forced rebuild should unpark back to `building`.
-    ImageBuildFailed { evidence: Option<String> },
-    /// The scope pipeline died at a named stage before freezing a pack. `detail` is the engine's
-    /// own free text (`crucible scope --json`'s stage detail) — opaque past `stage`, never further
-    /// parsed; the engine crate that produces it is out of this pass's scope.
-    ScopeFailed { stage: String, detail: String },
-    /// A dead scope proposal with no failing stage on record at all.
-    ScopeProducedNoPack,
     /// The run's loop pod finished but its logs carry no SESSION delimiter at all.
     NoSessionDelimiter { run_id: String, tail: String },
     /// The run's loop pod reached the SESSION delimiter but published no session — it crashed
@@ -180,9 +131,6 @@ pub enum ParkReason {
         engine_version: String,
         controller_version: String,
     },
-    /// A launch needs a render option the linked engine does not define. Deterministic, like a
-    /// version mismatch, but a matching engine version is no cure: the pin has to move forward.
-    UnsupportedTurnOption { option: String },
     /// The pack's sandbox image failed the capability preflight at dispatch. Deterministic until
     /// the pack, its image, or the dispatch default changes.
     ImagePreflightRefused { image: String, detail: String },
@@ -208,39 +156,6 @@ pub enum ParkReason {
 impl std::fmt::Display for ParkReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UpstreamClosed => write!(f, "upstream closed"),
-            Self::StaleRankHorizon { days } => {
-                write!(f, "stale: no upstream activity in {days} days")
-            }
-            Self::StaleAlreadyImplemented { rationale: _ } => {
-                // Rationale deliberately NOT interpolated: it rides a sibling "new -> new" event,
-                // exactly as today — keeps this variant's rendering a stable equality target.
-                write!(f, "stale per grounded ranker: already implemented")
-            }
-            Self::DemotedToN { rationale } => {
-                write!(f, "demoted to N per grounded ranker: {rationale}")
-            }
-            Self::Unscopeable => write!(f, "unscopeable per ranker"),
-            Self::Unrelated { rationale } => {
-                write!(
-                    f,
-                    "unrelated to the performance loop per ranker: {rationale}"
-                )
-            }
-            Self::BuildCapUnadmittable { declared, cap } => write!(
-                f,
-                "pack declares {declared} image build(s) but build_pod_cap={cap}: the set can \
-                 never be admitted together — raise CONTROLLER_BUILD_POD_CAP or split the builds"
-            ),
-            Self::ImageBuildFailed { evidence } => write!(
-                f,
-                "image build failed: {}",
-                evidence
-                    .as_deref()
-                    .unwrap_or("no build-log pointer published")
-            ),
-            Self::ScopeFailed { stage, detail } => write!(f, "{stage}: {detail}"),
-            Self::ScopeProducedNoPack => write!(f, "scope produced no frozen pack"),
             Self::NoSessionDelimiter { run_id, tail } => write!(
                 f,
                 "run {run_id} finished but its pod logs carry no SESSION delimiter at all (the \
@@ -311,9 +226,6 @@ impl std::fmt::Display for ParkReason {
                 write!(f, "pack {digest} is unconvertible: {reason}")
             }
             Self::PlanRefused { detail } => write!(f, "plan refused: {detail}"),
-            Self::UnsupportedTurnOption { option } => {
-                write!(f, "unsupported turn option: {option}")
-            }
             Self::ImagePreflightRefused { image, detail } => {
                 write!(f, "image preflight refused {image}: {detail}")
             }
@@ -336,27 +248,8 @@ impl ParkReason {
     /// anything unrecognized is `Legacy`, verbatim. Prefix checks here are the SAME prefixes the
     /// old call sites string-matched; the difference is there is now exactly one place they live.
     pub(crate) fn parse(s: &str) -> Self {
-        if s == "upstream closed" {
-            return Self::UpstreamClosed;
-        }
-        if s == "stale per grounded ranker: already implemented" {
-            return Self::StaleAlreadyImplemented {
-                rationale: String::new(),
-            };
-        }
-        if s == "unscopeable per ranker" {
-            return Self::Unscopeable;
-        }
-        if s == "scope produced no frozen pack" {
-            return Self::ScopeProducedNoPack;
-        }
         if s == "playbook launch row is missing; nothing to run" {
             return Self::PlaybookLaunchMissing;
-        }
-        if let Some(rest) = s.strip_prefix("stale: no upstream activity in ")
-            && let Some(days) = rest.strip_suffix(" days").and_then(|d| d.parse().ok())
-        {
-            return Self::StaleRankHorizon { days };
         }
         if let Some(detail) = s.strip_prefix("secrets: ") {
             return Self::SecretsUnresolved {
@@ -366,11 +259,6 @@ impl ParkReason {
         if let Some(detail) = s.strip_prefix("plan refused: ") {
             return Self::PlanRefused {
                 detail: detail.to_string(),
-            };
-        }
-        if let Some(option) = s.strip_prefix("unsupported turn option: ") {
-            return Self::UnsupportedTurnOption {
-                option: option.to_string(),
             };
         }
         if let Some(rest) = s.strip_prefix("image preflight refused ")
@@ -400,25 +288,13 @@ impl ParkReason {
                 reason: reason.to_string(),
             };
         }
-        if let Some(evidence) = s.strip_prefix("image build failed: ") {
-            let evidence =
-                (evidence != "no build-log pointer published").then(|| evidence.to_string());
-            return Self::ImageBuildFailed { evidence };
-        }
-        // NoSessionDelimiter / NoSessionEmpty / RunPodLost / RunPodOverran / TerminalSessionInvalid / RunErrored / DemotedToN / Unrelated /
-        // BuildCapUnadmittable / ScopeFailed carry enough free text (log tails, rationale, arbitrary stage names) that a
+        // NoSessionDelimiter / NoSessionEmpty / RunPodLost / RunPodOverran / TerminalSessionInvalid / RunErrored
+        // carry enough free text (log tails, rationale, arbitrary stage names) that a
         // round-trip parse isn't attempted — nothing downstream needs to recover THEIR structure
         // from a stored string today (see inventory: none of them are string-matched). They render
         // via Display when produced fresh; a persisted/replayed row of theirs reads back as
         // `Legacy` (verbatim text, so display is unaffected) until/unless a real consumer needs it.
         Self::Legacy(s.to_string())
-    }
-
-    /// Gates `reconcile_parked`'s ONLY auto-unpark path. Replaces the
-    /// `starts_with("stale: no upstream activity")` match.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn auto_unparkable_on_activity(&self) -> bool {
-        matches!(self, Self::StaleRankHorizon { .. })
     }
 
     /// The SPA's secrets call-out: the refusal a launch was parked on, which names the declared
@@ -429,18 +305,6 @@ impl ParkReason {
             Self::SecretsUnresolved { detail } => Some(detail),
             _ => None,
         }
-    }
-
-    /// The SPA's "closable upstream" signal (`IssueDto::stale_closable`).
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn is_stale_closable(&self) -> bool {
-        matches!(self, Self::StaleAlreadyImplemented { .. })
-    }
-
-    /// Replaces `api/builds.rs`'s `starts_with("image build failed:")`.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn is_image_build_failure(&self) -> bool {
-        matches!(self, Self::ImageBuildFailed { .. })
     }
 }
 

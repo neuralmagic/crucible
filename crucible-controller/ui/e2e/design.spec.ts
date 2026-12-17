@@ -4,11 +4,7 @@ import { stubApi } from './api';
 
 const ROUTES = [
   { path: '/', name: 'dashboard' },
-  { path: '/issues', name: 'issues' },
-  { path: '/runs', name: 'runs' },
-  { path: '/inbox', name: 'inbox' },
   { path: '/approvals', name: 'approvals' },
-  { path: '/repos', name: 'repos' },
   { path: '/schedules', name: 'schedules' },
   { path: '/playbook-runs', name: 'playbook-runs' },
   { path: '/activity', name: 'activity' },
@@ -60,39 +56,10 @@ for (const variant of VARIANTS) {
   });
 }
 
-test.describe('issue facets', () => {
-  test('the repo axis caps its options and expands on demand', async ({ page }) => {
-    await stubApi(page);
-    await ready(page, '/issues');
-
-    const repo = page
-      .locator('dl[aria-label="Filters"] > div')
-      .filter({ has: page.getByText('Repo', { exact: true }) });
-    const options = repo.locator('dd button');
-
-    // Eight repos in the fixture, capped to All + 6 with a +2 toggle.
-    await expect(options.filter({ hasText: '+2' })).toHaveCount(1);
-    const capped = await options.count();
-
-    await options.filter({ hasText: '+2' }).click();
-    expect(await options.count()).toBeGreaterThan(capped);
-    await expect(options.filter({ hasText: 'less' })).toHaveCount(1);
-  });
-
-  test('options with no results are present but not clickable', async ({ page }) => {
-    await stubApi(page);
-    await ready(page, '/issues');
-
-    const zero = page.locator('dl[aria-label="Filters"] dd button', { hasText: /^building0$/ });
-    await expect(zero).toHaveCount(1);
-    await expect(zero).toBeDisabled();
-  });
-});
-
 test.describe('design rules', () => {
   test('nothing in the product is rounded and nothing casts a shadow', async ({ page }) => {
     await stubApi(page);
-    await ready(page, '/issues');
+    await ready(page, '/playbook-runs');
 
     const violations = await page.evaluate(() => {
       const bad: string[] = [];
@@ -113,7 +80,7 @@ test.describe('design rules', () => {
 
   test('numeric table cells carry tabular figures', async ({ page }) => {
     await stubApi(page);
-    await ready(page, '/runs');
+    await ready(page, '/playbook-runs');
 
     const cells = await page.evaluate(() =>
       [...document.querySelectorAll('td')]

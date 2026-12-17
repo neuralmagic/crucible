@@ -6,9 +6,9 @@ import { idMarkers, policyMarkers, positionAt, utf16Index } from './policyCheck'
 const SCHEMA = `entity UserPrincipal { id: String, platform_admin: Bool, proves_groups: Bool } tags String;
 entity TeamPrincipal { id: String, platform_admin: Bool, proves_groups: Bool } tags String;
 entity RunPrincipal { id: String, platform_admin: Bool, proves_groups: Bool } tags String;
-entity Autoresearch { id: String, owner: String, owner_kind: String, owner_role?: String, share?: String, run?: String };
-action "access";
-action "autoresearch:access" in [Action::"access"] appliesTo { principal: [UserPrincipal, TeamPrincipal, RunPrincipal], resource: [Autoresearch], context: { now: Long } };
+entity PolicySet { id: String, owner: String, owner_kind: String, owner_role?: String, share?: String, run?: String };
+action "activate";
+action "policy_set:activate" in [Action::"activate"] appliesTo { principal: [UserPrincipal, TeamPrincipal, RunPrincipal], resource: [PolicySet], context: { now: Long } };
 `;
 
 function check(text: string): CodeMarker[] {
@@ -72,7 +72,7 @@ describe('policyMarkers against the real validator', () => {
   it('marks nothing on a set that validates', () => {
     expect(
       check(
-        '@id("ops")\npermit(principal is UserPrincipal, action == Action::"autoresearch:access", resource)\nwhen { principal.hasTag("team:platform-operators") };\n',
+        '@id("ops")\npermit(principal is UserPrincipal, action == Action::"policy_set:activate", resource)\nwhen { principal.hasTag("team:platform-operators") };\n',
       ),
     ).toEqual([]);
   });
@@ -99,15 +99,15 @@ describe('policyMarkers against the real validator', () => {
   });
 
   it('spans an unknown action and carries the did-you-mean', () => {
-    const text = '// ünïcode\n@id("a")\npermit(principal, action == Action::"autoresearch:acess", resource);\n';
+    const text = '// ünïcode\n@id("a")\npermit(principal, action == Action::"policy_set:activat", resource);\n';
     const markers = check(text);
     expect(markers).toHaveLength(1);
-    expect(covered(text, markers[0])).toBe('Action::"autoresearch:acess"');
-    expect(markers[0].message).toContain('did you mean `Action::"autoresearch:access"`?');
+    expect(covered(text, markers[0])).toBe('Action::"policy_set:activat"');
+    expect(markers[0].message).toContain('did you mean `Action::"policy_set:activate"`?');
   });
 
   it('marks each type error at its own expression', () => {
-    const text = '@id("a")\npermit(principal is UserPrincipal, action == Action::"autoresearch:access", resource)\nwhen { context.now > "x" && principal.nope };\n';
+    const text = '@id("a")\npermit(principal is UserPrincipal, action == Action::"policy_set:activate", resource)\nwhen { context.now > "x" && principal.nope };\n';
     const spans = check(text).map((m) => covered(text, m));
     expect(spans).toHaveLength(2);
     expect(spans).toContain('"x"');

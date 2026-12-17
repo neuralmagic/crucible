@@ -2,8 +2,6 @@
 //! renderers, everything a controller links to produce a render in its own process (RFC-0004).
 //! The loop runtime stays in the `crucible` binary.
 
-pub mod command_judge;
-pub mod command_world;
 pub mod controller;
 pub mod crucible;
 pub mod deadline;
@@ -13,7 +11,6 @@ pub mod duration;
 pub mod errors;
 pub mod evidence;
 pub mod exposure;
-pub mod flow;
 pub mod harness;
 pub mod host_env;
 pub mod inference;
@@ -24,7 +21,6 @@ pub mod outputs;
 pub mod paths;
 pub mod plan;
 pub(crate) mod podman;
-pub mod task_judge;
 pub mod turn_trace;
 pub mod workspace;
 

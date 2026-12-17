@@ -1652,15 +1652,15 @@ mod tests {
         );
         let controller = "packages=-p crucible-controller doc_packages=-p crucible-controller \
                           default_packages=-p crucible-controller controller lint kind_e2e ui";
-        let forge =
-            "-p crucible -p crucible-broker -p crucible-controller -p crucible-lsp -p forge";
-        let forge_packages = "-p crucible -p crucible-broker -p crucible-controller -p crucible-lsp -p crucible-runner -p forge";
+        let forge = "-p crucible -p crucible-controller -p crucible-lsp -p forge";
+        let forge_packages =
+            "-p crucible -p crucible-controller -p crucible-lsp -p crucible-runner -p forge";
         let forge_and_dependents =
             format!("packages={forge_packages} doc_packages={forge} {engine_jobs}");
-        let contract = "packages=-p buildit -p crucible -p crucible-broker -p crucible-ci \
+        let contract = "packages=-p buildit -p crucible -p crucible-ci \
                         -p crucible-contract -p crucible-controller -p crucible-git -p crucible-harness \
                         -p crucible-jira -p crucible-kueue -p crucible-kueue-client -p crucible-lsp -p crucible-mcp-auth \
-                        -p crucible-runner -p crux doc_packages=-p crucible -p crucible-broker -p crucible-ci -p crucible-contract \
+                        -p crucible-runner -p crux doc_packages=-p crucible -p crucible-ci -p crucible-contract \
                         -p crucible-controller -p crucible-harness -p crucible-jira -p crucible-kueue \
                         -p crucible-kueue-client -p crucible-lsp -p crucible-mcp-auth -p crux \
                         default_packages=-p crucible -p crucible-controller -p crux \
@@ -1684,9 +1684,8 @@ mod tests {
                 ],
             ),
             ("", &[]),
-            (&engine_and_dependents, &["docs/crucible-contract.md"]),
             (&engine_and_dependents, &["docs/dsl-reference.md"]),
-            (&engine_and_dependents, &["examples/counter/crucible.toml"]),
+            (lsp, &["examples/counter/crucible.toml"]),
             (&engine_and_dependents, &["third_party/NOTICE"]),
             (&engine_sources, &["crucible/src/prompts/scope-refine.md"]),
             (&engine_plan, &["crucible/src/plan/exec.rs"]),

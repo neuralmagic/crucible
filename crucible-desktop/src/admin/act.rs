@@ -157,16 +157,6 @@ pub(in crate::admin) async fn act(
         Action::CreatePolicy { text } => within("the policy set", client.create_policy_set(text))
             .await
             .map(|stored| view.stored_policy = Some(stored.digest)),
-        Action::ParkIssue { key, reason } => {
-            within("the park", client.park::<serde_json::Value>(key, reason))
-                .await
-                .map(drop)
-        }
-        Action::UnparkIssue { key } => {
-            within("the unpark", client.unpark::<serde_json::Value>(key, None))
-                .await
-                .map(drop)
-        }
         Action::ActivatePolicy { digest } => {
             within("the activation", client.activate_policy_set(digest)).await
         }
@@ -192,22 +182,9 @@ pub(in crate::admin) async fn act(
         )
         .await
         .map(drop),
-        Action::SetAutopilot { enabled, reason } => {
-            within("the autopilot flag", client.set_autopilot(*enabled, reason))
-                .await
-                .map(drop)
-        }
         Action::Reconcile => within("the reconcile", client.reconcile::<serde_json::Value>())
             .await
             .map(drop),
-        Action::AddRepo {
-            repo,
-            justification,
-        } => within("the new repo", client.add_repo(repo, justification)).await,
-        Action::PauseRepo { repo, paused } => {
-            within("the repo", client.pause_repo(repo, *paused)).await
-        }
-        Action::UnwatchRepo { repo } => within("the repo", client.unwatch_repo(repo)).await,
         Action::UseBlueprint {
             id,
             to,

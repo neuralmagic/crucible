@@ -16,12 +16,9 @@ answers typed questions about the output of its dependencies, and downstream tas
 skip on those answers. A reviewer task can send its proposer back with a verdict for a
 bounded number of rounds. The engine makes both decisions at run time.
 
-Crucible has two lanes:
-
-- A **playbook** runs the graph once and ships the result.
-- An **autoresearch** run puts the graph in an optimization loop. An agent proposes a change,
-  a judge from the domain measures it, and the engine keeps the candidate or restores the
-  last accepted state.
+Every workflow is a playbook. Iterative optimization loops (propose, evaluate, keep or discard)
+are built from the same task primitives using a looping block; see
+[Autoresearch with playbooks](docs/autoresearch.md).
 
 <p align="center">
   <img src="crucible-desktop/docs/report-charts.png" alt="A playbook run in Crucible Playbooks: the task graph, task cards, spend and status bar, and an interactive triage report with charts." width="960">
@@ -40,24 +37,9 @@ A playbook run does these steps:
 
 The run ends when the result task reaches completion or the total run budget (agent cost or time) is spent.
 
-A scored (autoresearch) run puts the same graph in a keep-or-discard loop. In each
-iteration, Crucible:
-
-1. prepares a Git workspace from `[repo]` and `[workspace]`;
-2. records a baseline measurement, unless `[judge].skip_baseline` is set;
-3. tells the configured agent backend to change the workspace;
-4. runs the optional `[world].apply_cmd` and the required `[judge].measure_cmd`;
-5. keeps a valid candidate if its score improves in the configured `direction`, or if the
-   judge reports `solved: true`;
-6. restores the last accepted state for all other candidates.
-
-The default world records accepted states as Git commits and uses Git to restore rejected
-states. A domain that changes state outside Git (like on the cluster itself) can add snapshot and restore commands in
-`[world]`.
-
-The manifest, the judge, and the frozen injected evaluation files make up the evaluation
-boundary. The [implementation contract](docs/crucible-contract.md) gives the normative
-behavior. [ADR-0001](docs/adr/ADR-0001.md) gives the trust model.
+The manifest and the frozen injected files make up the evaluation boundary. The
+[implementation contract](docs/crucible-contract.md) gives the normative behavior.
+[ADR-0001](docs/adr/ADR-0001.md) gives the trust model.
 
 ## The control plane
 
@@ -89,11 +71,12 @@ The controller links the engine in-process ([RFC-0004](docs/rfc/RFC-0004.md)). I
 Crucible executes its own graph. It does not delegate to Argo Workflows, Tekton, or a
 similar system. The differences are in the loop around the graph and the state under it.
 
-Starlark control flow unrolls into tasks at compile time, which means that task level dynamacism interior
-to a workflow run is not supported. Execution over that fixed task set can repeat. 
-A `revise` pair dispatches a settled task again with the reviewer's verdict under `revision`. This continues until the task stops
-failing or its `rounds` are spent. A scored run repeats the whole graph in each iteration and
-carries the accepted state, the best score, and the remaining budget forward.
+Starlark control flow unrolls into tasks at compile time, so tasks are not added dynamically
+during a run. Execution over that fixed task set can repeat. A `revise` pair dispatches a
+settled task again with the reviewer's verdict under `revision` until it stops failing or its
+`rounds` are spent. A `task.Block()` with `loop = task.Loop(...)` repeats a subgraph while a
+condition holds, up to its `rounds` cap, carrying the workspace state and remaining budget
+forward.
 
 A workflow engine would have to host both cycles. Tekton has no loop construct: a pipeline
 cannot reference itself, and `matrix` covers only fan-out. Argo expresses iteration as
@@ -104,7 +87,7 @@ Crucible's executor has properties that neither system provides:
 - **One workspace.** Tasks share one Git checkout. They stage dependency files into it and
   return results through a workspace file. Argo and Tekton pass parameters and archived
   artifacts between pods.
-- **Loops.** Crucible supports `revise` style looping and re-entrancy
+- **Loops.** Crucible supports `revise` pairs and looping blocks.
 - **Decision Model Branching.** Use your favorite systemone or decision model to route between
   options in the graph.
 - **Validity is separate from scheduling.** Capability truncation is computed before any
@@ -261,14 +244,9 @@ Build and install from source:
 ```bash
 git clone https://github.com/neuralmagic/crucible.git
 cd crucible
-cargo build --release -p crucible --features autoresearch
+cargo build --release -p crucible
 install -m 755 target/release/crucible ~/.local/bin/crucible
 ```
-
-Without `--features autoresearch`, the binary is only the playbook workflow engine. The
-`init`, `check`, `ps`, `plan`, `deploy`, `build`, `flow`, and `fetch` commands work. The
-optimization loop, `scope`, `rank-grounded`, `watch-pr`, and `loop-states` are not built.
-Release binaries and images include the feature.
 
 Put the destination directory on `PATH`. The
 [GitHub releases page](https://github.com/neuralmagic/crucible/releases) lists published
@@ -286,32 +264,9 @@ mkdir -p ~/.local/bin
 tar -xzf crucible-nightly-*-"$target".tar.gz -C ~/.local/bin
 ```
 
-## Local example
-
-The counter example runs workspace setup, proposal, measurement, acceptance, rollback, and
-Git history without a model or a cluster. Its `command` backend increments the integer in
-`value.txt`. The judge returns that integer as the score.
-
-From a source checkout:
-
-```bash
-cargo run -p crucible --features autoresearch -- \
-  --manifest examples/counter/crucible.toml \
-  --iterations 6
-```
-
-With an installed binary:
-
-```bash
-crucible --manifest examples/counter/crucible.toml --iterations 6
-```
-
-The example writes its workspace and run state under `examples/counter/`. The full
-configuration is in [examples/counter/crucible.toml](examples/counter/crucible.toml).
-
 ## Configure a repository
 
-Run the initializer in the repository that you want to optimize:
+Run the initializer in your repository:
 
 ```bash
 cd /path/to/repository
@@ -320,10 +275,10 @@ crucible init
 
 This creates two files:
 
-- `crucible.toml`, with a local agent configuration and a placeholder goal;
-- `crucible-measure.sh`, a valid judge that returns a constant score.
+- `crucible.toml` (edition 3, with `[repo] path = "."`, `[agent]`, and `[workflow] file = "workflow.star"`);
+- `workflow.star`, with one agent task and one evaluate task.
 
-Replace the placeholder goal and the measurement logic. Then validate the configuration:
+Replace the placeholder goal and tasks. Then validate the configuration:
 
 ```bash
 crucible check --manifest crucible.toml
@@ -333,12 +288,6 @@ Commit both files before the first run. If `[workspace].setup_cmd` is not set, C
 clones `[repo]` into `[workspace].dir`, so uncommitted files in the source repository are
 not included.
 
-Start a run with an explicit iteration limit:
-
-```bash
-crucible --manifest crucible.toml --iterations 6
-```
-
 Use `crucible --help` and `crucible <command> --help` to see all options.
 
 ## Manifest reference
@@ -347,23 +296,19 @@ The main manifest sections are:
 
 | Section | Required | Purpose |
 | --- | --- | --- |
-| `[repo]` | scored runs | Selects one source repository by `url` or `path`, with an optional Git `ref`. A playbook can omit it and use a workspace seeded only from `[workspace].inject`. |
+| `[repo]` | no | Selects one source repository by `url` or `path`, with an optional Git `ref`. When omitted, the workspace starts empty and holds only `[workspace].inject`. |
 | `[workspace]` | no | Sets the workspace directory, the setup command, and the injected files. |
 | `[agent]` | yes | Sets the backend, harness, model, goal, prompt, environment, and sandbox. |
-| `[judge]` | no | Sets `measure_cmd`, the score `direction`, and optional gate self-tests. Without `[judge]`, the run is a task: the engine keeps every completed turn and does not score it (see [docs/task-lane.md](docs/task-lane.md)). |
-| `[world]` | no | Adds apply, snapshot, and restore commands for state outside Git. |
-| `[search]` | no | Sets a parallel wide round before the iterative deep loop. |
-| `[workflow]` | no | Holds the task graph for an iteration. |
+| `[workflow]` | no | Holds the task graph for the playbook. |
 | `[deploy]` | no | Sets build and deployment values for rendered cluster runs. |
 | `[build.<name>]` | no | Defines a named image build target. |
 | `[publish]` | no | Sets where a single-repository run publishes accepted changes. |
 
-The manifest also accepts `[measure]`, `[preflight]`, `[[secret]]`, `[outputs]`,
-`[capabilities]`, and `[mcp.<key>]`. The contract describes them.
+The manifest also accepts `[[secret]]`, `[outputs]`, `[capabilities]`, and `[mcp.<key>]`. The
+contract describes them.
 
 The loader rejects unknown fields. It resolves relative paths from the directory of the
-manifest. A manifest with a top-level `[composite]` table combines two or more component
-domains into one run with one judge.
+manifest.
 
 [docs/crucible-contract.md](docs/crucible-contract.md) gives the full schema and the command
 semantics.
@@ -380,20 +325,15 @@ path = "."
 backend = "local"
 goal = "Reduce the benchmark latency without changing its output."
 
-[judge]
-measure_cmd = "./crucible-measure.sh"
-direction = "lower"
-objective = "latency_ms"
+[workflow]
+file = "workflow.star"
 ```
 
 Defaults when a section or key is absent:
 
 - No `[workspace].setup_cmd`: Crucible clones the repository into `workspace/`.
-- No `[repo]`: a playbook workspace starts empty and holds only the files that
+- No `[repo]`: the workspace starts empty and holds only the files that
   `[workspace].inject` lists. A self-contained pack can set only `inject = ["*.py"]`.
-- No world commands: Crucible uses Git for snapshots and restores.
-- No `[judge]`: the run is a task. The engine keeps every completed turn
-  ([docs/task-lane.md](docs/task-lane.md)).
 
 ### Workflow DSL
 
@@ -404,43 +344,9 @@ syntax. The dependency edges are acyclic. Execution can still repeat a task or s
 sends a task back for another round, and `when` decides at run time if a branch runs.
 
 `workflow.star` is the source format. Crucible compiles it into the generated `[workflow]`
-and `[[workflow.task]]` tables in the manifest, and the engine runs those tables. If there is
-no `workflow.star`, the loop uses the built-in propose → apply → measure → decide workflow.
+and `[[workflow.task]]` tables in the manifest, and the engine runs those tables.
 
-This example adds two isolated evaluation tasks and combines their results before the keep
-or discard decision:
-
-```python
-candidate = scored.Propose(name = "propose", session = "solver")
-applied = scored.Apply(name = "apply", depends_on = [candidate])
-
-shape = task.Evaluate(
-    name = "shape",
-    run = "test -s value.txt && echo '{\"pass\": true, \"score\": 1}'",
-    depends_on = [applied],
-    isolated = True,
-)
-score = task.Evaluate(
-    name = "score",
-    run = "./measure.sh",
-    depends_on = [applied],
-    isolated = True,
-)
-measurement = scored.Grade(
-    name = "grade",
-    evidence = [shape, score],
-    score = score,
-)
-decision = scored.Decide(name = "decide", measurement = measurement)
-
-workflow.Autoresearch(
-    tasks = [candidate, applied, shape, score, measurement, decision],
-    result = decision,
-)
-```
-
-A playbook does not need a judge. This example branches on a `task.Route()`, and a task that results as failed can
-send a dependency back:
+This example branches on a `task.Route()`:
 
 ```python
 read = task.Command(name = "read", run = "./read.sh", emits = ["ticket"])
@@ -487,20 +393,19 @@ review = task.Command(name = "review", run = "./check.sh", depends_on = [author]
 workflow.Playbook(tasks = [author, review])
 ```
 
-[docs/dsl-reference.md](docs/dsl-reference.md) lists every constructor, its lane, and its
-keyword arguments. The compiler tables generate that page. To print the reference for the
-binary that you have:
+[docs/dsl-reference.md](docs/dsl-reference.md) lists every constructor and its keyword
+arguments. The compiler tables generate that page. To print the reference for the binary that
+you have:
 
 ```bash
 crucible plan dsl-reference           # markdown
 crucible plan dsl-reference --format json
 ```
 
-Existing editions also accept the `task`, `pack`, `scored`, `bound`, `route`, and
+Existing editions also accept the `task`, `pack`, `bound`, `route`, `report`, and
 `workflow` namespaces. Use `task.Route` with deciders such as `route.Model` or
 `route.Human` and questions such as `route.Noul` or `route.Choice`.
-`workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane
-without a `type=` argument:
+`workflow.Playbook` declares the workflow without a `type=` argument:
 
 ```python
 read = task.Command("read", run = "./read.sh")
@@ -508,7 +413,7 @@ workflow.Playbook([read], result = read)
 ```
 
 Use `producer.items.each(max = 4)` for bounded mapping and `branch.optional()` for
-optional dependencies in routed lanes. Declared fields win collisions: if a task emits
+optional dependencies. Declared fields win collisions: if a task emits
 `optional`, use `task.Optional(value)`; an output named `each` supports `producer.each.each(max = 4)`.
 Block results, exports, and route questions follow the same rule.
 
@@ -530,8 +435,8 @@ keeps the manifest edition unchanged.
 Vendored Starlark libraries select their source edition with a top-level `edition`
 in their own root's `crucible.toml`. A missing manifest or key means Edition 1;
 local helper modules use the consuming pack's edition. Nested manifests do not
-change either rule. Library editions do not change the pack's workflow lane,
-host environment, secrets, or runtime authority. Invalid library editions fail
+change either rule. Library editions do not change the pack's host environment, secrets, or
+runtime authority. Invalid library editions fail
 compilation after the vendored pin is checked. Editions 1 and 2 currently share
 the same DSL surface. [Edition 3](docs/adr/ADR-0083.md) requires namespaced
 constructors, typed report destinations, and imported `Budget`/`Item` helpers.
@@ -553,12 +458,6 @@ block the migration before it writes. The manifest is installed last; failed
 installation rolls back earlier replacements. Edition 1 packs must first adopt
 Edition 2 and explicitly declare their host environment.
 
-The reference does not contain two rules:
-
-- `type = "autoresearch"` must end in `decide()`, with valid propose, apply, and measurement
-  ancestors.
-- `type = "custom"` needs an orchestrator that explicitly admits custom workflows.
-
 To compile a workflow for review without changing the manifest:
 
 ```bash
@@ -573,43 +472,14 @@ crucible plan compile-workflow \
   --manifest crucible.toml
 ```
 
-Edit `workflow.star`. Do not edit the generated manifest block. `crucible scope` compiles a
-sibling `workflow.star` again before validation and freeze. When the manifest contains a
-materialized engine workflow, the loop uses graph execution.
+Edit `workflow.star`. Do not edit the generated manifest block.
 
 [docs/work-graphs.md](docs/work-graphs.md) describes plan execution and task output. These
 examples run end to end:
 
-- [examples/counter](examples/counter): scored;
+- [examples/counter](examples/counter): looping autoresearch;
 - [examples/route](examples/route): branching;
 - [examples/revise-loop](examples/revise-loop): bounded rounds.
-
-### Measurement protocol
-
-Crucible runs `[judge].measure_cmd` through `sh -c` in the candidate workspace. It parses
-the last stdout line that starts with `{` as JSON:
-
-```json
-{
-  "valid": true,
-  "score": 12.5,
-  "solved": false,
-  "note": "p99=12.5ms",
-  "detail": {}
-}
-```
-
-| Field | Required | Meaning |
-| --- | --- | --- |
-| `valid` | yes | `false` makes the candidate unscoreable, and the engine discards it. |
-| `score` | yes, for a valid result | The number that the engine compares with `direction = "lower"` or `"higher"`. |
-| `solved` | no | The engine keeps a valid solved candidate and ends the run. The default is `false`. |
-| `note` | no | A short summary for people. |
-| `detail` | no | A free-form JSON object that the engine adds to the result data. |
-
-A nonzero exit status from the measurement makes the result invalid. During candidate
-measurements, the engine sets `CRUCIBLE_BASELINE_SCORE`, `CRUCIBLE_BASELINE_TOTAL`, and
-`CRUCIBLE_BEST_SCORE` when those values are known.
 
 ### Agent backends
 
@@ -625,43 +495,33 @@ for deterministic tests and for integrations that supply their own proposer.
 
 ## CLI reference
 
-`crucible` without a subcommand starts an optimization loop and needs `--manifest`. The
-loop, `scope`, `watch-pr`, `rank-grounded`, and `loop-states` need a build with
-`--features autoresearch`. The main subcommands are:
+The main subcommands are:
 
 | Command | Function |
 | --- | --- |
-| `crucible init` | Creates a minimal manifest and measurement script. It does not overwrite existing files. |
-| `crucible check` | Parses and validates a manifest, resolves referenced files, probes the judge, and runs the configured gate self-tests. |
-| `crucible scope` | Reads a goal, optionally proposes a domain pack, validates it, and writes the frozen scope artifacts. |
+| `crucible init` | Creates a minimal edition 3 manifest and a starter `workflow.star`. It does not overwrite existing files. |
+| `crucible check` | Parses and validates a manifest, resolves referenced files, and compiles the workflow. |
 | `crucible ps` | Lists the rendered Crucible loop pods that the current Kubernetes client can see. |
 | `crucible deploy render` | Writes digest-pinned loop-pod YAML (plan-runner-pod YAML with `--playbook`) and RBAC YAML to stdout. |
 | `crucible deploy apply` | Renders the deployment and sends it to `kubectl apply`. |
-| `crucible deploy render-turn` | Renders a one-shot grounded-ranking or scoping pod. |
 | `crucible plan compile-workflow` | Compiles a Starlark workflow and can write it into a manifest. |
 | `crucible plan show` | Validates and shows a work-graph plan. |
 | `crucible plan run` | Executes a plan with the shell runner or a manifest-backed agent. `--rerun-of` reruns a finished run from its evidence. |
-| `crucible watch-pr` | Converts authorized pull-request review comments into live steering or a reseed file. |
 | `crucible fetch` | Downloads one exact S3 object URI to a local file. |
-| `crucible rank-grounded` | Runs one read-only, code-grounded ranking turn over an existing checkout. |
 | `crucible build` | Runs a named build configuration and prints the digest-pinned image reference. |
 | `crucible flow` | Converts a run's `session.jsonl` into a flow model as JSON, Graphviz, mermaid, or HTML. |
-
-Common loop options are `--iterations`, `--wide`, `--wide-keep`, `--max-cost`, `--max-time`,
-`--ui`, `--resume`, and `--no-early-stop`.
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `crucible/` | CLI, plan executor, loop engine, manifest loading, agent backends, deployment rendering, and reporting. |
+| `crucible/` | CLI, plan executor, manifest loading, agent backends, deployment rendering, and reporting. |
 | `crucible-controller/` | The control plane: Postgres ledger, reconciling daemon, HTTP API, and the embedded React UI. |
 | `crux/` | CLI and MCP tool library for the controller API. |
 | `capability/` | The image capability vocabulary that the controller and the image feedstock share. |
 | `crucible-contract/` | Shared wire types for events, identities, sessions, and artifacts. |
 | `crucible-vcs/` | Git-backed workspace and history operations. |
 | `crucible-harness/` | Harness stream processing and telemetry. |
-| `crucible-broker/` | Host-side operations that the broker performs for sandboxed agents. |
 | `forge/` | Container build, registry, fleet, deployment, and measurement-job support. |
 | `examples/` | Executable example domains. |
 | `docs/` | mdBook sources, the implementation contract, and architecture decisions. |

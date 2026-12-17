@@ -153,7 +153,6 @@ pub(crate) async fn settle_cancelled(db: &Db, cfg: &ControllerCfg, key: &str) ->
             if let Err(e) = crate::runs::completion::ingest_run(
                 db,
                 key,
-                run.scope,
                 &run.run_id,
                 Some(&row.pod_name),
                 &session,
@@ -234,9 +233,5 @@ async fn close_cancelled(
         .await?;
     }
     crate::runs::store::set_run_status(db.pool(), run.run_id, "cancelled").await?;
-    crate::runs::pod_token::revoke(
-        db.pool(),
-        &crate::runs::pod_token::Subject::Run(run.run_id.to_string()),
-    )
-    .await
+    crate::runs::pod_token::revoke(db.pool(), run.run_id).await
 }

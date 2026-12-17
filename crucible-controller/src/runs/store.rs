@@ -1,12 +1,9 @@
-//! Raw SQL over the run and candidate tables.
+//! Raw SQL over the run tables.
 
-#[cfg(feature = "autoresearch")]
-use crate::issues::model::KeptPr;
 use crate::model::SortDir;
-use crate::runs::model::{Candidate, NewCandidate, NewRun, Run, RunKindFilter, RunQuery, RunRow};
+use crate::runs::model::{NewRun, Run, RunQuery, RunRow};
 use anyhow::{Context, Result};
 use sqlx::{PgExecutor, Row};
-use std::collections::HashMap;
 
 /// Every issue a contract rejection parked, as `(key, parked_reason)`.
 #[tracing::instrument(name = "db.contract_parked", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
@@ -25,7 +22,7 @@ pub async fn contract_parked(ex: impl PgExecutor<'_>) -> Result<Vec<(String, Str
 
 /// The `runs` column list, in decode order. Every `runs` read that yields a [`Run`] builds its
 /// SELECT from this so a new column is a one-line edit here.
-pub(crate) const RUN_COLS: &str = "run_id, name, scope, issue, identity_digest, status, pod, session_uri, best_score, cost_usd, created_at, dispatch, cluster, namespace, image_ref, image_digest, capability_digest, image_override";
+pub(crate) const RUN_COLS: &str = "run_id, name, issue, identity_digest, status, pod, session_uri, cost_usd, created_at, dispatch, cluster, namespace, image_ref, image_digest, capability_digest, image_override";
 
 /// Record the image provenance the preflight resolved for a run. Written once, at dispatch.
 #[tracing::instrument(name = "db.set_run_image", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
@@ -48,19 +45,6 @@ pub(crate) async fn set_run_image(
     Ok(())
 }
 
-/// Every run launched from one scope, oldest first.
-#[tracing::instrument(name = "db.list_runs_for_scope", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", scope = scope), err)]
-pub async fn list_runs_for_scope(ex: impl PgExecutor<'_>, scope: i64) -> Result<Vec<Run>> {
-    let sql = const_format::formatcp!(
-        "SELECT {RUN_COLS} FROM runs WHERE scope = $1 ORDER BY created_at, seq"
-    );
-    sqlx::query_as::<_, Run>(sql)
-        .bind(scope)
-        .fetch_all(ex)
-        .await
-        .context("list_runs_for_scope")
-}
-
 /// Fetch one run by id, or `None` if untracked.
 #[tracing::instrument(name = "db.get_run", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
 pub(crate) async fn get_run(ex: impl PgExecutor<'_>, run_id: &str) -> Result<Option<Run>> {
@@ -71,28 +55,6 @@ pub(crate) async fn get_run(ex: impl PgExecutor<'_>, run_id: &str) -> Result<Opt
         .await
         .context("get_run")
 }
-
-/// Every candidate recorded for one run (one wide-round lane or deep-loop iteration each), in
-/// insertion order.
-#[tracing::instrument(name = "db.list_candidates_for_run", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
-pub async fn list_candidates_for_run(
-    ex: impl PgExecutor<'_>,
-    run_id: &str,
-) -> Result<Vec<Candidate>> {
-    let sql = const_format::formatcp!(
-        "SELECT {CANDIDATE_COLS} FROM candidates WHERE run_id = $1 ORDER BY seq"
-    );
-    sqlx::query_as::<_, Candidate>(sql)
-        .bind(run_id)
-        .fetch_all(ex)
-        .await
-        .context("list_candidates_for_run")
-}
-
-/// The `candidates` column list, in decode order. Every `candidates` read that yields a
-/// [`Candidate`] builds its SELECT from this so a new column is a one-line edit here.
-pub(crate) const CANDIDATE_COLS: &str =
-    "run_id, kind, lane, iter, score, decision, worktree, sandbox, pr_url, branch";
 
 /// The runs leaderboard: `runs` joined out to their issue key + repo, under the
 /// `status=`/`repo=`/`dispatch_target=` filter + sorting and paging. A plain `sqlx::query`
@@ -111,25 +73,14 @@ pub(crate) async fn list_runs_page(ex: impl PgExecutor<'_>, q: &RunQuery) -> Res
     let sql = format!(
         r#"
         SELECT r.run_id AS run_id, r.name AS name, r.issue AS issue_key, i.repo AS repo,
-               r.status AS status, r.best_score AS best_score, r.cost_usd AS cost_usd,
-               r.created_at AS created_at,
-               (SELECT c.pr_url FROM candidates c
-                 WHERE c.run_id = r.run_id AND c.pr_url IS NOT NULL AND c.decision = 'keep'
-                 ORDER BY c.seq DESC LIMIT 1) AS pr_url,
+               r.status AS status, r.cost_usd AS cost_usd, r.created_at AS created_at,
                (SELECT COUNT(*) FROM run_task_results t
                  WHERE t.run_id = r.run_id AND t.status = 'transport') AS transport_losses
         FROM runs r
         LEFT JOIN issues i ON i.key = r.issue
-        LEFT JOIN playbook_launches pl ON pl.key = r.issue
         WHERE ($1 IS NULL OR r.status = $2)
           AND ($3 IS NULL OR i.repo = $4)
-          AND ($8 IS NULL OR r.cluster = $9)
-          -- `autoresearch` is every run that is NOT a playbook launch, not merely the scoped
-          -- ones: a goal run or an adopted run carries no scope row and still belongs on the
-          -- autoresearch surfaces. Anchoring it to `scope IS NOT NULL` hid them.
-          AND ($7::text IS NULL
-               OR ($7 = 'autoresearch' AND pl.key IS NULL)
-               OR ($7 = 'playbook' AND pl.key IS NOT NULL))
+          AND ($7 IS NULL OR r.cluster = $8)
         ORDER BY {order_col} {order_dir}, r.seq {seq_dir}
         LIMIT $5 OFFSET $6
         "#
@@ -141,7 +92,6 @@ pub(crate) async fn list_runs_page(ex: impl PgExecutor<'_>, q: &RunQuery) -> Res
         .bind(&q.repo)
         .bind(q.limit)
         .bind(q.offset)
-        .bind(q.kind.map(RunKindFilter::as_str))
         .bind(&q.dispatch_target)
         .bind(&q.dispatch_target)
         .fetch_all(ex)
@@ -155,131 +105,12 @@ pub(crate) async fn list_runs_page(ex: impl PgExecutor<'_>, q: &RunQuery) -> Res
                 issue_key: row.try_get("issue_key")?,
                 repo: row.try_get("repo")?,
                 status: row.try_get("status")?,
-                best_score: row.try_get("best_score")?,
                 cost_usd: row.try_get("cost_usd")?,
-                pr_url: row.try_get("pr_url")?,
                 transport_losses: row.try_get("transport_losses")?,
                 created_at: row.try_get("created_at")?,
             })
         })
         .collect()
-}
-
-/// Every run's measured scores in iteration order, keyed by run id. One query for the whole page
-/// rather than one per row.
-#[tracing::instrument(name = "db.score_series_for_runs", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn score_series_for_runs(
-    ex: impl PgExecutor<'_>,
-    run_ids: &[String],
-) -> Result<HashMap<String, Vec<f64>>> {
-    if run_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = sqlx::query(
-        "SELECT run_id, score FROM candidates \
-         WHERE run_id = ANY($1) AND score IS NOT NULL \
-         ORDER BY run_id, COALESCE(iter, lane), seq",
-    )
-    .bind(run_ids)
-    .fetch_all(ex)
-    .await
-    .context("score_series_for_runs")?;
-
-    let mut out: HashMap<String, Vec<f64>> = HashMap::new();
-    for row in &rows {
-        let run_id: String = row
-            .try_get("run_id")
-            .context("score_series_for_runs.run_id")?;
-        let score: f64 = row
-            .try_get("score")
-            .context("score_series_for_runs.score")?;
-        out.entry(run_id).or_default().push(score);
-    }
-    Ok(out)
-}
-
-/// Every candidate for one run, ordered by iteration/lane index (the order the SSG's per-run
-/// decision table + score curve render in) — `COALESCE(iter, lane)` picks the deep iter or the wide
-/// lane, whichever this row carries, then `rowid` breaks ties.
-#[tracing::instrument(name = "db.list_candidates_for_run_by_iter", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
-pub(crate) async fn list_candidates_for_run_by_iter(
-    ex: impl PgExecutor<'_>,
-    run_id: &str,
-) -> Result<Vec<Candidate>> {
-    let sql = const_format::formatcp!(
-        "SELECT {CANDIDATE_COLS} FROM candidates WHERE run_id = $1 ORDER BY COALESCE(iter, lane), seq"
-    );
-    sqlx::query_as::<_, Candidate>(sql)
-        .bind(run_id)
-        .fetch_all(ex)
-        .await
-        .context("list_candidates_for_run_by_iter")
-}
-
-/// Every run projected for the `runs.parquet` analytics export: the `runs` row joined to its issue
-/// key + repo, plus the deep-iteration count and kept count folded from `candidates`. See
-/// [`crate::runs::export`] for which artifact-only columns are intentionally omitted.
-#[tracing::instrument(name = "db.export_run_rows", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn export_run_rows(
-    ex: impl PgExecutor<'_>,
-) -> Result<Vec<crate::runs::export::RunParquetRow>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT r.run_id AS "run_id!", s.issue AS "issue_key?", i.repo AS "repo?",
-               r.status AS "status!", r.best_score, r.cost_usd,
-               (SELECT COUNT(*) FROM candidates c WHERE c.run_id = r.run_id AND c.kind = 'deep') AS "iterations!: i64",
-               (SELECT COUNT(*) FROM candidates c WHERE c.run_id = r.run_id AND c.decision = 'keep') AS "kept!: i64"
-        FROM runs r
-        LEFT JOIN scopes s ON r.scope = s.id
-        LEFT JOIN issues i ON s.issue = i.key
-        ORDER BY r.run_id
-        "#,
-    )
-    .fetch_all(ex)
-    .await
-    .context("export_run_rows")?;
-    Ok(rows
-        .into_iter()
-        .map(|r| crate::runs::export::RunParquetRow {
-            run_id: r.run_id,
-            issue_key: r.issue_key,
-            repo: r.repo,
-            status: r.status,
-            improved: r.kept > 0,
-            best: r.best_score,
-            cost_usd: r.cost_usd,
-            iterations: r.iterations,
-            kept: r.kept,
-        })
-        .collect())
-}
-
-/// Every candidate projected for the `iterations.parquet` analytics export, ordered by run then
-/// iteration/lane index (see [`crate::runs::export`]).
-#[tracing::instrument(name = "db.export_iteration_rows", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn export_iteration_rows(
-    ex: impl PgExecutor<'_>,
-) -> Result<Vec<crate::runs::export::IterParquetRow>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT run_id AS "run_id!", kind, lane, iter, score, decision
-        FROM candidates ORDER BY run_id, COALESCE(iter, lane), seq
-        "#,
-    )
-    .fetch_all(ex)
-    .await
-    .context("export_iteration_rows")?;
-    Ok(rows
-        .into_iter()
-        .map(|r| crate::runs::export::IterParquetRow {
-            run_id: r.run_id,
-            kind: r.kind,
-            lane: r.lane,
-            iter: r.iter,
-            score: r.score,
-            decision: r.decision,
-        })
-        .collect())
 }
 
 /// The issue key + repo a run belongs to, via `runs.issue → issues.repo`. Both `None` when the
@@ -356,31 +187,27 @@ pub async fn stamp_dispatcher(ex: impl PgExecutor<'_>, run_id: &str) -> Result<(
 #[tracing::instrument(name = "db.insert_run", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run.run_id), err)]
 pub async fn insert_run(ex: impl PgExecutor<'_>, run: &NewRun) -> Result<()> {
     // Upsert on `run_id`: the launch path records the run at `running`, and the pod-completion edge
-    // folds the finished outcome onto the same row — status/score/cost/evidence advance,
+    // folds the finished outcome onto the same row — status/cost/evidence advance,
     // the run stays one row. A fresh run_id is a plain insert.
     sqlx::query!(
         r#"
-        INSERT INTO runs (run_id, scope, issue, identity_digest, status, pod, session_uri, best_score, cost_usd)
-        VALUES ($1, $2, COALESCE($9, (SELECT s.issue FROM scopes s WHERE s.id = $2)), $3, $4, $5, $6, $7, $8)
+        INSERT INTO runs (run_id, issue, identity_digest, status, pod, session_uri, cost_usd)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT(run_id) DO UPDATE SET
-            scope           = excluded.scope,
             issue           = COALESCE(excluded.issue, runs.issue),
             identity_digest = excluded.identity_digest,
             status          = excluded.status,
             pod             = excluded.pod,
             session_uri     = excluded.session_uri,
-            best_score      = excluded.best_score,
             cost_usd        = excluded.cost_usd
         "#,
         run.run_id,
-        run.scope,
+        run.issue,
         run.identity_digest,
         run.status,
         run.pod,
         run.session_uri,
-        run.best_score,
         run.cost_usd,
-        run.issue,
     )
     .execute(ex)
     .await
@@ -465,21 +292,6 @@ pub(crate) async fn delete_unstarted_run(tx: &mut sqlx::PgConnection, run_id: &s
     Ok(())
 }
 
-/// Drop a run's folded candidate rows so a re-ingest replaces instead of appending (`candidates`
-/// has no primary key and [`insert_candidate`] is a plain INSERT — without this an adopt re-run
-/// silently duplicates rows).
-pub(crate) async fn delete_candidates_for_run(
-    ex: impl sqlx::PgExecutor<'_>,
-    run_id: &str,
-) -> Result<()> {
-    sqlx::query("DELETE FROM candidates WHERE run_id = $1")
-        .bind(run_id)
-        .execute(ex)
-        .await
-        .context("delete_candidates_for_run")?;
-    Ok(())
-}
-
 /// Whether this run's cost is already booked as a `kind='run'` ledger row. The cost caps SUM the
 /// ledger, so a re-adopt that appended again would double-charge the day.
 pub(crate) async fn run_cost_ledgered(ex: impl sqlx::PgExecutor<'_>, run_id: &str) -> Result<bool> {
@@ -547,59 +359,7 @@ pub(crate) async fn set_run_status(
     Ok(())
 }
 
-/// Record one candidate row (per wide-round lane / deep-loop iteration).
-#[tracing::instrument(name = "db.insert_candidate", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %cand.run_id), err)]
-pub async fn insert_candidate(ex: impl PgExecutor<'_>, cand: &NewCandidate) -> Result<()> {
-    sqlx::query!(
-        r#"
-        INSERT INTO candidates (run_id, kind, lane, iter, score, decision, worktree, sandbox, pr_url, branch)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        "#,
-        cand.run_id,
-        cand.kind,
-        cand.lane,
-        cand.iter,
-        cand.score,
-        cand.decision,
-        cand.worktree,
-        cand.sandbox,
-        cand.pr_url,
-        cand.branch,
-    )
-    .execute(ex)
-    .await
-    .context("insert_candidate")?;
-    Ok(())
-}
-
-/// Every kept-candidate draft PR tied back to the issue that produced it — the working
-/// set the review-comment poll checks. One row per (issue, distinct pr_url) with a `keep` decision.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.kept_candidate_prs", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn kept_candidate_prs(ex: impl PgExecutor<'_>) -> Result<Vec<KeptPr>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT DISTINCT s.issue AS "issue!", c.pr_url AS "pr_url!"
-        FROM candidates c
-        JOIN runs r ON r.run_id = c.run_id
-        JOIN scopes s ON s.id = r.scope
-        WHERE c.pr_url IS NOT NULL AND c.decision = 'keep'
-        ORDER BY s.issue, c.pr_url
-        "#,
-    )
-    .fetch_all(ex)
-    .await
-    .context("kept_candidate_prs")?;
-    Ok(rows
-        .into_iter()
-        .map(|r| KeptPr {
-            issue: r.issue,
-            pr_url: r.pr_url,
-        })
-        .collect())
-}
-
-/// The live (`running`) run behind an issue — run id, scope, evidence pointer, pod — for the
+/// The live (`running`) run behind an issue — run id, evidence pointer, pod — for the
 /// pod-completion edge to ingest against. Newest by insertion order (`rowid`); `None`
 /// when the issue has no run recorded as `running`.
 #[tracing::instrument(name = "db.running_run_for_issue", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", issue = %issue), err)]
@@ -609,7 +369,7 @@ pub(crate) async fn running_run_for_issue(
 ) -> Result<Option<crate::runs::model::RunningRun>> {
     let row = sqlx::query!(
         r#"
-        SELECT r.run_id AS "run_id!", r.scope, r.session_uri, r.pod
+        SELECT r.run_id AS "run_id!", r.session_uri, r.pod
         FROM runs r
         WHERE r.issue = $1 AND r.status = 'running'
         ORDER BY r.seq DESC LIMIT 1
@@ -621,7 +381,6 @@ pub(crate) async fn running_run_for_issue(
     .context("running_run_for_issue")?;
     Ok(row.map(|r| crate::runs::model::RunningRun {
         run_id: r.run_id,
-        scope: r.scope,
         session_uri: r.session_uri,
         pod: r.pod,
     }))
@@ -642,20 +401,6 @@ pub(crate) async fn count_running(ex: impl PgExecutor<'_>) -> Result<i64> {
 mod tests {
     use crate::runs::store::*;
 
-    #[cfg(feature = "autoresearch")]
-    use crate::issues::model::NewScope;
-    #[cfg(feature = "autoresearch")]
-    use crate::issues::store::tests::seed_rows;
-    #[cfg(feature = "autoresearch")]
-    use crate::issues::store::*;
-    #[cfg(feature = "autoresearch")]
-    use crate::launches::model::NewPlaybookLaunch;
-
-    #[cfg(feature = "autoresearch")]
-    use crate::launches::store::*;
-
-    #[cfg(feature = "autoresearch")]
-    use anyhow::Result;
     use sqlx::PgPool;
 
     async fn set_run_created_at(
@@ -681,13 +426,11 @@ mod tests {
     ) -> anyhow::Result<()> {
         let running = NewRun {
             run_id: "run-1".into(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "running".into(),
             pod: Some("crucible-run-1".into()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         };
         insert_run(&pool, &running).await?;
@@ -709,7 +452,6 @@ mod tests {
             &pool,
             &NewRun {
                 status: "done".into(),
-                best_score: Some(231.0),
                 ..running
             },
         )
@@ -723,295 +465,14 @@ mod tests {
         Ok(())
     }
 
-    /// The runs leaderboard's `kind=autoresearch` means "not a playbook launch", not "has a scope
-    /// row". A goal run and an adopted run carry no scope and still belong on the board; anchoring
-    /// the filter to `scope IS NOT NULL` silently hid every one of them.
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn autoresearch_runs_keep_the_scopeless_ones_and_drop_only_playbooks(
-        pool: PgPool,
-    ) -> Result<()> {
-        seed_rows(&pool).await?;
-
-        // A scoped run: an issue, its scope, and a run pointing at it.
-        let scope = insert_scope(
-            &pool,
-            &NewScope {
-                issue: "owner/repo#1".into(),
-                pack_digest: Some("v1:beef".into()),
-                check_outcome: Some("PASS".into()),
-            },
-        )
-        .await?;
-        for (run_id, scope) in [
-            ("20260817T000000Z-scoped-run", Some(scope)),
-            // No scope row: a goal run and an adopted run, exactly the shapes that vanished.
-            ("20260817T000001Z-goal-generalize-the-fused-gemm", None),
-            ("adopted-1786754192", None),
-        ] {
-            insert_run(
-                &pool,
-                &NewRun {
-                    run_id: run_id.to_string(),
-                    scope,
-                    issue: None,
-                    identity_digest: None,
-                    status: "finished".to_string(),
-                    pod: None,
-                    session_uri: None,
-                    best_score: None,
-                    cost_usd: None,
-                },
-            )
-            .await?;
-        }
-
-        // A playbook launch and the run its dispatch produced, keyed off the launch key.
-        sqlx::query(
-            r#"INSERT INTO playbooks (id, description, repo, git_ref, rev, path, tar_gz,
-                                      tar_digest, tar_bytes, params_schema, schema_digest,
-                                      core_rev, created_by, created_at, updated_at)
-               VALUES ('survey', 'reads a paper', 'owner/packs', 'main', 'abc123', '', $1,
-                       'sha256:tar', 3, '{"type":"object"}'::jsonb, 'sha256:schema', 'core1',
-                       'wren', '2026-08-23T00:00:00Z', '2026-08-23T00:00:00Z')"#,
-        )
-        .bind(vec![1u8, 2, 3])
-        .execute(&pool)
-        .await?;
-        let launch_key = "playbook:survey:0199c0de-7c2c-71a5-8000-9";
-        let max_time = crate::model::MaxTime::parse("30m").expect("duration");
-        let params = serde_json::json!({});
-        assert!(matches!(
-            adopt_playbook_launch(
-                &pool,
-                launch_key,
-                &NewPlaybookLaunch {
-                    choice_snapshots: None,
-                    playbook: "survey",
-                    repo: "owner/packs",
-                    title: "reads a paper",
-                    params: &params,
-                    schema_digest: "sha256:schema",
-                    bounds: &crate::model::LaunchBounds {
-                        max_cost: 1.0,
-                        max_time: max_time.clone(),
-                        max_queue: None,
-                    },
-                    advance_dedupe: false,
-                    dedupe_schedule: None,
-                    origin: crate::model::LaunchOrigin::Manual,
-                    draft_version: None,
-                    created_by: Some("wren"),
-                    owner: None,
-                    launcher_groups: None,
-                    rerun: None,
-                    dispatch: Default::default(),
-                },
-                crate::playbooks::registry::PackRevision::Bytes("sha256:tar"),
-                &Default::default()
-            )
-            .await?,
-            AdoptPlaybookOutcome::Adopted
-        ));
-        let playbook_run = format!("{}-1787528065", launch_key.replace(['/', '#', ':'], "_"));
-        insert_run(
-            &pool,
-            &NewRun {
-                run_id: playbook_run.clone(),
-                scope: None,
-                issue: Some(launch_key.to_string()),
-                identity_digest: None,
-                status: "finished".to_string(),
-                pod: None,
-                session_uri: None,
-                best_score: None,
-                cost_usd: None,
-            },
-        )
-        .await?;
-
-        let ids = |rows: Vec<RunRow>| {
-            rows.into_iter()
-                .map(|r| r.run_id)
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let query = |kind| RunQuery {
-            status: None,
-            repo: None,
-            dispatch_target: None,
-            kind,
-            sort: crate::runs::model::RunSort::Created,
-            dir: crate::model::SortDir::Desc,
-            limit: 50,
-            offset: 0,
-        };
-
-        let all = ids(list_runs_page(&pool, &query(None)).await?);
-        assert_eq!(all.len(), 4, "no filter returns every run: {all:?}");
-
-        let auto = ids(list_runs_page(
-            &pool,
-            &query(Some(crate::runs::model::RunKindFilter::Autoresearch)),
-        )
-        .await?);
-        assert!(
-            auto.contains("20260817T000000Z-scoped-run")
-                && auto.contains("20260817T000001Z-goal-generalize-the-fused-gemm")
-                && auto.contains("adopted-1786754192"),
-            "a scopeless goal or adopted run still belongs on the board: {auto:?}"
-        );
-        assert!(
-            !auto.contains(&playbook_run),
-            "the playbook run is the one exclusion"
-        );
-
-        let play = ids(list_runs_page(
-            &pool,
-            &query(Some(crate::runs::model::RunKindFilter::Playbook)),
-        )
-        .await?);
-        assert_eq!(play, std::iter::once(playbook_run).collect());
-        Ok(())
-    }
-
-    /// A run's issue link lives on the row: derived from its scope for an autoresearch run,
-    /// stamped at launch for a playbook run (which has no scope), and kept when a later fold
-    /// upserts the row without knowing it. Every by-issue lookup reads that column.
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn run_lookups_go_through_the_row_issue_link(pool: PgPool) -> Result<()> {
-        seed_rows(&pool).await?;
-        let scope = insert_scope(
-            &pool,
-            &NewScope {
-                issue: "owner/repo#1".into(),
-                pack_digest: Some("v1:beef".into()),
-                check_outcome: Some("PASS".into()),
-            },
-        )
-        .await?;
-        let run = |run_id: &str, scope: Option<i64>, issue: Option<&str>, pod: &str| NewRun {
-            run_id: run_id.to_string(),
-            scope,
-            issue: issue.map(str::to_string),
-            identity_digest: None,
-            status: "running".to_string(),
-            pod: Some(pod.to_string()),
-            session_uri: None,
-            best_score: None,
-            cost_usd: None,
-        };
-        insert_run(
-            &pool,
-            &run("20260817T000000Z-scoped", Some(scope), None, "loop-1"),
-        )
-        .await?;
-        assert_eq!(
-            running_run_for_issue(&pool, "owner/repo#1")
-                .await?
-                .map(|r| r.run_id)
-                .as_deref(),
-            Some("20260817T000000Z-scoped"),
-            "a scoped run derives its issue from the scope"
-        );
-
-        sqlx::query(
-            r#"INSERT INTO playbooks (id, description, repo, git_ref, rev, path, tar_gz,
-                                      tar_digest, tar_bytes, params_schema, schema_digest,
-                                      core_rev, created_by, created_at, updated_at)
-               VALUES ('survey', 'reads a paper', 'owner/packs', 'main', 'abc123', '', $1,
-                       'sha256:tar', 3, '{"type":"object"}'::jsonb, 'sha256:schema', 'core1',
-                       'wren', '2026-08-23T00:00:00Z', '2026-08-23T00:00:00Z')"#,
-        )
-        .bind(vec![1u8, 2, 3])
-        .execute(&pool)
-        .await?;
-        let key = "playbook:survey:0199c0de-7c2c-71a5-8000-9";
-        let max_time = crate::model::MaxTime::parse("30m").expect("duration");
-        let params = serde_json::json!({});
-        adopt_playbook_launch(
-            &pool,
-            key,
-            &NewPlaybookLaunch {
-                choice_snapshots: None,
-                playbook: "survey",
-                repo: "owner/packs",
-                title: "reads a paper",
-                params: &params,
-                schema_digest: "sha256:schema",
-                bounds: &crate::model::LaunchBounds {
-                    max_cost: 1.0,
-                    max_time: max_time.clone(),
-                    max_queue: None,
-                },
-                advance_dedupe: false,
-                dedupe_schedule: None,
-                owner: None,
-                launcher_groups: None,
-                rerun: None,
-                dispatch: Default::default(),
-                origin: crate::model::LaunchOrigin::Manual,
-                draft_version: None,
-                created_by: Some("wren"),
-            },
-            crate::playbooks::registry::PackRevision::Bytes("sha256:tar"),
-            &Default::default(),
-        )
-        .await?;
-        let playbook_run = format!("{}-1787528065", crate::model::sanitize_key(key));
-        insert_run(
-            &pool,
-            &run(&playbook_run, None, Some(key), "crucible-run-pb"),
-        )
-        .await?;
-
-        let live = running_run_for_issue(&pool, key)
-            .await?
-            .expect("a scopeless playbook run is found by its issue");
-        assert_eq!(live.run_id, playbook_run);
-        assert!(live.scope.is_none());
-        assert_eq!(
-            latest_run_pod_for_issue(&pool, key).await?.as_deref(),
-            Some("crucible-run-pb")
-        );
-        assert_eq!(
-            run_issue_repo(&pool, &playbook_run).await?,
-            (Some(key.to_string()), Some("owner/packs".to_string()))
-        );
-        let for_launch = list_runs_for_launch(&pool, key).await?;
-        assert_eq!(for_launch.len(), 1);
-        assert_eq!(for_launch[0].run_id, playbook_run);
-        assert_eq!(for_launch[0].issue.as_deref(), Some(key));
-
-        // The completion fold upserts the row without the issue; the launch's link survives.
-        let mut folded = run(&playbook_run, None, None, "crucible-run-pb");
-        folded.status = "finished".to_string();
-        insert_run(&pool, &folded).await?;
-        assert_eq!(
-            sqlx::query_scalar::<_, Option<String>>("SELECT issue FROM runs WHERE run_id = $1")
-                .bind(&playbook_run)
-                .fetch_one(&pool)
-                .await?
-                .as_deref(),
-            Some(key)
-        );
-        assert!(
-            running_run_for_issue(&pool, key).await?.is_none(),
-            "a finished run is no longer live"
-        );
-        Ok(())
-    }
-
     fn bare_run(run_id: &str, status: &str) -> NewRun {
         NewRun {
             run_id: run_id.to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: status.to_string(),
             pod: None,
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         }
     }
@@ -1021,7 +482,6 @@ mod tests {
             status: None,
             repo: None,
             dispatch_target: None,
-            kind: None,
             sort: crate::runs::model::RunSort::Created,
             dir,
             limit: 50,
@@ -1124,7 +584,6 @@ mod tests {
         Ok(())
     }
 
-    /// A launch's runs and a scope's runs read in recorded order too, whatever their ids say.
     #[sqlx::test(migrator = "crate::MIGRATOR")]
     async fn per_launch_reads_follow_the_recorded_order(pool: PgPool) -> anyhow::Result<()> {
         sqlx::query(

@@ -54,7 +54,7 @@ impl std::fmt::Display for Warning {
         {
             write!(f, "variant {variant}: ")?;
         }
-        f.write_str("edition 1 to 3 stops inheriting undeclared host environment variables for workflow commands and evaluate tasks, judge commands, and world hooks; scripts relying on inherited credentials, proxy settings, or tool configuration may break; declare needed variables in [workflow].env, [judge].env, or [world].env (NAME required, NAME? optional); the base environment and engine-provided task variables remain available")
+        f.write_str("edition 1 to 3 stops inheriting undeclared host environment variables for workflow commands and evaluate tasks; scripts relying on inherited credentials, proxy settings, or tool configuration may break; declare needed variables in [workflow].env (NAME required, NAME? optional); the base environment and engine-provided task variables remain available")
     }
 }
 
@@ -165,15 +165,6 @@ fn compile(file: &Path, directory: &Path, manifest: &Manifest) -> Result<String>
         .map_err(|error| Error::Verification {
             message: crate::errors::report(&error),
         })?;
-    if let Some(declared) = &manifest.workflow
-        && declared.workflow_type != compiled.workflow.workflow_type
-    {
-        return Err(crate::manifest::ManifestError::WorkflowTypeMismatch {
-            declared: declared.workflow_type,
-            compiled: compiled.workflow.workflow_type,
-        }
-        .into());
-    }
     manifest.admit_workflow(compiled.workflow)?;
     Ok(compiled.canonical_json)
 }
@@ -321,7 +312,7 @@ pub fn prepare(manifest: &Path, file: &Path) -> Result<Migration> {
             &crate::plan::starlark::dialect(),
         )
         .map_err(crate::plan::starlark::parse_error)?;
-        migrate::validate_edition_three(&ast, crate::plan::workflow::WorkflowType::Custom)?;
+        migrate::validate_edition_three(&ast)?;
         if entries
             .iter()
             .any(|(_, manifest)| manifest.edition != Edition::Three)
@@ -329,13 +320,10 @@ pub fn prepare(manifest: &Path, file: &Path) -> Result<Migration> {
             migrate::validate_migration_arguments(&ast)?;
         }
         use starlark::analysis::AstModuleLint;
-        let globals = crate::plan::starlark::edition_globals(
-            crate::plan::workflow::WorkflowType::Custom,
-            Edition::Three,
-        )
-        .names()
-        .map(|name| name.as_str().to_owned())
-        .collect();
+        let globals = crate::plan::starlark::edition_globals(Edition::Three)
+            .names()
+            .map(|name| name.as_str().to_owned())
+            .collect();
         if let Some(lint) = ast
             .lint(Some(&globals))
             .into_iter()
@@ -634,14 +622,18 @@ mod tests {
     }
 
     #[test]
-    fn variants_verify_their_own_workflow_lanes() {
+    fn variants_verify_their_own_workflow_sources() {
         let dir = tempfile::tempdir().unwrap();
         pack(dir.path());
         let manifest = dir.path().join("crucible.toml");
         let mut text = std::fs::read_to_string(&manifest).unwrap();
-        text.push_str("\n[repo]\npath = \".\"\n[variant.custom.judge]\nmeasure_cmd = \"true\"\ndirection = \"higher\"\nobjective = \"score\"\n[variant.custom.workflow]\ntype = \"custom\"\nfile = \"custom.star\"\n");
+        text.push_str("\n[repo]\npath = \".\"\n[variant.other.workflow]\nfile = \"other.star\"\n");
         std::fs::write(&manifest, text).unwrap();
-        std::fs::write(dir.path().join("custom.star"),"p = propose(\"p\")\na = apply(\"a\", depends_on = [p])\nm = measure(\"m\", depends_on = [a])\nd = decide(\"d\", measurement = m)\nworkflow.Custom(tasks = [p,a,m,d])\n").unwrap();
+        std::fs::write(
+            dir.path().join("other.star"),
+            "a = command(\"a\", run = \"true\")\nworkflow(tasks = [a])\n",
+        )
+        .unwrap();
         prepare(&manifest, &dir.path().join("workflow.star"))
             .unwrap()
             .apply()

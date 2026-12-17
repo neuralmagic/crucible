@@ -1,6 +1,4 @@
 use crate::client::Db;
-#[cfg(feature = "autoresearch")]
-use crate::config::ControllerCfg;
 use crate::runs::workpod::*;
 use anyhow::{Context, Result};
 use std::time::Duration;
@@ -123,187 +121,9 @@ pub(crate) async fn sweep_failed_pod_overflow(
     }
 }
 
-/// Reap turn pods that overran their deadline. Non-blocking dispatch no longer awaits a turn, so a
-/// pod that never terminates (a wedged agent, a stuck sandbox pull) would hold its `running` row —
-/// and its slot under the per-kind concurrency cap — forever. This out-of-band sweep, hooked into the
-/// daemon's discovery tick ([`TurnTimeoutPoll`]), finds `running` AGENT-TURN rows older than their
-/// kind's deadline, deletes the pod, and CAS-fails the row (the CAS keeps the single-booking honest
-/// against a re-drive that reached the pod first). Row age is `created_at`; the grounded deadline is
-/// flat ([`GROUNDED_RANK_TIMEOUT`]), the scope deadline scales with the effective gaming allowance
-/// ([`scope_deadline`]) — the same allowance the pod's argv was rendered with. Run pods are
-/// bounded by their completion edge ([`crate::runs::completion::ingest_completion`]), so they're
-/// skipped. Returns the issue keys it freed, so the
-/// caller re-drives them (a freed slot must re-dispatch). Best-effort: a per-row error is logged and
-/// the sweep continues.
-///
-/// It ALSO backstops the collection-edge queue drain ([`drain_freed_slot`]): after reaping, it fills
-/// the grounded-rank free slots from the queued backlog (the eldest DRAINABLE rows up to the slot
-/// count, purging any whose issue has since parked), so a missed completion edge can't strand the
-/// queue forever. Only grounded-rank carries a queue (`dispatch_scope` has no admission/queue step),
-/// so the backstop is one extra query per tick. Those drained keys ride the same returned vec.
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn sweep_timed_out_turns(
-    db: &Db,
-    dispatcher: &dyn PodDispatcher,
-    cfg: &ControllerCfg,
-) -> Vec<String> {
-    let rows = match crate::runs::work_pods::work_pods_in_states(
-        db.pool(),
-        &[WorkPodState::Running],
-    )
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::error!(
-                error = format!("{e:#}"),
-                "turn timeout sweep: reading running rows failed"
-            );
-            return Vec::new();
-        }
-    };
-    let namespace = &cfg.pod_namespace;
-    // The scope deadline reads the CURRENT effective gaming allowance — the same knob the render used;
-    // an operator who raised it mid-flight grants the running turn the longer leash too.
-    let scope_gaming_rounds = cfg.effective().scope_gaming_rounds;
-    let mut redrive = Vec::new();
-    for row in rows {
-        let Ok(kind) = WorkKind::parse_label(&row.kind) else {
-            continue;
-        };
-        // This match stays a direct kind dispatch rather than going through `TurnSpec::deadline` —
-        // routing it through a spec would mean constructing (or looking up) a spec instance per row
-        // just to call one already-kind-generic getter that reads the same two consts either way.
-        // No behavior differs and no future drift is prevented by the indirection, so the trait hook
-        // isn't warranted here.
-        let deadline = match kind {
-            WorkKind::AgentTurn(TurnKind::GroundedRank) => GROUNDED_RANK_TIMEOUT,
-            WorkKind::AgentTurn(TurnKind::Scope) => scope_deadline(scope_gaming_rounds),
-            // A run's deadline is its completion edge's; never reaped here.
-            WorkKind::Run => continue,
-        };
-        if !turn_row_overran(&row.created_at, deadline) {
-            continue;
-        }
-        // Delete the pod, then CAS-fail the row so its slot frees and the issue re-drives.
-        // A lost CAS means a collector already terminalized it; leave it unchanged. If the
-        // delete gets no answer from the cluster, keep the row until the next tick: the pod
-        // may have finished and its verdict is still collectable.
-        let Some(ns) = row_namespace(dispatcher, &row.cluster, namespace).await else {
-            continue;
-        };
-        if !delete_for_sweep(dispatcher, &row.cluster, &ns, &row.pod_name).await {
-            continue;
-        }
-        let reason = format!(
-            "turn pod {} exceeded its {}s deadline; reaped by the timeout sweep",
-            row.pod_name,
-            deadline.as_secs()
-        );
-        match crate::runs::work_pods::try_finish_running_work_pod(
-            db.pool(),
-            &row.pod_name,
-            WorkPodState::Failed,
-            None,
-            Some(&reason),
-        )
-        .await
-        {
-            Ok(true) => {
-                if let Some(m) = db.metrics() {
-                    m.record_turn(kind.label_value(), "timed-out");
-                }
-                if let Some(key) = row.issue_key {
-                    redrive.push(key);
-                }
-            }
-            Ok(false) => {}
-            Err(e) => tracing::warn!(
-                pod_name = %row.pod_name,
-                error = format!("{e:#}"),
-                "turn timeout sweep: failing a row failed (continuing)"
-            ),
-        }
-    }
-    // Backstop the collection-edge drain: fill the grounded-rank free slots from the queued backlog
-    // (the reap loop above may have just freed some), so a missed completion edge can't strand it.
-    redrive.extend(drain_free_slots_backstop(db, cfg).await);
-    redrive
-}
-
-/// The queued keys that fill grounded-rank's currently-free slots (`grounded_rank_pod_cap` minus the
-/// running count), eldest-first and up to the free count, purging any candidate whose issue has
-/// since parked. One query for the candidate scan (the sweep's "cheap per tick" budget), bounded by
-/// [`QUEUE_DRAIN_SCAN`] so a run of parked head rows can't hide the live rows behind it. A DB error
-/// yields no keys rather than failing the whole sweep. Grounded-rank is the only queuing kind, so
-/// this is the whole backstop.
-#[cfg(feature = "autoresearch")]
-async fn drain_free_slots_backstop(db: &Db, cfg: &ControllerCfg) -> Vec<String> {
-    let kind = WorkKind::AgentTurn(TurnKind::GroundedRank);
-    let cap = cfg.effective().grounded_rank_pod_cap;
-    let active = match crate::runs::work_pods::count_active_work_pods(db.pool(), kind.label_value())
-        .await
-    {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                "turn timeout sweep: counting active grounded turns failed (skipping the drain backstop)"
-            );
-            return Vec::new();
-        }
-    };
-    let free = usize::try_from(cap.saturating_sub(active)).unwrap_or(0);
-    drain_queued(db, kind, free).await
-}
-
-/// Whether a `running` turn row has outlived `deadline`, from its `created_at` dispatch stamp. An
-/// unparseable stamp counts as overran — a row with no usable clock can't be trusted to still be
-/// live, and the pod delete + CAS-fail are both safe if it wasn't.
-#[cfg(feature = "autoresearch")]
-fn turn_row_overran(created_at: &str, deadline: Duration) -> bool {
-    match elapsed_secs_since(created_at) {
-        Ok(secs) => secs >= deadline.as_secs_f64(),
-        Err(_) => true,
-    }
-}
-
-/// A [`crate::daemon::queue::DiscoverySource`] that runs [`sweep_timed_out_turns`] on the daemon's discovery
-/// tick — out-of-band deadline enforcement for non-blocking turn dispatch. Enqueues each issue whose
-/// row it reaped so it re-dispatches on the freed slot.
-#[cfg(feature = "autoresearch")]
-pub struct TurnTimeoutPoll {
-    db: Db,
-    cfg: ControllerCfg,
-}
-
-#[cfg(feature = "autoresearch")]
-impl TurnTimeoutPoll {
-    pub(crate) fn new(db: Db, cfg: ControllerCfg) -> Self {
-        TurnTimeoutPoll { db, cfg }
-    }
-}
-
-#[cfg(feature = "autoresearch")]
-impl crate::daemon::queue::DiscoverySource for TurnTimeoutPoll {
-    fn poll(
-        &self,
-        queue: crate::daemon::queue::WorkQueue,
-    ) -> crate::daemon::queue::BoxFuture<Result<()>> {
-        let db = self.db.clone();
-        let cfg = self.cfg.clone();
-        Box::pin(async move {
-            for key in sweep_timed_out_turns(&db, cfg.runtime.dispatcher.as_ref(), &cfg).await {
-                queue.enqueue(crate::daemon::queue::IssueKey(key));
-            }
-            Ok(())
-        })
-    }
-}
-
 /// The issues behind `running` run pod rows, each once, in row order.
 pub(crate) fn run_pod_resync_keys(rows: &[WorkPodRow]) -> Vec<String> {
-    let run = WorkKind::Run.label_value();
+    let run = crate::runs::workpod::RUN_KIND;
     let mut seen = std::collections::BTreeSet::new();
     rows.iter()
         .filter(|row| row.state == WorkPodState::Running && row.kind == run)
@@ -380,13 +200,9 @@ pub(crate) fn parse_ts(s: &str) -> Result<std::time::SystemTime> {
     Ok(std::time::UNIX_EPOCH + Duration::from_secs(ts.as_second().max(0) as u64))
 }
 
-/// Reconcile the WorkPod ledger against the cluster at controller startup, so a restart wastes no
-/// paid turn and leaks no pod. The passes over the `work_pods` rows:
-///   * a `running` TURN row is left for the level-triggered adoption path — re-driving the issue
-///     (the completion watch's initial list + the non-terminal re-enqueue) collects it on the one
-///     shared tail (verdict or scope-report, cost booked once by the CAS, a vanished pod recorded as
-///     a lost turn). See [`reconcile_turn_on_startup`].
-///   * a `running` RUN row whose pod is observed FAILED → converge onto the failed-pod policy (its
+/// Reconcile the WorkPod ledger against the cluster at controller startup, so a restart leaks no
+/// pod. The passes over the `work_pods` rows:
+///   * a `running` row whose pod is observed FAILED → converge onto the failed-pod policy (its
 ///     `session.jsonl` completion is the out-of-band edge; see [`reconcile_run_on_startup`]).
 ///   * a `succeeded`/`failed` row past its retention → sweep the pod + close the row.
 ///
@@ -426,7 +242,7 @@ pub async fn reconcile_on_startup(
         else {
             continue;
         };
-        if let Err(e) = reconcile_one_on_startup(db, dispatcher, &ns, &row, &now).await {
+        if let Err(e) = reconcile_run_on_startup(db, dispatcher, &ns, &row, &now).await {
             tracing::warn!(
                 pod_name = %row.pod_name,
                 error = format!("{e:#}"),
@@ -435,57 +251,6 @@ pub async fn reconcile_on_startup(
         }
     }
     sweep_failed_pod_overflow(db, dispatcher, namespace, failed_pod_keep).await;
-}
-
-async fn reconcile_one_on_startup(
-    db: &Db,
-    dispatcher: &dyn PodDispatcher,
-    namespace: &str,
-    row: &WorkPodRow,
-    now: &str,
-) -> Result<()> {
-    // Collection is per-kind: a turn is watched + ingested in-band here (its verdict rides its logs),
-    // a run is watched out-of-band (the shared pod watch + the reconcile completion edge ingest its
-    // `session.jsonl`), so its startup pass only converges a dead pod onto the GC policy.
-    match WorkKind::parse_label(&row.kind)? {
-        WorkKind::AgentTurn(_) => {
-            reconcile_turn_on_startup(db, dispatcher, namespace, row, now).await
-        }
-        WorkKind::Run => reconcile_run_on_startup(db, dispatcher, namespace, row, now).await,
-    }
-}
-
-/// The turn kind's startup pass. A `running` turn is re-adopted OUT-OF-BAND now, exactly like a run:
-/// the pod-completion watch's initial list (turn pods carry the managed-by selector, so a terminal
-/// one is emitted at startup) plus the startup non-terminal re-enqueue both re-drive the issue
-/// through reconcile, where [`dispatch_grounded_rank`]/[`dispatch_scope`] ADOPT the existing pod and
-/// collect it on the single shared tail — verdict AND scope-report, both kinds, cost booked exactly
-/// once by the CAS. So this pass does not scrape verdicts itself (a scope turn's logs carry a
-/// `CRUCIBLE_SCOPE_REPORT:` marker, not `CRUCIBLE_VERDICT:`, so a verdict scrape here would
-/// mis-mark it failed + drop the pack). It only converges a RETAINED terminal turn onto the
-/// GC policy — a still-`running` row is left for adoption (a vanished pod surfaces there as a lost
-/// turn, so it never hangs).
-async fn reconcile_turn_on_startup(
-    db: &Db,
-    dispatcher: &dyn PodDispatcher,
-    namespace: &str,
-    row: &WorkPodRow,
-    now: &str,
-) -> Result<()> {
-    match row.state {
-        // Left for the level-triggered adoption path (the one collection tail): re-driving the issue
-        // through reconcile collects it, so a second parse here would only fight the CAS.
-        WorkPodState::Running => {}
-        WorkPodState::Succeeded | WorkPodState::Failed
-            if failed_pod_should_sweep(row.terminal_at.as_deref(), now, FAILED_POD_RETENTION) =>
-        {
-            sweep_retained_pod(db, dispatcher, namespace, row).await?;
-        }
-        // A terminal pod still inside its retention window, or a queued/collected/swept row, needs
-        // no cluster reconciliation.
-        _ => {}
-    }
-    Ok(())
 }
 
 /// The run kind's startup pass. A run is re-adopted out-of-band: the issue-row re-enqueue + the

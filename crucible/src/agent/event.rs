@@ -98,28 +98,6 @@ impl Pricing {
         }
     }
 
-    /// The turn's cumulative cost one mid-turn token sample implies.
-    #[cfg(feature = "autoresearch")]
-    pub fn provisional(&self, t: &Tokens) -> f64 {
-        match self {
-            Pricing::Vendor(rates) => t.cost_usd.unwrap_or_else(|| rates.cost(t)),
-            Pricing::Fixed(rates) => rates.cost(t),
-        }
-    }
-
-    /// The turn's cumulative cost `ev` implies, if it implies one.
-    #[cfg(feature = "autoresearch")]
-    pub fn sample(&self, ev: &AgentEvent) -> Option<f64> {
-        let reported = match self {
-            Pricing::Vendor(_) => cost_of(ev),
-            Pricing::Fixed(_) => None,
-        };
-        reported.or(match ev {
-            AgentEvent::Tokens(t) => Some(self.provisional(t)),
-            _ => None,
-        })
-    }
-
     /// What a finished turn cost, from the highest cost its harness reported and its largest
     /// token sample.
     pub fn settle(&self, reported: f64, tokens: Option<&Tokens>) -> f64 {
@@ -280,18 +258,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn provisional_prefers_the_authoritative_sample_cost_for_a_vendor_model() {
-        let pricing = Pricing::resolve("claude-opus-4-6", None);
-        let mut t = sample();
-        t.cost_usd = Some(0.42);
-        assert!((pricing.provisional(&t) - 0.42).abs() < 1e-9);
-        t.cost_usd = None;
-        let est = estimate_cost("claude-opus-4-6", &t);
-        assert!((pricing.provisional(&t) - est).abs() < 1e-9);
-    }
-
     #[test]
     fn a_self_hosted_model_settles_at_zero_whatever_the_harness_reports() {
         for model in ["zai-org/glm-5", "deepseek-ai/DeepSeek-V4"] {
@@ -299,28 +265,6 @@ mod tests {
             assert_eq!(pricing, Pricing::Fixed(Rates::FREE), "{model}");
             assert_eq!(pricing.settle(25.0, Some(&turn_tokens())), 0.0, "{model}");
         }
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn a_live_sample_follows_the_turns_pricing() {
-        let result = AgentEvent::Result {
-            subtype: "success".into(),
-            is_error: false,
-            turns: 3,
-            cost_usd: 25.0,
-            error: None,
-        };
-        let glm = Pricing::resolve("zai-org/glm-5", None);
-        assert_eq!(glm.provisional(&turn_tokens()), 0.0);
-        assert_eq!(glm.sample(&result), None);
-        assert_eq!(glm.sample(&AgentEvent::Tokens(turn_tokens())), Some(0.0));
-        let sonnet = Pricing::resolve("claude-sonnet-4-6", None);
-        assert_eq!(sonnet.sample(&result), Some(25.0));
-        assert_eq!(sonnet.provisional(&turn_tokens()), 25.0);
-        let priced = Pricing::resolve("zai-org/glm-5", Some(&price(1.0, 1.0, 1.0, 1.0)));
-        assert_eq!(priced.sample(&result), None);
-        assert!((priced.provisional(&turn_tokens()) - 13.5).abs() < 1e-9);
     }
 
     #[test]

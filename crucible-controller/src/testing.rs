@@ -28,21 +28,6 @@ pub fn write_exec(path: &std::path::Path, body: &str) {
     );
 }
 
-/// A `ControllerCfg` for tests that drive the daemon against a temp state dir and a fresh test
-/// ledger, every field set explicitly rather than taken from the clap defaults.
-#[cfg(all(test, feature = "autoresearch"))]
-pub(crate) fn controller_cfg(
-    state_dir: &std::path::Path,
-    repos: Vec<String>,
-) -> crate::config::ControllerCfg {
-    crate::config::ControllerCfg {
-        db: crate::test_ledger_url(),
-        evidence_bucket: None,
-        repos,
-        ..cfg_with(state_dir)
-    }
-}
-
 /// A `ControllerCfg` parsed from `args` the way the binary parses its command line: clap defaults
 /// and `CONTROLLER_*` env vars apply. `args[0]` is the program name.
 #[cfg(test)]
@@ -94,8 +79,6 @@ pub(crate) fn cfg_with(state_dir: &std::path::Path) -> crate::config::Controller
         scratch_dir: None,
         db: "postgres://unused.invalid/none".to_string(),
         evidence_bucket: None,
-        repos: vec![],
-        allowed_orgs: vec![],
         pod_namespace: "default".to_string(),
         dispatch_cluster: "hub".to_string(),
         cluster_policy: Vec::new(),
@@ -109,40 +92,22 @@ pub(crate) fn cfg_with(state_dir: &std::path::Path) -> crate::config::Controller
         playbook_max_time_cap: crate::model::MaxTime::hours(4),
         loop_run_max_age: crate::model::MaxTime::hours(24),
         schedule_auto_disable_failures: 5,
-        allow_t3: false,
-        allowed_tiers: vec![crucible_contract::Tier::T0, crucible_contract::Tier::T1],
-        prescope_grounded: false,
-        rank_horizon_days: 0,
-        grounded_executor: crucible_controller::GroundedExecutor::Local,
         deploy_profile: None,
         profile_cache: Default::default(),
         spire: Default::default(),
         render_no_pin: true,
-        grounded_sandbox_image: None,
         admins: vec![],
         operators: vec![],
         operator_groups: vec![],
         publishers: vec![],
         session_secure_cookies: true,
-        #[cfg(feature = "autoresearch")]
-        autopilot: None,
-        autoresearch: cfg!(feature = "autoresearch"),
         overrides_configmap: "crucible-controller-overrides".to_string(),
         overrides_namespace: None,
         overrides: None,
         github_app: None,
-        scope_executor: crucible_controller::ScopeExecutor::Local,
-        scope_sandbox_image: None,
-        pr_repo_map: Vec::new(),
-        build_backends: false,
         registry_authfile: None,
         image_catalog_repos: Vec::new(),
         image_catalog_interval_secs: 600,
-        build_push_authfile: None,
-        build_github_token: None,
-        build_context_git_url: None,
-        build_context_git_ref: "main".to_string(),
-        build_context_git_token_file: None,
         jira_base_url: None,
         jira_email: None,
         jira_api_token: None,
@@ -151,10 +116,6 @@ pub(crate) fn cfg_with(state_dir: &std::path::Path) -> crate::config::Controller
         agent_token_endpoint: None,
         agent_spire: None,
         hooks_public_url: None,
-        jira_emission_project: None,
-        jira_emission_epic_type_id: None,
-        jira_emission_task_type_id: None,
-        emission_labels: vec![],
         broker_contracts: Default::default(),
         profile: crate::config::Profile::default(),
     }
@@ -280,60 +241,6 @@ pub(crate) async fn launch_playbook(
         .await
         .expect("read launch")
         .expect("launch")
-}
-
-/// Register a Chat Completions provider at `url` and make it the platform's autoresearch default,
-/// so the ranker's calls land on a `wiremock` server serving canned verdicts.
-#[cfg(test)]
-pub(crate) async fn register_ranker(pool: &sqlx::PgPool, url: &str) -> anyhow::Result<()> {
-    register_ranker_as(pool, "test-ranker", url).await?;
-    crate::playbooks::providers::set_default(
-        pool,
-        &crate::playbooks::providers::DispatchDefault {
-            scope_kind: crate::playbooks::providers::DefaultScope::Platform,
-            scope_ref: String::new(),
-            workload_class: crate::playbooks::providers::WorkloadClass::Autoresearch,
-            role: crate::playbooks::providers::ModelRole::Agent,
-            provider_id: "test-ranker".to_string(),
-            model: None,
-            fallback_provider_id: None,
-            fallback_model: None,
-        },
-    )
-    .await
-}
-
-/// Register a Chat Completions provider `id` at `url`, serving `test-ranker-model`.
-#[cfg(test)]
-pub(crate) async fn register_ranker_as(
-    pool: &sqlx::PgPool,
-    id: &str,
-    url: &str,
-) -> anyhow::Result<()> {
-    let endpoint = crate::playbooks::providers::Endpoint {
-        url: url.to_string(),
-        protocol: crate::playbooks::providers::InferenceProtocol::ChatCompletions,
-    };
-    crate::playbooks::providers::upsert(
-        pool,
-        &crate::playbooks::providers::NewProvider {
-            model_limits: Default::default(),
-            model_prices: Default::default(),
-            owner: crate::authz::model::Principal::platform(),
-            id,
-            display_name: id,
-            kind: crate::playbooks::providers::ProviderKind::Custom,
-            models: &["test-ranker-model".to_string()],
-            default_model: Some("test-ranker-model"),
-            secret: None,
-            endpoint: Some(&endpoint),
-            harness: None,
-            enabled: true,
-            created_by: "test",
-            price: None,
-        },
-    )
-    .await
 }
 
 /// Register one inference key under `owner`, the way an administrator would before pointing a
@@ -470,7 +377,7 @@ pub mod fixtures {
     }
 
     /// The smallest single-domain loop manifest `deploy render` accepts: an openshell agent with a
-    /// sandbox image, a judge, and the `[deploy]` target a single domain must name.
+    /// sandbox image, and the `[deploy]` target a single domain must name.
     pub const LOOP_PACK_MANIFEST: &str = concat!(
         "[repo]\n",
         "url = \"https://github.com/owner/repo.git\"\n",
@@ -479,11 +386,6 @@ pub mod fixtures {
         "backend = \"openshell\"\n",
         "goal = \"make it faster\"\n",
         "sandbox_image = \"ghcr.io/org/sandbox:latest\"\n",
-        "\n",
-        "[judge]\n",
-        "measure_cmd = \"bench\"\n",
-        "direction = \"higher\"\n",
-        "objective = \"score\"\n",
         "\n",
         "[deploy]\n",
     );

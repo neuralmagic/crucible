@@ -2,16 +2,15 @@ use crate::deploy::buildit_cache;
 use crate::deploy::profile::{BuilditCacheCfg, DeployProfile};
 use crate::deploy::render::pod::{ProfilePod, RestartPolicy, downward, env_var};
 use crate::deploy::render::{DigestResolver, pin_image};
-use crate::manifest::{AgentCfg, CompositeManifest, DeployCfg, Manifest, MeasureCfg};
+use crate::manifest::{AgentCfg, DeployCfg, Manifest};
 use crate::openshell::gateway::{
     AWS_SANDBOX_ROLE_ENV, AWS_WEB_IDENTITY_TOKEN_PATH, ComputeDriver, OTEL_COLLECTOR_PORT,
     POD_IP_ENV,
 };
 use crate::openshell::grpc::GATEWAY_PORT;
 use anyhow::{Context, Result};
-use crucible_contract::driver_env::{BrokerEnv, SandboxDriverEnv};
+use crucible_contract::driver_env::{BROKER_SANDBOX_WORKDIR, SandboxDriverEnv};
 use crucible_contract::pack_tree::{DELIVERY_BUDGET_BYTES, PackFilePath, encode_tarball, walk_dir};
-use forge::fleet::ClusterEntry;
 use k8s_openapi::api::admissionregistration::v1 as admission;
 use k8s_openapi::api::core::v1 as core;
 use k8s_openapi::api::networking::v1 as networking;
@@ -43,11 +42,6 @@ struct MissingDeployBlock {
 /// limits that would otherwise produce a ConfigMap the API server rejects.
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
-    #[error(
-        "[clusters.{cluster}] has a bastion block, but the SSH tunnel is not implemented yet; \
-         remove the bastion block or target a routable spoke"
-    )]
-    BastionUnsupported { cluster: String },
     #[error(
         "pack dir {} has no files to deliver (expected at least crucible.toml)",
         .path.display()
@@ -84,17 +78,9 @@ const CONTROL_PORT: u16 = 7777;
 /// The `crucible ps` selector every rendered loop pod carries, so listing needs no per-domain wiring.
 /// The shared `key=value` literal lives in `crucible-contract` (both crates select on it).
 pub use crucible_contract::MANAGED_BY_SELECTOR as MANAGED_BY_LABEL;
-/// Trace-transport mount: profile jobs write $OUT here and the in-pod broker reads (then deletes)
-/// it from the same path, so the loop pod mounts the same claim writable. Must match the broker's
-/// BROKER_CODEGEN_ARTIFACTS_MOUNT default.
-const ARTIFACTS_MOUNT: &str = "/artifacts";
 /// Mount + file for the IRSA web-identity token (publish-on-keep, the gateway's sandbox role).
 const AWS_TOKEN_DIR: &str = "/var/run/secrets/aws";
 const AWS_TOKEN_PATH: &str = AWS_WEB_IDENTITY_TOKEN_PATH;
-/// Mount + file for the spoke kubeconfig Secret (key `kubeconfig`) named by the selected
-/// `[clusters.<name>]` entry; the in-pod broker reads it via BROKER_CODEGEN_KUBECONFIG.
-const SPOKE_KUBECONFIG_DIR: &str = "/etc/crucible/spoke";
-const SPOKE_KUBECONFIG_PATH: &str = "/etc/crucible/spoke/kubeconfig";
 /// The label the OpenShell kubernetes driver sets on sandbox pods
 /// (`openshell-core::driver_utils::LABEL_MANAGED_BY`). The NetworkPolicy uses it to allow
 /// ingress from sandbox pods only.
@@ -122,7 +108,7 @@ pub struct RenderOpts {
     /// Publish-on-keep single-repo fork (`owner/repo`): the loop opens its kept-commits draft PR here.
     /// The controller passes its per-repo default so a dispatched run publishes; a manual render leaves
     /// it `None` (no `--pr-repo`, so `crucible run` opens no PR unless the manifest's `[publish] pr_repo`
-    /// names one). Composite forks ride the manifest's `[[component]].pr_repo`, not this.
+    /// names one).
     pub pr_repo: Option<String>,
     /// Pack delivery: the manifest being rendered is a controller-drafted PACK on the
     /// state PVC, NOT a domain baked into the loop image. `Some` makes the render (a) emit a ConfigMap
@@ -246,25 +232,15 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// The renderer's manifest-derived inputs, factored so a plain [`crate::manifest::Manifest`]
-/// (single domain) and a [`crate::manifest::CompositeManifest`] both produce one, a single domain
-/// is a degenerate composite of one component. Everything the template needs from the manifest
-/// flows through here; `render()` itself no longer knows which shape it came from.
+/// The renderer's manifest-derived inputs.
 pub struct RenderInput<'a> {
     /// The k8s object name (pod `<name>-loop`, the `issue` label, the RBAC's target-namespace binding).
     /// The composite's `[composite].name` for a composite (may differ from its domain directory, e.g.
     /// an issue overlay); the domain directory name for a single domain.
     pub name: &'a str,
     pub agent: &'a AgentCfg,
-    /// `None` for a task-lane manifest (no `[judge]`): BROKER_MEASURE_CMD is omitted entirely,
-    /// so the broker's `measure` tool answers with its "measurement not configured" error.
-    pub measure_cmd: Option<&'a str>,
-    pub apply_cmd: Option<&'a str>,
     /// One deploy target per component (a single domain contributes exactly one, itself).
     pub deploy_targets: Vec<DeployCfg>,
-    /// The domain's codegen tool contract (`[measure]`), projected as BROKER_CODEGEN + the
-    /// tools-defaults JSON. `None` unless the domain builds + measures a candidate on a GPU.
-    pub measure: Option<&'a MeasureCfg>,
     /// The manifest's `[workspace].dir`. Its basename decides the IN-SANDBOX workspace path
     /// (`/sandbox/<basename>`, the openshell driver's upload rule), projected as
     /// BROKER_SANDBOX_WORKDIR so the broker's live-sandbox pull targets the real tree.
@@ -275,27 +251,6 @@ pub struct RenderInput<'a> {
 }
 
 impl<'a> RenderInput<'a> {
-    /// Project a composite manifest: one deploy target per resolved component, the composite's own
-    /// name/agent/judge/world.
-    pub fn from_composite(composite: &'a CompositeManifest, manifest_dir: &Path) -> Result<Self> {
-        let deploy_targets = composite
-            .resolve_components(manifest_dir)?
-            .iter()
-            .filter_map(|c| composite.deploy_for(c))
-            .collect();
-        Ok(Self {
-            name: &composite.composite.name,
-            agent: &composite.agent,
-            measure_cmd: Some(&composite.judge.measure_cmd),
-            apply_cmd: composite.world.apply_cmd.as_deref(),
-            deploy_targets,
-            measure: composite.measure.as_ref(),
-            workspace_dir: &composite.workspace.dir,
-            mcp: &composite.mcp,
-            interactive_playbook: false,
-        })
-    }
-
     /// Project a plain single-domain manifest: a degenerate composite of one component (itself), so
     /// it needs its own `[deploy]` block naming that one target.
     pub fn from_manifest(manifest: &'a Manifest, name: &'a str) -> Result<Self> {
@@ -323,10 +278,7 @@ impl<'a> RenderInput<'a> {
         Self {
             name,
             agent: &manifest.agent,
-            measure_cmd: manifest.judge.as_ref().map(|j| j.measure_cmd.as_str()),
-            apply_cmd: manifest.world.apply_cmd.as_deref(),
             deploy_targets,
-            measure: manifest.measure.as_ref(),
             workspace_dir: &manifest.workspace.dir,
             mcp: &manifest.mcp,
             interactive_playbook: manifest
@@ -368,22 +320,6 @@ pub fn render(
     if sandbox_image.is_none() && opts.playbook.is_none() {
         return Err(RenderError::MissingSandboxImage.into());
     }
-    // Delegated GPU jobs: the [measure].cluster spoke, resolved + validated up front. Only a
-    // measuring domain reads it; a bastioned spoke has no tunnel yet, so refuse it loudly.
-    let spoke = match input.measure {
-        Some(_) => profile
-            .measure_cluster()?
-            .map(|(name, entry)| (name.to_string(), entry.clone())),
-        None => None,
-    };
-    if let Some((name, entry)) = &spoke
-        && entry.bastion.is_some()
-    {
-        return Err(RenderError::BastionUnsupported {
-            cluster: name.clone(),
-        }
-        .into());
-    }
     let r = Renderer {
         input,
         domain,
@@ -394,7 +330,6 @@ pub fn render(
         buildit_image,
         sandbox_image,
         driver: profile.cluster.sandbox_driver(),
-        spoke,
     };
 
     let pod_yaml = serde_norway::to_string(&r.pod()?).context("serializing the loop pod")?;
@@ -531,8 +466,6 @@ struct Renderer<'a> {
     sandbox_image: Option<String>,
     /// The compute driver governing sandbox scheduling.
     driver: ComputeDriver,
-    /// The resolved `[measure].cluster` spoke (name + entry), when the domain measures remotely.
-    spoke: Option<(String, ClusterEntry)>,
 }
 
 /// What in-pod buildah needs when seccomp/SCC is the gate, in the order buildah fails without them:
@@ -572,7 +505,6 @@ impl Renderer<'_> {
             .deploy_targets
             .iter()
             .any(|d| d.buildah.is_some())
-            || self.input.measure.is_some()
     }
 
     fn loop_security_context(&self) -> Option<core::SecurityContext> {
@@ -1015,24 +947,14 @@ impl Renderer<'_> {
         // contract, engine-known, not a domain name, so the engine projects them).
         env.extend(driver_image_env(self.profile)?);
 
-        // Broker / composite wiring (manifest-derived, the broker IS the engine, so these are generic).
-        // BROKER_BUILD is set by crucible when it spawns the broker (from [agent.broker].build), not here.
         let ws_basename = Path::new(self.input.workspace_dir)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "workspace".to_string());
-        let spoke = self.spoke.as_ref().map(|(_, entry)| entry);
-        let broker = BrokerEnv {
-            composite: self.input.agent.broker.build,
-            sandbox_workdir: Some(format!("/sandbox/{ws_basename}")),
-            composite_ctx: Some(format!("{FORGE_STORAGE_ROOT}/composite-ctx")),
-            measure_cmd: self.input.measure_cmd.map(str::to_string),
-            composite_apply_cmd: self.input.apply_cmd.map(str::to_string),
-            codegen_kubeconfig: spoke.map(|_| SPOKE_KUBECONFIG_PATH.to_string()),
-            codegen_cluster_tier: spoke.map(|entry| entry.tier().as_str().to_string()),
-            codegen_proxy_url: spoke.and_then(|entry| entry.proxy_url.clone()),
-        };
-        env.extend(broker.run_env().into_iter().map(|(k, v)| env_var(k, v)));
+        env.push(env_var(
+            BROKER_SANDBOX_WORKDIR,
+            format!("/sandbox/{ws_basename}"),
+        ));
 
         // In-pod buildah can't mount: no /dev/fuse for the image default (overlay+fuse-overlayfs)
         // and no privileges for kernel overlay, so builds run vfs + chroot — the same recipe as
@@ -1071,23 +993,6 @@ impl Renderer<'_> {
             for (k, v) in d.broker_env() {
                 env.push(env_var(&k, v));
             }
-        }
-
-        // Codegen tool contract: the domain's [measure] becomes BROKER_CODEGEN_TOOLS_DEFAULTS, the
-        // deploy profile's [measure] substrate becomes the BROKER_CODEGEN_* facts. Absent [measure]
-        // => none of this is emitted.
-        if let Some(measure) = self.input.measure {
-            for (k, v) in measure.broker_env().map_err(anyhow::Error::msg)? {
-                env.push(env_var(&k, v));
-            }
-            if let Some(sub) = &self.profile.measure {
-                for (k, v) in sub.broker_env() {
-                    env.push(env_var(&k, v));
-                }
-            }
-            // Delegated spoke: the mounted kubeconfig path + the tier (named in unreachable-spoke
-            // tool errors). BROKER_CODEGEN_CLUSTER itself rides broker_env() above.
-            env.extend(broker.spoke_env().into_iter().map(|(k, v)| env_var(k, v)));
         }
 
         // Publish-on-keep AWS auth (IRSA): the role + the projected sts-token path (region from profile env).
@@ -1336,9 +1241,6 @@ exit $rc
         if buildit_cache::configured(self.profile).is_some() {
             mounts.push(ro("buildit-cache-token", buildit_cache::TOKEN_DIR, None));
         }
-        if self.spoke.is_some() {
-            mounts.push(ro("spoke-kubeconfig", SPOKE_KUBECONFIG_DIR, None));
-        }
         if self.profile.cluster.aws_role_arn.is_some()
             || self.profile.cluster.aws_sandbox_role_arn.is_some()
         {
@@ -1364,19 +1266,6 @@ exit $rc
         // Persistent run state: mounted OVER the domain dir's state/ subdir so session.jsonl and
         // the agent-session files outlive the pod (the wrapper's `--resume` reads them back).
         mounts.extend(self.state_mount());
-        // Trace transport: writable, the broker deletes each trace after collecting it.
-        if self
-            .profile
-            .measure
-            .as_ref()
-            .is_some_and(|m| m.artifacts_pvc.is_some())
-        {
-            mounts.push(core::VolumeMount {
-                name: "artifacts".to_string(),
-                mount_path: ARTIFACTS_MOUNT.to_string(),
-                ..Default::default()
-            });
-        }
         mounts
     }
 
@@ -1498,19 +1387,6 @@ exit $rc
             });
         }
 
-        // The spoke kubeconfig Secret (key `kubeconfig`), mounted read-only on the loop pod only;
-        // the sandbox never sees it (crucible check asserts the sandbox SA has no Secret read).
-        if let Some((_, entry)) = &self.spoke {
-            volumes.push(core::Volume {
-                name: "spoke-kubeconfig".to_string(),
-                secret: Some(core::SecretVolumeSource {
-                    secret_name: Some(entry.kubeconfig_secret.clone()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        }
-
         // Projected SA token audience'd to AWS STS (the role trust requires aud=sts.amazonaws.com).
         if self.profile.cluster.aws_role_arn.is_some()
             || self.profile.cluster.aws_sandbox_role_arn.is_some()
@@ -1576,24 +1452,6 @@ exit $rc
             });
         }
 
-        // Trace transport: the same claim the broker mounts on profile jobs (they write $OUT there,
-        // the in-pod broker collects it from ARTIFACTS_MOUNT). RWX-backed, shared with the jobs.
-        if let Some(pvc) = self
-            .profile
-            .measure
-            .as_ref()
-            .and_then(|m| m.artifacts_pvc.as_ref())
-        {
-            volumes.push(core::Volume {
-                name: "artifacts".to_string(),
-                persistent_volume_claim: Some(core::PersistentVolumeClaimVolumeSource {
-                    claim_name: pvc.clone(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        }
-
         volumes
     }
 
@@ -1601,7 +1459,7 @@ exit $rc
         resources(self.profile)
     }
 
-    /// Pod-spec `hostAliases` merged from the cluster profile and the spoke entry (if any),
+    /// Pod-spec `hostAliases` from the cluster profile,
     /// grouped by IP with hostnames sorted (BTreeMap order) so the render is deterministic.
     fn host_aliases(&self) -> Option<Vec<core::HostAlias>> {
         let mut by_ip: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1610,11 +1468,6 @@ exit $rc
                 .entry(ip.to_string())
                 .or_default()
                 .push(hostname.to_string());
-        }
-        if let Some((_, entry)) = self.spoke.as_ref() {
-            for (hostname, ip) in &entry.host_aliases {
-                by_ip.entry(ip.clone()).or_default().push(hostname.clone());
-            }
         }
         if by_ip.is_empty() {
             return None;
@@ -1698,25 +1551,14 @@ exit $rc
                                 ..Default::default()
                             })
                             .into_iter()
-                            .chain([
-                                networking::NetworkPolicyPort {
-                                    // The manifest's `[agent.broker].bind` port, never a second constant: a
-                                    // domain that moves the broker must not silently lose its ingress rule.
-                                    port: Some(IntOrString::Int(broker_ingress_port(
-                                        &self.input.agent.broker.bind,
-                                    ))),
-                                    protocol: Some("TCP".to_string()),
-                                    ..Default::default()
-                                },
-                                networking::NetworkPolicyPort {
-                                    // The turn's in-process OTLP collector; the agent's exporter posts here
-                                    // from the sandbox. Rendered unconditionally: with telemetry off nothing
-                                    // listens and the rule is inert.
-                                    port: Some(IntOrString::Int(OTEL_COLLECTOR_PORT.into())),
-                                    protocol: Some("TCP".to_string()),
-                                    ..Default::default()
-                                },
-                            ])
+                            .chain([networking::NetworkPolicyPort {
+                                // The turn's in-process OTLP collector; the agent's exporter posts here
+                                // from the sandbox. Rendered unconditionally: with telemetry off nothing
+                                // listens and the rule is inert.
+                                port: Some(IntOrString::Int(OTEL_COLLECTOR_PORT.into())),
+                                protocol: Some("TCP".to_string()),
+                                ..Default::default()
+                            }])
                             .chain(self.profile.buildit.as_ref().map(|b| {
                                 networking::NetworkPolicyPort {
                                     port: Some(IntOrString::Int(b.port().into())),
@@ -2510,16 +2352,6 @@ pub(in crate::deploy) fn role_binding(
     }
 }
 
-/// The broker's ingress port for the NetworkPolicy, parsed from `[agent.broker].bind`. A bind the
-/// engine cannot parse falls back to the documented default rather than to `0`, which would render a
-/// policy that silently drops every broker call.
-fn broker_ingress_port(bind: &str) -> i32 {
-    const DEFAULT_BROKER_PORT: i32 = 8849;
-    crate::manifest::broker_port(bind)
-        .parse()
-        .unwrap_or(DEFAULT_BROKER_PORT)
-}
-
 /// The pod's CPU/memory requests+limits, from the profile's `[resources]`. Shared by the loop pod
 /// and a turn pod (both are the same agent-turn shape, resource-wise).
 pub(in crate::deploy) fn resources(profile: &DeployProfile) -> core::ResourceRequirements {
@@ -2640,354 +2472,6 @@ fn model_flag(model: Option<&String>, sep: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deploy::render::turn::{TurnKind, TurnOpts, render_turn};
-    use crate::openshell::gateway::{ClientTlsSecret, PublishVerb};
-
-    /// The synthetic gamma composite fixture, the render tests' stand-in for a real composite
-    /// domain pack, which lives out of tree.
-    fn fixture_gamma_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/domains/gamma")
-    }
-
-    fn fixture_profile(overlay: &str) -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "tests/fixtures/deploy/gamma/{overlay}/profile.toml"
-        ))
-    }
-
-    /// A composite overlay manifest + a kubernetes-driver profile must render a valid, fully-projected
-    /// loop pod + RBAC from config alone (no engine special-casing). This is the end-to-end canary:
-    /// change the manifest/profile shape and it fails here before an operator hits it. Pinning off so
-    /// it never touches a registry.
-    #[test]
-    fn composite_overlay_renders_from_manifest_plus_profile() {
-        let dir = fixture_gamma_dir();
-        let manifest = dir.join("crucible.delta.toml");
-        let composite = CompositeManifest::load(&manifest).expect("composite parses");
-        let profile = DeployProfile::load(&fixture_profile("delta")).expect("profile parses");
-        let input = RenderInput::from_composite(&composite, &dir).expect("render input");
-        let yaml = render(
-            input,
-            &dir,
-            "crucible.delta.toml",
-            &profile,
-            &RenderOpts {
-                iterations: 1,
-                max_cost: 0.0,
-                digests: None,
-                pr_repo: None,
-                pack: None,
-                clusters_file: None,
-                harness: None,
-                model: None,
-                playbook: None,
-                platform: None,
-                cluster: None,
-            },
-        )
-        .expect("render");
-
-        // This profile runs the kubernetes sandbox driver, so the render also carries the
-        // sandbox CRD RBAC (Role + RoleBinding + ClusterRole + ClusterRoleBinding) alongside the base
-        // pod + edit RoleBinding + netpol.
-        let docs: Vec<&str> = yaml.split("\n---\n").collect();
-        assert_eq!(
-            docs.len(),
-            7,
-            "pod + edit RoleBinding + netpol + sandbox Role + sandbox RoleBinding + ClusterRole + \
-             ClusterRoleBinding: {yaml}"
-        );
-        assert!(docs[0].contains("kind: Pod"));
-        assert!(docs[1].contains("kind: RoleBinding"));
-        assert!(docs[2].contains("kind: NetworkPolicy"));
-        assert!(
-            docs.iter().any(|d| d.contains("kind: Role")
-                && d.contains("sandbox")
-                && d.contains("agents.x-k8s.io")),
-            "sandbox Role: {yaml}"
-        );
-        assert!(
-            docs.iter().any(|d| d.contains("kind: ClusterRole")
-                && !d.contains("ClusterRoleBinding")
-                && d.contains("tokenreviews")),
-            "sandbox ClusterRole: {yaml}"
-        );
-        assert!(
-            docs.iter().any(|d| d.contains("kind: ClusterRoleBinding")),
-            "sandbox ClusterRoleBinding: {yaml}"
-        );
-
-        // Manifest-derived env (the broker contract the engine owns).
-        assert!(yaml.contains("name: BROKER_MEASURE_CMD"));
-        assert!(yaml.contains("value: delta-bench"), "judge.measure_cmd");
-        assert!(yaml.contains("value: delta-apply"), "world.apply_cmd");
-        assert!(
-            yaml.contains("value: '1'"),
-            "BROKER_COMPOSITE from broker.build"
-        );
-
-        // [deploy]-projected build targets (forge contract + the hook's own names).
-        assert!(
-            yaml.contains("value: registry.example.com/alpha-candidate"),
-            "FORGE_REGISTRY"
-        );
-        assert!(
-            yaml.contains("name: BETA_CANDIDATE_REPO"),
-            "beta hook env passed through (the apply hook derives the base ref from it)"
-        );
-        assert!(
-            yaml.contains("name: ALPHA_DEPLOY"),
-            "alpha hook env passed through"
-        );
-
-        // Profile-projected env + secret env (domain/vendor names live in config, not the engine).
-        assert!(yaml.contains("name: GCLOUD_CREDENTIALS"));
-        assert!(yaml.contains("secretKeyRef"));
-        assert!(yaml.contains("name: RIG_ENDPOINT"));
-        assert!(yaml.contains("name: BENCH_MODEL"));
-
-        // The wrapper resolves the domain DIR (gamma), not the composite name (delta).
-        assert!(yaml.contains("D=/opt/crucible/domains/gamma"));
-        // Publishing is native now (crucible opens the per-fork draft PRs in-process), so the wrapper no
-        // longer captures/emits per-component base shas for a downstream log-parsing publisher.
-        assert!(
-            !yaml.contains("BASE_SHA") && !yaml.contains("base-shas"),
-            "no base-sha log-emission hack: {yaml}"
-        );
-
-        // Registry auth reaches the gateway's podman as REGISTRY_AUTH_FILE, not a `podman login`, so it
-        // is not pinned to the single registry parsed out of the sandbox image.
-        assert!(yaml.contains("name: REGISTRY_AUTH_FILE"));
-        assert!(!yaml.contains("podman login"));
-
-        // Publish-on-keep: results_bucket -> --results-bucket, plus the IRSA role env + sts-audience token.
-        assert!(
-            yaml.contains("--results-bucket=s3://"),
-            "wrapper passes results_bucket"
-        );
-        assert!(yaml.contains("name: AWS_ROLE_ARN"), "IRSA role env");
-        assert!(
-            yaml.contains("audience: sts.amazonaws.com"),
-            "sts-audience token projected"
-        );
-
-        // RBAC binds the loop SA to edit in the system-under-test namespace.
-        assert!(docs[1].contains("name: autoresearch-publisher-edit"));
-        assert!(docs[1].contains("name: edit"));
-
-        // The `crucible ps` selector labels, on every rendered loop pod.
-        assert!(
-            docs[0].contains("app.kubernetes.io/managed-by: crucible"),
-            "ps selector label"
-        );
-        assert!(docs[0].contains("crucible/run: delta"), "run label");
-
-        // The ingress lockdown: selects exactly this run's pod, denies all ingress by default, leaves
-        // egress alone (no Egress in policyTypes). Under the kubernetes sandbox driver the sandbox is a
-        // real sibling pod, so the netpol carries an explicit allow rule for it on the gateway
-        // (17670) and broker (8849) ports, the sandbox->broker path is real cluster networking here,
-        // not the podman-bridge traffic a NetworkPolicy never sees.
-        assert!(
-            docs[2].contains("name: delta-loop-deny-ingress"),
-            "netpol named per run"
-        );
-        assert!(
-            docs[2].contains("crucible/run: delta"),
-            "netpol selects this run's pod"
-        );
-        assert!(docs[2].contains("- Ingress"), "policyTypes: [Ingress]");
-        assert!(
-            !docs[2].contains("- Egress"),
-            "no egress lockdown: {}",
-            docs[2]
-        );
-        assert!(
-            docs[2].contains("openshell.ai/managed-by: openshell"),
-            "sandbox ingress allow rule (kubernetes driver): {}",
-            docs[2]
-        );
-
-        // Publish-on-keep: with no `pr_repo` opt (the None above), the wrapper emits no `--pr-repo`.
-        assert!(
-            !yaml.contains("--pr-repo"),
-            "no --pr-repo flag when RenderOpts.pr_repo is None"
-        );
-    }
-
-    /// The controller's per-repo publish default reaches the loop: a `RenderOpts.pr_repo` renders as the
-    /// wrapper's `--pr-repo=<fork>`, so a kept candidate opens its draft PR against that fork. An empty
-    /// string (a repo with no mapping) must render NO flag, so `crucible run` falls back to the manifest's
-    /// own `[publish] pr_repo` (or opens nothing) rather than being handed `--pr-repo=`.
-    #[test]
-    fn wrapper_emits_pr_repo_flag_when_set() {
-        let dir = fixture_gamma_dir();
-        let manifest = dir.join("crucible.delta.toml");
-        let profile = DeployProfile::load(&fixture_profile("delta")).expect("profile parses");
-
-        let render_with = |pr_repo: Option<&str>| {
-            let composite = CompositeManifest::load(&manifest).expect("composite parses");
-            let input = RenderInput::from_composite(&composite, &dir).expect("render input");
-            render(
-                input,
-                &dir,
-                "crucible.delta.toml",
-                &profile,
-                &RenderOpts {
-                    iterations: 1,
-                    max_cost: 0.0,
-                    digests: None,
-                    pr_repo: pr_repo.map(str::to_string),
-                    pack: None,
-                    clusters_file: None,
-                    harness: None,
-                    model: None,
-                    playbook: None,
-                    platform: None,
-                    cluster: None,
-                },
-            )
-            .expect("render")
-        };
-
-        let set = render_with(Some("wseaton/relay-testbed"));
-        assert!(
-            set.contains("--pr-repo=wseaton/relay-testbed"),
-            "wrapper forwards the fork as --pr-repo: {set}"
-        );
-
-        // An empty mapping renders no flag (not `--pr-repo=`), so the manifest's own publish target wins.
-        let empty = render_with(Some(""));
-        assert!(
-            !empty.contains("--pr-repo"),
-            "an empty pr_repo renders no flag: {empty}"
-        );
-    }
-
-    /// A run-level harness/model reaches the loop wrapper's `crucible` invocation; unset, the
-    /// wrapper carries neither flag and the manifest's `[agent].harness` still decides.
-    #[test]
-    fn wrapper_emits_harness_and_model_flags_when_set() {
-        let dir = fixture_gamma_dir();
-        let manifest = dir.join("crucible.delta.toml");
-        let profile = DeployProfile::load(&fixture_profile("delta")).expect("profile parses");
-
-        let render_with = |harness: Option<crate::knobs::Harness>, model: Option<&str>| {
-            let composite = CompositeManifest::load(&manifest).expect("composite parses");
-            let input = RenderInput::from_composite(&composite, &dir).expect("render input");
-            render(
-                input,
-                &dir,
-                "crucible.delta.toml",
-                &profile,
-                &RenderOpts {
-                    iterations: 1,
-                    max_cost: 0.0,
-                    digests: None,
-                    pr_repo: None,
-                    pack: None,
-                    clusters_file: None,
-                    harness,
-                    model: model.map(str::to_string),
-                    playbook: None,
-                    platform: None,
-                    cluster: None,
-                },
-            )
-            .expect("render")
-        };
-
-        let set = render_with(Some(crate::knobs::Harness::OpenCode), Some("qwen-3-8-27b"));
-        assert!(set.contains("--harness=opencode"), "{set}");
-        assert!(set.contains("--model=qwen-3-8-27b"), "{set}");
-
-        let unset = render_with(None, None);
-        assert!(!unset.contains("--harness"), "no harness, no flag: {unset}");
-        assert!(!unset.contains("--model"), "no model, no flag: {unset}");
-    }
-
-    /// A second overlay + a podman-driver profile must render the same way delta does, plus the
-    /// overlay's distinguishing piece: the broker's native JIRA Cloud env projected from the profile
-    /// (JIRA_URL + JIRA_USERNAME, with the API token sourced from a secretKeyRef, never a literal).
-    /// Catches a drift in the overlay manifest/profile shape before an operator hits it. Pinning off
-    /// so it never touches a registry.
-    #[test]
-    fn jira_profile_overlay_renders_from_manifest_plus_profile() {
-        let dir = fixture_gamma_dir();
-        let manifest = dir.join("crucible.omega.toml");
-        let composite = CompositeManifest::load(&manifest).expect("composite parses");
-        let profile = DeployProfile::load(&fixture_profile("omega")).expect("profile parses");
-        let input = RenderInput::from_composite(&composite, &dir).expect("render input");
-        let yaml = render(
-            input,
-            &dir,
-            "crucible.omega.toml",
-            &profile,
-            &RenderOpts {
-                iterations: 1,
-                max_cost: 0.0,
-                digests: None,
-                pr_repo: None,
-                pack: None,
-                clusters_file: None,
-                harness: None,
-                model: None,
-                playbook: None,
-                platform: None,
-                cluster: None,
-            },
-        )
-        .expect("render");
-
-        let docs: Vec<&str> = yaml.split("\n---\n").collect();
-        assert_eq!(docs.len(), 3, "pod + rbac + netpol");
-
-        // Manifest-derived broker contract (the overlay hooks + gate).
-        assert!(yaml.contains("value: gamma-bench"), "judge.measure_cmd");
-        assert!(yaml.contains("value: omega-apply"), "world.apply_cmd");
-
-        // [deploy]-projected build targets for BOTH components (the overlay candidate repos + deploy names).
-        assert!(
-            yaml.contains("value: registry.example.com/alpha-candidate"),
-            "alpha FORGE_REGISTRY"
-        );
-        assert!(yaml.contains("name: ALPHA_DEPLOY"), "alpha hook env");
-        assert!(yaml.contains("name: BETA_DEPLOY"), "beta hook env");
-        assert!(
-            yaml.contains("name: BETA_CANDIDATE_REPO"),
-            "beta derive base (the apply hook derives the base ref from it)"
-        );
-
-        // The overlay's distinguishing env: the broker's NATIVE JIRA Cloud client switched on via the
-        // profile (your-org.atlassian.net basic auth), with the API token sourced from a secret (never a
-        // literal in the rendered spec).
-        assert!(yaml.contains("name: JIRA_URL"), "JIRA Cloud base URL");
-        assert!(
-            yaml.contains("name: JIRA_USERNAME"),
-            "JIRA Cloud basic-auth user"
-        );
-        assert!(
-            yaml.contains("name: JIRA_API_TOKEN"),
-            "Cloud API token env present"
-        );
-        assert!(
-            yaml.contains("name: jira-cloud"),
-            "token from a secretKeyRef"
-        );
-        assert!(
-            !yaml.contains("JIRA_PERSONAL_TOKEN") && !yaml.contains("mcp-atlassian"),
-            "native Cloud client, not the old Server/DC mcp-atlassian proxy"
-        );
-
-        // The overlay's frozen-workload knob the gate reads.
-        assert!(yaml.contains("name: BENCH_ADAPTER_MIX"), "adapter mix");
-
-        // The wrapper resolves the domain DIR (gamma), not the composite name (omega).
-        assert!(yaml.contains("D=/opt/crucible/domains/gamma"));
-
-        // The `crucible ps` selector labels, on every rendered loop pod.
-        assert!(docs[0].contains("app.kubernetes.io/managed-by: crucible"));
-        assert!(docs[0].contains("crucible/run: omega"));
-    }
 
     /// A plain single-domain manifest (no `[composite]` table) plus its `[deploy]` block must render the
     /// same loop pod + RBAC shape as a composite, a single domain is a degenerate composite of one
@@ -3002,11 +2486,6 @@ mod tests {
             backend = "openshell"
             goal = "shrink p95"
             sandbox_image = "registry.example.com/alpha-sandbox:latest"
-            [judge]
-            measure_cmd = "./measure.nu"
-            direction = "lower"
-            [world]
-            apply_cmd = "./apply.sh"
             [deploy]
             deploy_name = "alpha"
             [deploy.buildah]
@@ -3087,14 +2566,7 @@ mod tests {
             !yaml.contains("podman login"),
             "registry auth is env, never a login shell-out with a password on argv"
         );
-        assert!(
-            yaml.contains("value: ./apply.sh"),
-            "world.apply_cmd projected as BROKER_COMPOSITE_APPLY_CMD"
-        );
-        assert!(
-            yaml.contains("value: ./measure.nu"),
-            "judge.measure_cmd projected as BROKER_MEASURE_CMD"
-        );
+        assert!(!yaml.contains("BROKER_MEASURE_CMD"), "{yaml}");
         assert!(
             yaml.contains("D=/opt/crucible/domains/alpha"),
             "wrapper resolves the domain dir"
@@ -3121,71 +2593,6 @@ mod tests {
         );
     }
 
-    /// A task-lane manifest (no `[judge]`) renders like any single-domain run, minus
-    /// BROKER_MEASURE_CMD.
-    #[test]
-    fn task_manifest_renders_without_broker_measure_cmd() {
-        let manifest: Manifest = toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "openshell"
-            goal = "do the chore"
-            sandbox_image = "registry.example.com/alpha-sandbox:latest"
-            [deploy]
-            deploy_name = "alpha"
-            [deploy.buildah]
-            registry = "registry.example.com/alpha-candidate"
-            dockerfile = "Dockerfile"
-        "#,
-        )
-        .expect("manifest parses");
-
-        let profile: DeployProfile = toml::from_str(
-            r#"
-            [cluster]
-            loop_namespace = "autoresearch"
-            rig_namespace = "rig"
-            service_account = "autoresearch-publisher"
-            supervisor_image = "registry.example.com/openshell-supervisor:latest"
-            [image]
-            loop = "registry.example.com/crucible-loop:latest"
-            pull_secret = "quay-pull"
-        "#,
-        )
-        .expect("profile parses");
-
-        let dir = std::path::Path::new("/opt/crucible/domains/alpha");
-        let input = RenderInput::from_manifest(&manifest, "alpha").expect("render input");
-        let yaml = render(
-            input,
-            dir,
-            "crucible.toml",
-            &profile,
-            &RenderOpts {
-                iterations: 1,
-                max_cost: 0.0,
-                digests: None,
-                pr_repo: None,
-                pack: None,
-                clusters_file: None,
-                harness: None,
-                model: None,
-                playbook: None,
-                platform: None,
-                cluster: None,
-            },
-        )
-        .expect("render");
-
-        assert!(yaml.contains("kind: Pod"));
-        assert!(
-            !yaml.contains("BROKER_MEASURE_CMD"),
-            "no [judge] -> no BROKER_MEASURE_CMD: {yaml}"
-        );
-    }
-
     /// A minimal single-domain loop manifest (openshell backend), shared by the run-session tests.
     fn loop_manifest() -> Manifest {
         toml::from_str(
@@ -3196,11 +2603,6 @@ mod tests {
             backend = "openshell"
             goal = "shrink p95"
             sandbox_image = "registry.example.com/alpha-sandbox:latest"
-            [judge]
-            measure_cmd = "./measure.nu"
-            direction = "lower"
-            [world]
-            apply_cmd = "./apply.sh"
             [deploy]
             deploy_name = "alpha"
             [deploy.buildah]
@@ -3330,9 +2732,6 @@ mod tests {
             backend = "openshell"
             goal = "shrink p95"
             sandbox_image = "registry.example.com/alpha-sandbox:latest"
-            [judge]
-            measure_cmd = "./tools/measure.sh"
-            direction = "lower"
             [deploy]
             deploy_name = "alpha"
             [deploy.buildah]
@@ -3829,9 +3228,6 @@ mod tests {
             backend = "openshell"
             goal = "shrink p95"
             sandbox_image = "registry.example.com/alpha-sandbox:latest"
-            [judge]
-            measure_cmd = "./measure.nu"
-            direction = "lower"
             [deploy]
             deploy_name = "alpha"
         "#,
@@ -3893,30 +3289,6 @@ mod tests {
         assert_notin(docs[0], "loop pod");
         // Only the pod schedules; the RBAC + netpol don't grow an affinity.
         assert!(!docs[1].contains("affinity") && !docs[2].contains("affinity"));
-
-        let turn_yaml = render_turn(
-            &profile,
-            &TurnOpts {
-                kind: TurnKind::Rank,
-                name: "crucible-turn-owner-repo-42-abcd".to_string(),
-                issue: "owner/repo#42".to_string(),
-                goal_text: None,
-                repo_url: "https://github.com/owner/repo.git".to_string(),
-                repo_ref: None,
-                sandbox_image: "registry.example.com/alpha-sandbox:latest".to_string(),
-                max_cost: 5.0,
-                digests: None,
-                tier: None,
-                gaming_refine_rounds: 1,
-                skip_gaming_review: false,
-                authoritative: false,
-                harness: None,
-                model: None,
-                pack_path: None,
-            },
-        )
-        .expect("render turn");
-        assert_notin(&turn_yaml, "turn pod");
     }
 
     /// The private-registry path: a profile naming both authfiles mounts them and points podman and
@@ -3933,9 +3305,6 @@ mod tests {
             backend = "openshell"
             goal = "shrink p95"
             sandbox_image = "registry.internal:5000/alpha-sandbox:latest"
-            [judge]
-            measure_cmd = "./measure.nu"
-            direction = "lower"
             [deploy]
             deploy_name = "alpha"
             [deploy.buildah]
@@ -4013,9 +3382,6 @@ mod tests {
             backend = "command"
             agent_cmd = "./bump.nu"
             goal = "g"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
         "#,
         )
         .expect("manifest parses");
@@ -4026,251 +3392,6 @@ mod tests {
                 "error names the missing block: {err}"
             ),
         }
-    }
-
-    /// A GPU-measured code domain: the manifest's `[measure]` tool contract + the profile's
-    /// `[measure]` substrate project the full BROKER_CODEGEN_* env into the loop pod, so onboarding a
-    /// codegen domain is declarative (no hand-written codegen JSON in the profile). The tools-defaults
-    /// JSON carries the domain's frozen-command contract; the substrate carries the cluster facts.
-    #[test]
-    fn measure_section_projects_broker_codegen_env() {
-        let manifest: Manifest = toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "openshell"
-            goal = "make the kernel faster"
-            sandbox_image = "ghcr.io/neuralmagic/kappa-sandbox:latest"
-            [judge]
-            measure_cmd = "./gate.py"
-            direction = "higher"
-            [deploy]
-            deploy_name = "kappa"
-            [measure]
-            gpus = 2
-            [measure.build]
-            base_image = "ghcr.io/neuralmagic/kappa-base:latest"
-            [measure.benchmark]
-            cmd = "./bench.sh"
-        "#,
-        )
-        .expect("manifest parses");
-
-        let profile: DeployProfile = toml::from_str(
-            r#"
-            [cluster]
-            loop_namespace = "autoresearch"
-            rig_namespace = "rig"
-            service_account = "autoresearch-publisher"
-            supervisor_image = "registry.example.com/openshell-supervisor:latest"
-            [image]
-            loop = "registry.example.com/crucible-loop:latest"
-            pull_secret = "quay-pull"
-            [measure]
-            namespace = "crucible-gpu"
-            queue = "crucible-measure"
-            model_pvc = "prewarmed-weights"
-            max_gpus = 8
-        "#,
-        )
-        .expect("profile parses");
-
-        let dir = std::path::Path::new("/opt/crucible/domains/kappa");
-        let input = RenderInput::from_manifest(&manifest, "kappa").expect("render input");
-        let yaml = render(
-            input,
-            dir,
-            "crucible.toml",
-            &profile,
-            &RenderOpts {
-                iterations: 1,
-                max_cost: 0.0,
-                digests: None,
-                pr_repo: None,
-                pack: None,
-                clusters_file: None,
-                harness: None,
-                model: None,
-                playbook: None,
-                platform: None,
-                cluster: None,
-            },
-        )
-        .expect("render");
-
-        // The enable flag + the tools-defaults JSON (the frozen-command contract from the manifest).
-        assert!(yaml.contains("name: BROKER_CODEGEN"), "enable flag: {yaml}");
-        assert!(
-            yaml.contains("name: BROKER_CODEGEN_TOOLS_DEFAULTS"),
-            "tools-defaults JSON present"
-        );
-        assert!(
-            yaml.contains("ghcr.io/neuralmagic/kappa-base:latest"),
-            "build.base_image rides the tools-defaults JSON"
-        );
-        // The substrate facts (cluster-level) from the profile's [measure].
-        assert!(
-            yaml.contains("name: BROKER_CODEGEN_NAMESPACE"),
-            "substrate namespace"
-        );
-        assert!(yaml.contains("value: crucible-gpu"), "namespace value");
-        assert!(
-            yaml.contains("name: BROKER_CODEGEN_QUEUE"),
-            "substrate queue"
-        );
-        assert!(
-            yaml.contains("name: BROKER_CODEGEN_MODEL_PVC"),
-            "substrate model PVC"
-        );
-        assert!(
-            yaml.contains("name: BROKER_CODEGEN_MAX_GPUS"),
-            "substrate GPU ceiling"
-        );
-        // Never mount the workspace PVC at measure time (a measurement is a function of the digest alone).
-        assert!(
-            !yaml.contains("BROKER_CODEGEN_WORKSPACE_PVC"),
-            "the workspace PVC is deliberately never projected"
-        );
-        // No [measure].cluster: no spoke mount, env, or hostAliases.
-        assert!(!yaml.contains("BROKER_CODEGEN_KUBECONFIG"));
-        assert!(!yaml.contains("spoke-kubeconfig"));
-        assert!(!yaml.contains("hostAliases"));
-    }
-
-    fn spoke_manifest() -> Manifest {
-        toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "openshell"
-            goal = "make the kernel faster"
-            sandbox_image = "ghcr.io/neuralmagic/kappa-sandbox:latest"
-            [judge]
-            measure_cmd = "./gate.py"
-            direction = "higher"
-            [deploy]
-            deploy_name = "kappa"
-            [measure]
-            gpus = 2
-            [measure.build]
-            base_image = "ghcr.io/neuralmagic/kappa-base:latest"
-            [measure.benchmark]
-            cmd = "./bench.sh"
-        "#,
-        )
-        .expect("manifest parses")
-    }
-
-    const SPOKE_PROFILE_BASE: &str = r#"
-        [cluster]
-        loop_namespace = "autoresearch"
-        rig_namespace = "rig"
-        service_account = "autoresearch-publisher"
-        supervisor_image = "registry.example.com/openshell-supervisor:latest"
-        [image]
-        loop = "registry.example.com/crucible-loop:latest"
-        pull_secret = "quay-pull"
-        [measure]
-        namespace = "crucible-gpu"
-        queue = "crucible-measure"
-        cluster = "gpu-east"
-    "#;
-
-    /// A `[measure].cluster` spoke projects the kubeconfig Secret mount, the spoke env
-    /// (BROKER_CODEGEN_KUBECONFIG/CLUSTER/CLUSTER_TIER/PROXY_URL), and the entry's
-    /// `host_aliases` as pod-spec hostAliases on the loop pod.
-    #[test]
-    fn measure_cluster_projects_spoke_mount_env_and_host_aliases() {
-        let profile: DeployProfile = toml::from_str(&format!(
-            r#"{SPOKE_PROFILE_BASE}
-            [clusters.gpu-east]
-            kubeconfig_secret = "spoke-gpu-east-kubeconfig"
-            proxy_url = "http://10.0.0.9:3128"
-            host_aliases = {{ "api.spoke.example" = "10.0.0.1" }}
-        "#
-        ))
-        .expect("profile parses");
-
-        let manifest = spoke_manifest();
-        let input = RenderInput::from_manifest(&manifest, "kappa").expect("render input");
-        let yaml = render(
-            input,
-            std::path::Path::new("/opt/crucible/domains/kappa"),
-            "crucible.toml",
-            &profile,
-            &RenderOpts {
-                iterations: 1,
-                max_cost: 0.0,
-                digests: None,
-                pr_repo: None,
-                pack: None,
-                clusters_file: None,
-                harness: None,
-                model: None,
-                playbook: None,
-                platform: None,
-                cluster: None,
-            },
-        )
-        .expect("render");
-
-        assert!(yaml.contains("name: BROKER_CODEGEN_CLUSTER"), "{yaml}");
-        assert!(yaml.contains("value: gpu-east"));
-        assert!(yaml.contains("name: BROKER_CODEGEN_KUBECONFIG"));
-        assert!(yaml.contains("value: /etc/crucible/spoke/kubeconfig"));
-        assert!(yaml.contains("name: BROKER_CODEGEN_CLUSTER_TIER"));
-        assert!(yaml.contains("value: proxy"), "proxy_url wins the tier");
-        assert!(yaml.contains("name: BROKER_CODEGEN_PROXY_URL"));
-        assert!(yaml.contains("value: http://10.0.0.9:3128"));
-        assert!(yaml.contains("secretName: spoke-gpu-east-kubeconfig"));
-        assert!(yaml.contains("mountPath: /etc/crucible/spoke"));
-        assert!(yaml.contains("hostAliases"));
-        assert!(yaml.contains("ip: 10.0.0.1"));
-        assert!(yaml.contains("- api.spoke.example"));
-    }
-
-    /// A bastioned spoke is schema-accepted but refused at render until the tunnel exists.
-    #[test]
-    fn bastioned_spoke_is_refused_at_render() {
-        let profile: DeployProfile = toml::from_str(&format!(
-            r#"{SPOKE_PROFILE_BASE}
-            [clusters.gpu-east]
-            kubeconfig_secret = "spoke-gpu-east-kubeconfig"
-            [clusters.gpu-east.bastion]
-            host = "jump.example"
-            user = "crucible"
-            key_secret = "bastion-key"
-        "#
-        ))
-        .expect("profile parses");
-
-        let manifest = spoke_manifest();
-        let input = RenderInput::from_manifest(&manifest, "kappa").expect("render input");
-        let err = match render(
-            input,
-            std::path::Path::new("/opt/crucible/domains/kappa"),
-            "crucible.toml",
-            &profile,
-            &RenderOpts {
-                iterations: 1,
-                max_cost: 0.0,
-                digests: None,
-                pr_repo: None,
-                pack: None,
-                clusters_file: None,
-                harness: None,
-                model: None,
-                playbook: None,
-                platform: None,
-                cluster: None,
-            },
-        ) {
-            Err(e) => e,
-            Ok(_) => panic!("a bastioned spoke must refuse to render"),
-        };
-        assert!(err.to_string().contains("not implemented"), "{err:#}");
     }
 
     /// A domain WITHOUT `[measure]` (the common config-tuning / live-deployment case) emits NO BROKER_CODEGEN_*
@@ -4537,9 +3658,6 @@ mod tests {
             backend = "openshell"
             goal = "shrink p95"
             sandbox_image = "registry.example.com/alpha-sandbox:latest"
-            [judge]
-            measure_cmd = "./measure.nu"
-            direction = "lower"
             [deploy]
             deploy_name = "alpha"
         "#,
@@ -5297,110 +4415,6 @@ mod tests {
             .collect()
     }
 
-    fn env_value(env: &[core::EnvVar], name: &str) -> Option<String> {
-        env.iter().find(|e| e.name == name)?.value.clone()
-    }
-
-    fn downward_field(env: &[core::EnvVar], name: &str) -> Option<String> {
-        env.iter()
-            .find(|e| e.name == name)?
-            .value_from
-            .as_ref()?
-            .field_ref
-            .as_ref()
-            .map(|f| f.field_path.clone())
-    }
-
-    #[test]
-    fn a_turn_pod_is_granted_exactly_the_secret_access_its_gateway_publishes_with() {
-        let profile = k8s_profile("");
-        let rbac_yaml = render_k8s(&profile);
-        let turn_name = "crucible-turn-owner-repo-42-abcd";
-        let mut opts = TurnOpts::new(
-            TurnKind::Scope,
-            turn_name,
-            "owner/repo#42",
-            "https://github.com/owner/repo.git",
-            "registry.example.com/alpha-sandbox:latest",
-        );
-        opts.max_cost = 1.0;
-        let turn: core::Pod =
-            serde_norway::from_str(&render_turn(&profile, &opts).expect("render turn"))
-                .expect("turn Pod parses");
-        let spec = turn.spec.as_ref().expect("turn spec");
-        let env = spec
-            .containers
-            .iter()
-            .find(|c| c.name == "turn")
-            .and_then(|c| c.env.clone())
-            .expect("turn env");
-
-        assert_eq!(
-            downward_field(&env, crucible_contract::ENV_POD_NAME).as_deref(),
-            Some("metadata.name"),
-            "without its pod name the gateway falls back to the shared, applied Secret"
-        );
-        assert_eq!(
-            downward_field(&env, "CRUCIBLE_POD_UID").as_deref(),
-            Some("metadata.uid")
-        );
-        let published =
-            ClientTlsSecret::for_pod(turn_name.to_string(), "uid".to_string(), "000000000001");
-        assert_eq!(published.verb(), PublishVerb::Create);
-        let publish_ns = env_value(&env, "CRUCIBLE_SANDBOX_NAMESPACE").expect("sandbox namespace");
-
-        let roles = rendered_roles(&rbac_yaml);
-        let sandbox_role = roles
-            .iter()
-            .find(|r| r.metadata.name.as_deref() == Some("autoresearch-publisher-sandbox"))
-            .expect("sandbox Role");
-        assert_eq!(
-            sandbox_role.metadata.namespace.as_deref(),
-            Some(publish_ns.as_str())
-        );
-        let rules = sandbox_role.rules.clone().unwrap_or_default();
-        let mut verbs = secret_verbs_granted(&rules);
-        verbs.sort();
-        assert_eq!(
-            verbs,
-            vec!["create".to_string(), "delete".to_string()],
-            "a fresh per-boot Secret needs only create; no get or patch: {rbac_yaml}"
-        );
-        assert!(
-            rules
-                .iter()
-                .filter(|r| r.resources.iter().flatten().any(|res| res == "secrets"))
-                .all(|r| r.resource_names.is_none()),
-            "the per-boot name can't be pinned, and create can't be name-scoped anyway"
-        );
-
-        let binding: rbac::RoleBinding = serde_norway::from_str(
-            docs_of_kind(&rbac_yaml, "RoleBinding")
-                .find(|d| d.contains("name: autoresearch-publisher-sandbox\n"))
-                .expect("sandbox RoleBinding"),
-        )
-        .expect("RoleBinding parses");
-        assert_eq!(binding.role_ref.name, "autoresearch-publisher-sandbox");
-        let subjects = binding.subjects.expect("subjects");
-        assert_eq!(subjects.len(), 1);
-        assert_eq!(
-            Some(subjects[0].name.as_str()),
-            spec.service_account_name.as_deref(),
-            "the grant must bind the account the turn pod runs as"
-        );
-        assert_eq!(subjects[0].namespace.as_deref(), Some(publish_ns.as_str()));
-
-        let cluster_roles: Vec<rbac::ClusterRole> = docs_of_kind(&rbac_yaml, "ClusterRole")
-            .map(|d| serde_norway::from_str(d).expect("ClusterRole parses"))
-            .collect();
-        for cr in &cluster_roles {
-            assert!(
-                secret_verbs_granted(&cr.rules.clone().unwrap_or_default()).is_empty(),
-                "no cluster-wide Secret access: {rbac_yaml}"
-            );
-        }
-    }
-
     /// Every `(apiGroup, resource, resourceNames) -> verbs` grant in one rendered RBAC doc.
     fn rbac_grants(
         rules: &[rbac::PolicyRule],
@@ -5495,8 +4509,8 @@ mod tests {
     }
 
     /// The NetworkPolicy under kubernetes allows ingress from sandbox pods (the openshell
-    /// managed-by label) on the gateway port (17670), broker port (8849), OTLP collector port
-    /// (17671), and each `[mcp]` server's port.
+    /// managed-by label) on the gateway port (17670), OTLP collector port (17671), and each
+    /// `[mcp]` server's port.
     #[test]
     fn kubernetes_netpol_allows_sandbox_ingress_on_the_engines_ports() {
         let profile = k8s_profile("");
@@ -5528,10 +4542,6 @@ mod tests {
         assert!(
             netpol.contains("port: 17670"),
             "gateway port in netpol: {netpol}"
-        );
-        assert!(
-            netpol.contains("port: 8849"),
-            "broker port in netpol: {netpol}"
         );
         assert!(
             netpol.contains("port: 17671"),
@@ -6250,17 +5260,6 @@ mod tests {
             !env_line.contains("quay-authfile"),
             "the Opaque authfile must never be used as an imagePullSecret: {env_line}"
         );
-    }
-
-    /// The netpol's broker port comes from `[agent.broker].bind`, not a second constant. A domain that
-    /// moves its broker must not silently lose the ingress rule that lets the sandbox reach it.
-    #[test]
-    fn kubernetes_netpol_broker_port_follows_the_manifest_bind() {
-        assert_eq!(broker_ingress_port("0.0.0.0:8849"), 8849);
-        assert_eq!(broker_ingress_port("0.0.0.0:9999"), 9999);
-        // A bind the engine cannot parse falls back to the default, never to 0 (which would render a
-        // policy that drops every broker call).
-        assert_eq!(broker_ingress_port("garbage"), 8849);
     }
 
     /// A judge-free playbook pack, the shape the packs in `examples/` actually take: no `[deploy]`

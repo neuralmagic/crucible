@@ -505,18 +505,10 @@ async fn issue_task(
             "the subject token is not a pod token".into(),
         ));
     }
-    let run_id = match crate::runs::pod_token::verify(&state.pool, &req.subject_token).await {
-        Ok(crate::runs::pod_token::Grant {
-            subject: crate::runs::pod_token::Subject::Run(run_id),
-            ..
-        }) => run_id,
-        Ok(_) => {
-            return Err(OAuthError::InvalidGrant(
-                "a turn's pod token gets no task tokens".into(),
-            ));
-        }
-        Err(e) => return Err(OAuthError::InvalidGrant(e.to_string())),
-    };
+    let run_id = crate::runs::pod_token::verify(&state.pool, &req.subject_token)
+        .await
+        .map_err(|e| OAuthError::InvalidGrant(e.to_string()))?
+        .run_id;
     let run = bindings::running(&state.pool, &run_id)
         .await
         .map_err(|e| match e {
@@ -934,25 +926,13 @@ mod tests {
             &crate::NewIssue {
                 key: key.to_string(),
                 repo: "owner/repo".to_string(),
-                priority: 0,
-                evidence_url: None,
-                title: None,
-                author: None,
-                body: None,
-                labels: Vec::new(),
-                upstream_updated_at: None,
             },
         )
         .await
         .unwrap();
-        crate::issues::transitions::park_and_purge(
-            &pool,
-            key,
-            "stuck",
-            crate::model::ParkedBy::Human,
-        )
-        .await
-        .unwrap();
+        crate::issues::transitions::force_park(&pool, key, "stuck", crate::model::ParkedBy::Human)
+            .await
+            .unwrap();
         let store = Arc::new(crate::daemon::overrides::OverrideStore::new(
             db.pool().clone(),
         ));
@@ -961,7 +941,6 @@ mod tests {
                 key: IssueKey(key.into()),
                 kind: OverrideKind::Unpark,
                 reason: None,
-                priority: None,
                 actor: Some("Bob".into()),
             })
             .await
@@ -987,13 +966,11 @@ mod tests {
             &pool,
             &crate::NewRun {
                 run_id: "run-again".into(),
-                scope: None,
                 issue: Some(key.into()),
                 identity_digest: None,
                 status: "running".into(),
                 pod: Some("crucible-run-again".into()),
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )
@@ -1386,14 +1363,9 @@ mod tests {
     async fn run_with_pod_token(pool: &PgPool) -> String {
         running_run(pool, POD, "run-1", Some("user:alice")).await;
         declare_task_servers(pool, &["kueue"]).await;
-        crate::runs::pod_token::mint(
-            pool,
-            &crate::runs::pod_token::Subject::Run("run-1".into()),
-            None,
-            HOUR,
-        )
-        .await
-        .unwrap()
+        crate::runs::pod_token::mint(pool, "run-1", None, HOUR)
+            .await
+            .unwrap()
     }
 
     fn task_form(pod_token: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1484,14 +1456,6 @@ mod tests {
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn a_task_token_request_is_refused_by_its_oauth_error_code(pool: PgPool) {
         let pod_token = run_with_pod_token(&pool).await;
-        let turn = crate::runs::pod_token::mint(
-            &pool,
-            &crate::runs::pod_token::Subject::Turn("crucible-turn-1".into()),
-            None,
-            HOUR,
-        )
-        .await
-        .unwrap();
         let h = harness(pool.clone()).await;
         let forged = format!("{}x", pod_token);
         let long = "a".repeat(crucible_contract::task_servers::MAX_TASK_NAME_BYTES + 1);
@@ -1531,7 +1495,6 @@ mod tests {
                 task_form(&forged, &[]),
                 "invalid_grant",
             ),
-            ("a turn's pod token", task_form(&turn, &[]), "invalid_grant"),
             (
                 "no audience",
                 task_form(&pod_token, &[("audience", "")]),
@@ -1571,14 +1534,9 @@ mod tests {
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn a_task_token_is_issued_only_for_a_server_the_runs_pack_declared(pool: PgPool) {
         running_run(&pool, POD, "run-1", Some("user:alice")).await;
-        let pod_token = crate::runs::pod_token::mint(
-            &pool,
-            &crate::runs::pod_token::Subject::Run("run-1".into()),
-            None,
-            HOUR,
-        )
-        .await
-        .unwrap();
+        let pod_token = crate::runs::pod_token::mint(&pool, "run-1", None, HOUR)
+            .await
+            .unwrap();
         let h = harness(pool.clone()).await;
         let refused = |body: &Value| body["error"].as_str().map(str::to_string);
 
@@ -1626,12 +1584,9 @@ mod tests {
             "a collected run"
         );
         set_pod_state(&pool, POD, WorkPodState::Running).await;
-        crate::runs::pod_token::revoke(
-            &pool,
-            &crate::runs::pod_token::Subject::Run("run-1".into()),
-        )
-        .await
-        .unwrap();
+        crate::runs::pod_token::revoke(&pool, "run-1")
+            .await
+            .unwrap();
         let (status, _, body) = post(&h.app, &task_form(&pod_token, &[])).await;
         assert_eq!(
             (status, body["error"].as_str()),

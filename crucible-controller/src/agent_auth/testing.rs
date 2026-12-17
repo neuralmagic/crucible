@@ -215,13 +215,11 @@ pub async fn running_run(
         pool,
         &crate::NewRun {
             run_id: run_id.to_string(),
-            scope: None,
             issue: None,
             identity_digest: None,
             status: "running".to_string(),
             pod: Some(pod.to_string()),
             session_uri: None,
-            best_score: None,
             cost_usd: None,
         },
     )

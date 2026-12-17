@@ -20,6 +20,7 @@ pub mod grpc;
 pub mod kueue_tunnel;
 pub mod placement;
 pub mod policy;
+pub mod workspace;
 
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;

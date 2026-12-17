@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use starlark_syntax::codemap::CodeMap;
 use starlark_syntax::codemap::FileSpan;
 use starlark_syntax::syntax::AstModule;
-use starlark_syntax::syntax::ast::{ArgumentP, AssignTarget, AstLiteral, AstNoPayload, Expr, Stmt};
+use starlark_syntax::syntax::ast::{ArgumentP, AssignTarget, AstNoPayload, Expr, Stmt};
 use starlark_syntax::syntax::module::AstModuleFields;
 use starlark_syntax::syntax::uniplate::Visit;
 
@@ -19,7 +19,7 @@ use crate::plan::ir::error::PlanError;
 use crate::plan::starlark::error::CompileError;
 use crate::plan::starlark::namespaces;
 use crate::plan::starlark::state::{CompileState, dsl_functions};
-use crate::plan::workflow::{WorkflowError, WorkflowType};
+use crate::plan::workflow::WorkflowError;
 
 /// One call's named arguments, and where each was written.
 #[derive(Debug)]
@@ -33,7 +33,6 @@ struct CallArgs {
 pub(crate) struct Idents {
     callees: BTreeSet<String>,
     bindings: BTreeSet<String>,
-    lane: WorkflowType,
     edition: crate::manifest::edition::Edition,
     /// The evaluator knows only the call site, so an unknown-kwarg error can point at the whole
     /// call and nothing narrower. A multi-line `agent(...)` then underlines fourteen lines to
@@ -42,13 +41,8 @@ pub(crate) struct Idents {
     helpers: BTreeMap<String, &'static str>,
 }
 
-pub(crate) fn scan(
-    module: &AstModule,
-    lane: WorkflowType,
-    edition: crate::manifest::edition::Edition,
-) -> Idents {
+pub(crate) fn scan(module: &AstModule, edition: crate::manifest::edition::Edition) -> Idents {
     let mut idents = Idents {
-        lane,
         edition,
         ..Idents::default()
     };
@@ -72,43 +66,6 @@ pub(crate) fn scan(
         &mut idents,
     );
     idents
-}
-
-/// The lane declared by `workflow(type = ...)` or a `workflow` namespace constructor.
-/// The lane decides which constructors exist, so it has to be known before the globals are built.
-/// An unreadable or absent declaration yields the default and the evaluator reports the real
-/// error, which keeps this pre-pass out of the business of diagnosing anything.
-pub fn declared_lane(module: &AstModule) -> WorkflowType {
-    let mut lane = WorkflowType::default();
-    find_lane(Visit::Stmt(module.statement()), &mut lane);
-    lane
-}
-
-fn find_lane<'a>(node: Visit<'a, AstNoPayload>, lane: &mut WorkflowType) {
-    if let Visit::Expr(expression) = &node
-        && let Expr::Call(function, arguments) = &expression.node
-        && let Some(name) = namespaces::callee(&function.node)
-        && namespaces::canonical(&name) == "workflow"
-    {
-        if let Some(declared) = namespaces::ALIASES
-            .iter()
-            .find(|alias| alias.name == name)
-            .and_then(|alias| alias.target.workflow_type())
-        {
-            *lane = declared;
-            return;
-        }
-        for argument in arguments.args.iter() {
-            if let ArgumentP::Named(key, value) = &argument.node
-                && key.node == "type"
-                && let Expr::Literal(AstLiteral::String(declared)) = &value.node
-                && let Some(declared) = WorkflowType::parse(&declared.node)
-            {
-                *lane = declared;
-            }
-        }
-    }
-    node.visit_children(|child| find_lane(child, lane));
 }
 
 fn walk<'a>(node: Visit<'a, AstNoPayload>, codemap: &CodeMap, idents: &mut Idents) {
@@ -333,23 +290,19 @@ impl Idents {
         }
         if self.callees.contains(name) {
             if self.edition == crate::manifest::edition::Edition::Three
-                && let Some(replacement) = namespaces::modern_name(name, self.lane)
+                && let Some(replacement) = namespaces::modern_name(name)
             {
                 return CompileError::EditionSyntax {
                     syntax: name.to_owned(),
                     replacement: replacement.to_owned(),
                 };
             }
-            let lane = if self.edition == crate::manifest::edition::Edition::Three {
-                namespaces::ALIASES
-                    .iter()
-                    .filter(|alias| alias.lane.includes(self.lane))
-                    .map(|alias| alias.name)
-                    .collect()
+            let known = if self.edition == crate::manifest::edition::Edition::Three {
+                namespaces::ALIASES.iter().map(|alias| alias.name).collect()
             } else {
-                dsl_functions(self.lane)
+                dsl_functions()
             };
-            let reachable = lane
+            let reachable = known
                 .iter()
                 .copied()
                 .chain(self.bindings.iter().map(String::as_str));
@@ -423,7 +376,7 @@ mod tests {
     fn a_live_scope_error_still_yields_the_undefined_name() {
         let source = "candidate = 1\nmissing_name\n";
         let ast = AstModule::parse("workflow.star", source.to_owned(), &Dialect::Standard).unwrap();
-        let idents = scan(&ast, WorkflowType::default(), Default::default());
+        let idents = scan(&ast, Default::default());
         let globals: Globals = GlobalsBuilder::standard().build();
         let error = Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
@@ -445,7 +398,7 @@ mod tests {
     fn callees_are_told_apart_from_variables() {
         let source = "a = agnt(name = \"a\")\nworkflow([candidat])\n";
         let ast = AstModule::parse("workflow.star", source.to_owned(), &Dialect::Standard).unwrap();
-        let idents = scan(&ast, WorkflowType::default(), Default::default());
+        let idents = scan(&ast, Default::default());
         assert!(matches!(
             idents.undefined("agnt"),
             CompileError::UnknownFunction { .. }

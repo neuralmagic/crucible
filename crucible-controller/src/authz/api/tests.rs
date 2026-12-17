@@ -1674,76 +1674,6 @@ async fn only_a_platform_administrator_in_a_browser_may_start_viewing_as(pool: P
     assert_eq!(status, StatusCode::NO_CONTENT, "stopping is anyone's");
 }
 
-/// The autoresearch lane is whatever the active policy grants: the shipped set gives it to platform
-/// administrators and operators, a rule over a group tag gives it to that group's members, and
-/// every other signed-in caller gets no such route and no entitlement.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crate::MIGRATOR")]
-async fn the_autoresearch_lane_is_granted_by_policy_and_hidden_from_everyone_else(pool: PgPool) {
-    let app = app_with_roles(pool.clone(), &["root"], &["op"]);
-    seed_admin(&pool, "root").await;
-    let signed_in = |path: &str, who: &str, groups: &[&str]| {
-        let mut req = as_user("GET", path, Some(who), groups, None);
-        req.extensions_mut()
-            .insert(crate::identity::auth::AuthPath::Session);
-        req
-    };
-    let entitled = |who: &'static str, groups: &'static [&'static str]| {
-        let app = app.clone();
-        async move {
-            let (status, whoami) = call(&app, signed_in("/api/whoami", who, groups)).await;
-            assert_eq!(status, StatusCode::OK);
-            let (issues, _) = call(&app, signed_in("/api/issues", who, groups)).await;
-            (whoami["entitlements"].clone(), issues)
-        }
-    };
-    let granted = (json!(["autoresearch"]), StatusCode::OK);
-    let hidden = (json!([]), StatusCode::NOT_FOUND);
-
-    assert_eq!(entitled("root", &[]).await, granted);
-    assert_eq!(entitled("op", &[]).await, granted);
-    assert_eq!(entitled("bob", &["/groups/mlr"]).await, hidden);
-    let (_, open) = call(&app, as_user("GET", "/api/whoami", None, &[], None)).await;
-    assert_eq!(
-        open["entitlements"],
-        json!(["autoresearch"]),
-        "a controller with its guard off hides nothing from its loopback caller"
-    );
-
-    let text = format!(
-        "{}\n@id(\"mlr-autoresearch\")\npermit(principal, action == Action::\"autoresearch:access\", resource)\nwhen {{ principal.hasTag(\"group:/groups/mlr\") }};\n",
-        crate::authz::policy::DEFAULT_POLICY
-    );
-    let (status, body) = call(
-        &app,
-        as_user(
-            "POST",
-            "/api/authz/policy-sets",
-            Some("root"),
-            &[],
-            Some(json!({ "text": text })),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let digest = body["digest"].as_str().expect("digest").to_string();
-    let (status, body) = call(
-        &app,
-        as_user(
-            "POST",
-            &format!("/api/authz/policy-sets/{digest}/activate"),
-            Some("root"),
-            &[],
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    assert_eq!(entitled("bob", &["/groups/mlr"]).await, granted);
-    assert_eq!(entitled("zed", &["/groups/other"]).await, hidden);
-}
-
 /// Explain decides for a signed-in user from their stamped groups under the active set, names the
 /// rules that decided, and is answered only to a platform administrator.
 #[sqlx::test(migrator = "crate::MIGRATOR")]
@@ -1754,7 +1684,7 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
     let explain = |who: &str, login: &str| {
         as_user(
             "GET",
-            &format!("/api/authz/explain?login={login}&action=autoresearch:access"),
+            &format!("/api/authz/explain?login={login}&action=policy_set:activate"),
             Some(who),
             &[],
             None,
@@ -1764,8 +1694,8 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
     let (status, body) = call(&app, explain("root", "Bob")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["login"], "bob");
-    assert_eq!(body["action"], "autoresearch:access");
-    assert_eq!(body["resource"], "autoresearch");
+    assert_eq!(body["action"], "policy_set:activate");
+    assert_eq!(body["resource"], "policy_set");
     assert_eq!(body["owner"], "team:platform-administrators");
     assert_eq!(body["allowed"], false);
     assert_eq!(body["rules"], json!([]));
@@ -1775,7 +1705,7 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
     let default_digest = body["policy"].as_str().expect("policy").to_string();
 
     let text = format!(
-        "{}\n@id(\"mlr-autoresearch\")\npermit(principal, action == Action::\"autoresearch:access\", resource)\nwhen {{ principal.hasTag(\"group:/groups/mlr\") }};\n",
+        "{}\n@id(\"mlr-activate\")\npermit(principal, action == Action::\"policy_set:activate\", resource)\nwhen {{ principal.hasTag(\"group:/groups/mlr\") }};\n",
         crate::authz::policy::DEFAULT_POLICY
     );
     let (status, body) = call(
@@ -1812,7 +1742,7 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
     let (status, body) = call(&app, explain("root", "bob")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["allowed"], true);
-    assert_eq!(body["rules"], json!(["mlr-autoresearch"]));
+    assert_eq!(body["rules"], json!(["mlr-activate"]));
     assert_eq!(body["policy"], digest.as_str());
 
     for refused in ["op", "bob", "zed"] {
@@ -1825,7 +1755,7 @@ async fn explain_names_the_deciding_rules_for_a_signed_in_user_under_the_active_
         &app,
         as_user(
             "GET",
-            "/api/authz/explain?login=bob&action=autoresearch:fly",
+            "/api/authz/explain?login=bob&action=policy_set:fly",
             Some("root"),
             &[],
             None,
@@ -1841,59 +1771,6 @@ fn acting_as(mut req: HttpRequest<Body>, principal: &str) -> HttpRequest<Body> {
         principal.parse().expect("header value"),
     );
     req
-}
-
-/// Acting as a team answers whoami for the team: its entitlements and role, never the caller's,
-/// while `user` and `teams` still describe the caller so the switcher can offer every team.
-#[cfg(feature = "autoresearch")]
-#[sqlx::test(migrator = "crate::MIGRATOR")]
-async fn acting_as_a_team_answers_for_the_team_and_keeps_the_caller_as_actor(pool: PgPool) {
-    let app = app_with_roles(pool.clone(), &["root"], &[]);
-    seed_admin(&pool, "root").await;
-    let (status, body) = create(&app, "root", "llm-d", None).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-
-    let (_, own) = call(&app, as_user("GET", "/api/whoami", Some("root"), &[], None)).await;
-    assert_eq!(own["role"], "admin");
-    assert_eq!(own["entitlements"], json!(["autoresearch"]));
-    assert_eq!(own["acting_as"], Value::Null);
-
-    let whoami = as_user("GET", "/api/whoami", Some("root"), &[], None);
-    let (status, team) = call(&app, acting_as(whoami, "team:llm-d")).await;
-    assert_eq!(status, StatusCode::OK, "{team}");
-    assert_eq!(team["acting_as"], "llm-d");
-    assert_eq!(team["user"], "root");
-    assert_eq!(team["role"], "viewer");
-    assert_eq!(team["admin"], false);
-    assert_eq!(team["entitlements"], json!([]));
-    let mut teams: Vec<&str> = team["teams"]
-        .as_array()
-        .expect("teams")
-        .iter()
-        .map(|t| t["team"].as_str().expect("team"))
-        .collect();
-    teams.sort_unstable();
-    assert_eq!(teams, ["llm-d", PLATFORM_ADMINISTRATORS]);
-
-    let issues = as_user("GET", "/api/issues", Some("root"), &[], None);
-    let (status, _) = call(&app, acting_as(issues, "team:llm-d")).await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "the team holds no autoresearch lane"
-    );
-
-    let whoami = as_user("GET", "/api/whoami", Some("root"), &[], None);
-    let (_, admins) = call(
-        &app,
-        acting_as(whoami, &format!("team:{PLATFORM_ADMINISTRATORS}")),
-    )
-    .await;
-    assert_eq!(
-        admins["role"], "operator",
-        "an owner acts as the team at maintainer, which is not platform administration"
-    );
-    assert_eq!(admins["admin"], false);
 }
 
 /// Only a team the caller holds may be acted as. Anything else is refused outright rather than

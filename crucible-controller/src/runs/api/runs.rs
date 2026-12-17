@@ -2,11 +2,11 @@ use crate::api::dto::*;
 use crate::api::state::*;
 use crate::model::SortDir;
 use crate::runs::model::TaskName;
-use crate::runs::model::{RunKindFilter, RunQuery, RunRow, RunSort};
-use crate::wire_enum::{parse_opt, parse_or_default};
+use crate::runs::model::{RunQuery, RunRow, RunSort};
+use crate::wire_enum::parse_or_default;
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, header};
+use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -26,23 +26,15 @@ pub struct RunRowDto {
     pub issue_key: Option<String>,
     pub repo: Option<String>,
     pub status: String,
-    pub best_score: Option<f64>,
     pub cost_usd: Option<f64>,
-    /// The kept-candidate PR url for this run, or null when the run kept no PR — the runs
-    /// leaderboard renders it as an out-link to the opened draft.
-    pub pr_url: Option<String>,
     /// When the run was recorded, RFC3339 UTC.
     pub created: String,
-    /// Every measured candidate score in iteration order. Empty when the run has measured nothing
-    /// yet. The first element is the run's baseline, so the list page charts a run without a
-    /// per-run request.
-    pub score_series: Vec<f64>,
     /// Task attempts that ended `transport`: lost to infrastructure, not to a verdict.
     pub transport_losses: i64,
 }
 
-impl RunRowDto {
-    pub(crate) fn from_parts(r: RunRow, score_series: Vec<f64>) -> Self {
+impl From<RunRow> for RunRowDto {
+    fn from(r: RunRow) -> Self {
         RunRowDto {
             transport_losses: r.transport_losses,
             run_id: r.run_id,
@@ -50,11 +42,8 @@ impl RunRowDto {
             issue_key: r.issue_key,
             repo: r.repo,
             status: r.status,
-            best_score: r.best_score,
             cost_usd: r.cost_usd,
-            pr_url: r.pr_url,
             created: r.created_at,
-            score_series,
         }
     }
 }
@@ -63,7 +52,6 @@ impl RunRowDto {
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct RunsQuery {
     status: Option<String>,
-    kind: Option<String>,
     repo: Option<String>,
     dispatch_target: Option<String>,
     sort: Option<String>,
@@ -85,10 +73,8 @@ impl RunsQuery {
             .unwrap_or(RUNS_LIST_DEFAULT)
             .clamp(0, RUNS_LIST_MAX);
         let offset = self.offset.unwrap_or(0).max(0);
-        let kind = parse_opt::<RunKindFilter>(self.kind.as_deref())?;
         Ok(RunQuery {
             status: self.status.filter(|s| !s.is_empty()),
-            kind,
             repo: self.repo.filter(|r| !r.is_empty()),
             dispatch_target: self.dispatch_target.filter(|t| !t.is_empty()),
             sort,
@@ -106,7 +92,7 @@ impl RunsQuery {
         ("run_id" = String, Path, description = "Run identifier")
     ),
     responses(
-        (status = 200, description = "Run metadata and candidates", body = RunDetail),
+        (status = 200, description = "Run metadata", body = RunDetail),
         (status = 404, description = "Run not found", body = ErrorBody)
     )
 )]
@@ -114,10 +100,9 @@ pub(crate) async fn get_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Response> {
-    let (run, (issue_key, repo), candidates, transport_losses, agent_tools) = tokio::try_join!(
+    let (run, (issue_key, repo), transport_losses, agent_tools) = tokio::try_join!(
         crate::runs::store::get_run(state.db.pool(), &run_id),
         crate::runs::store::run_issue_repo(state.db.pool(), &run_id),
-        crate::runs::store::list_candidates_for_run(state.db.pool(), &run_id),
         crate::runs::task_results::count_transport_losses(state.db.pool(), &run_id),
         async {
             match state.agent_tools {
@@ -180,11 +165,7 @@ pub(crate) async fn get_run(
             status: crate::calls::store::status_str(c.status).to_string(),
         })
         .collect();
-    let detail = RunDetail {
-        run,
-        candidates: candidates.into_iter().map(CandidateDto::from).collect(),
-        agent_tools,
-    };
+    let detail = RunDetail { run, agent_tools };
     Ok(Json(detail).into_response())
 }
 
@@ -587,32 +568,8 @@ pub(crate) async fn attach_run(
     crate::runs::rex::tmux_attach_response(&state, &caller, &headers, &run_id, ws).await
 }
 
-/// `GET /api/turns/{pod_name}/live` — a read-only SSE relay of a *running* turn pod's lifecycle +
-/// logs (`crate::runs::turn_live`). Event types: `phase` (pod phase, on connect and change), `progress`
-/// (a `CRUCIBLE_SCOPE_PROGRESS` round-boundary beat, JSON), `log` (a capped raw log line), and a
-/// terminal `end` (turn-not-running / pod-gone / completed: <phase> / timeout / error: …). An
-/// unknown pod name is a 404; a known non-running turn gets an immediate `end{turn-not-running}`.
-#[utoipa::path(
-    get,
-    path = "/api/turns/{pod_name}/live",
-    params(
-        ("pod_name" = String, Path, description = "The turn pod's k8s object name (the work-pod ledger key)")
-    ),
-    responses(
-        (status = 200, description = "SSE stream of live turn events (phase/progress/log/end)", content_type = "text/event-stream"),
-        (status = 404, description = "Turn not found", body = ErrorBody)
-    )
-)]
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn live_turn(
-    State(state): State<ApiState>,
-    Path(pod_name): Path<String>,
-) -> Response {
-    crate::runs::turn_live::live_response(&state, &pod_name).await
-}
-
 /// `GET /api/runs` — the runs leaderboard: filter by `status`/`repo`/`dispatch_target`, sort by
-/// `best_score`/`cost`/`created` (+ `dir`), page with `limit`/`offset`.
+/// `cost`/`created` (+ `dir`), page with `limit`/`offset`.
 #[utoipa::path(
     get,
     path = "/api/runs",
@@ -620,7 +577,7 @@ pub(crate) async fn live_turn(
         ("status" = Option<String>, Query, description = "Filter by run status (finished|incomplete|running|…)"),
         ("repo" = Option<String>, Query, description = "Filter by repository (owner/repo)"),
         ("dispatch_target" = Option<String>, Query, description = "Filter by the exact cluster target recorded on the run"),
-        ("sort" = Option<String>, Query, description = "Sort key (best_score|cost|created); default created"),
+        ("sort" = Option<String>, Query, description = "Sort key (cost|created); default created"),
         ("dir" = Option<String>, Query, description = "Sort direction (asc|desc); default desc"),
         ("limit" = Option<i64>, Query, description = "Max runs to return (default 50, max 500)"),
         ("offset" = Option<i64>, Query, description = "Rows to skip for paging (default 0)"),
@@ -641,53 +598,14 @@ pub(crate) async fn list_runs(
         }
     };
     let rows = crate::runs::store::list_runs_page(state.db.pool(), &query).await?;
-    let run_ids: Vec<String> = rows.iter().map(|r| r.run_id.clone()).collect();
-    let mut series = crate::runs::store::score_series_for_runs(state.db.pool(), &run_ids).await?;
-    let dtos: Vec<RunRowDto> = rows
-        .into_iter()
-        .map(|r| {
-            let s = series.remove(&r.run_id).unwrap_or_default();
-            RunRowDto::from_parts(r, s)
-        })
-        .collect();
-    Ok(Json(dtos).into_response())
-}
-
-/// `GET /api/runs/{run_id}/iterations` — the run's per-candidate rows (iter, lane, kind, score,
-/// decision, pr_url) ordered by iteration/lane index: the data the SSG's per-run decision table and
-/// score curve render from. A 404 for an unknown run.
-#[utoipa::path(
-    get,
-    path = "/api/runs/{run_id}/iterations",
-    params(
-        ("run_id" = String, Path, description = "Run identifier")
-    ),
-    responses(
-        (status = 200, description = "The run's candidates, ordered by iteration/lane", body = Vec<CandidateDto>),
-        (status = 404, description = "Run not found", body = ErrorBody)
-    )
-)]
-pub(crate) async fn get_run_iterations(
-    State(state): State<ApiState>,
-    Path(run_id): Path<String>,
-) -> ApiResult<Response> {
-    if crate::runs::store::get_run(state.db.pool(), &run_id)
-        .await?
-        .is_none()
-    {
-        return Ok(not_found(format!("run not found: {run_id}")));
-    }
-    let candidates =
-        crate::runs::store::list_candidates_for_run_by_iter(state.db.pool(), &run_id).await?;
-    let dtos: Vec<CandidateDto> = candidates.into_iter().map(CandidateDto::from).collect();
+    let dtos: Vec<RunRowDto> = rows.into_iter().map(RunRowDto::from).collect();
     Ok(Json(dtos).into_response())
 }
 
 /// `GET /api/runs/{run_id}/artifacts` — the run's artifact manifest, distinct from the
 /// `/artifacts/{path}` proxy below (axum routes the tail-less literal ahead of the catch-all).
 /// Every listed path is servable via the proxy. A local `session_uri` prefix is walked for real
-/// files with sizes; an `s3://` prefix gets the derived list (the standard names plus
-/// `diffs/iter-<N>.patch` per recorded deep iteration) with null sizes — the controller has no S3
+/// files with sizes; an `s3://` prefix gets the derived list of standard names with null sizes — the controller has no S3
 /// client by design. A run with no session evidence gets an empty manifest, not a 404.
 #[utoipa::path(
     get,
@@ -716,11 +634,7 @@ pub(crate) async fn list_run_artifacts(
             Json(crate::runs::artifacts::ArtifactManifest { entries: vec![] }).into_response(),
         );
     };
-    let candidates = crate::runs::store::list_candidates_for_run(state.db.pool(), &run_id).await?;
-    let mut iters: Vec<i64> = candidates.iter().filter_map(|c| c.iter).collect();
-    iters.sort_unstable();
-    iters.dedup();
-    Ok(Json(crate::runs::artifacts::build_manifest(prefix, &iters).await).into_response())
+    Ok(Json(crate::runs::artifacts::build_manifest(prefix).await).into_response())
 }
 
 /// `GET /api/runs/{run_id}/artifacts/{path}` — the lazy artifact proxy. `path` is one of the
@@ -776,56 +690,6 @@ pub(crate) async fn get_artifact(
         if_none_match,
     )
     .await
-}
-
-/// Build a parquet download response: octet-typed body + an attachment `Content-Disposition`.
-fn parquet_response(bytes: Vec<u8>, filename: &str) -> Response {
-    let mut resp = bytes.into_response();
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/vnd.apache.parquet"),
-    );
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        h.insert(header::CONTENT_DISPOSITION, v);
-    }
-    resp
-}
-
-/// `GET /api/export/runs.parquet` — the runs analytics table, generated on demand from the ledger
-/// (replacing the SSG's `runs.parquet` sidecar so DuckDB reads it off the API).
-#[utoipa::path(
-    get,
-    path = "/api/export/runs.parquet",
-    responses(
-        (status = 200, description = "runs.parquet (Apache Parquet)", content_type = "application/vnd.apache.parquet")
-    )
-)]
-pub(crate) async fn export_runs(State(state): State<ApiState>) -> ApiResult<Response> {
-    let rows = crate::runs::store::export_run_rows(state.db.pool()).await?;
-    let bytes = crate::runs::export::write_run_parquet(&rows)?;
-    if let Some(m) = state.db.metrics() {
-        m.record_export("runs");
-    }
-    Ok(parquet_response(bytes, "runs.parquet"))
-}
-
-/// `GET /api/export/iterations.parquet` — the per-iteration analytics table (replacing the SSG's
-/// `iterations.parquet` sidecar).
-#[utoipa::path(
-    get,
-    path = "/api/export/iterations.parquet",
-    responses(
-        (status = 200, description = "iterations.parquet (Apache Parquet)", content_type = "application/vnd.apache.parquet")
-    )
-)]
-pub(crate) async fn export_iterations(State(state): State<ApiState>) -> ApiResult<Response> {
-    let rows = crate::runs::store::export_iteration_rows(state.db.pool()).await?;
-    let bytes = crate::runs::export::write_iter_parquet(&rows)?;
-    if let Some(m) = state.db.metrics() {
-        m.record_export("iterations");
-    }
-    Ok(parquet_response(bytes, "iterations.parquet"))
 }
 
 #[cfg(test)]

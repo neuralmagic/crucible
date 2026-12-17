@@ -8,7 +8,6 @@ use starlark_syntax::syntax::ast::{
 use starlark_syntax::syntax::uniplate::Visit;
 
 use crate::plan::starlark::namespaces;
-use crate::plan::workflow::WorkflowType;
 
 pub const MAX_HOPS: usize = 16;
 const TASKS: &[&str] = &[
@@ -83,12 +82,9 @@ impl Facts {
         facts
     }
 
-    pub fn method(&self, callee: &str, lane: Option<WorkflowType>) -> Option<Method> {
+    pub fn method(&self, callee: &str) -> Option<Method> {
         let (receiver, method) = callee.rsplit_once('.')?;
         let method = Method::named(method)?;
-        if method == Method::Optional && lane == Some(WorkflowType::Autoresearch) {
-            return None;
-        }
         let mut components = receiver.split('.');
         let name = components.next()?;
         let expression = self.bindings.get(name)?.as_ref()?;
@@ -392,9 +388,9 @@ alias = plain
             "picked.items.each",
             "items.each",
         ] {
-            assert_eq!(facts.method(method, None), Some(Method::Each), "{method}");
+            assert_eq!(facts.method(method), Some(Method::Each), "{method}");
         }
-        assert_eq!(facts.method("alias.optional", None), Some(Method::Optional));
+        assert_eq!(facts.method("alias.optional"), Some(Method::Optional));
         for method in [
             "read.optional",
             "unit.optional",
@@ -403,7 +399,7 @@ alias = plain
             "picked.optional.each",
             "read.missing.each",
         ] {
-            assert_eq!(facts.method(method, None), None, "{method}");
+            assert_eq!(facts.method(method), None, "{method}");
         }
         assert!(migrate::migrate_namespaced(source, Path::new("workflow.star")).is_ok());
     }

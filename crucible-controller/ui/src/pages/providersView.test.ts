@@ -166,7 +166,6 @@ describe('dispatch defaults', () => {
   it('sends a fallback only when one is picked', () => {
     expect(defaultBody(primary)).toEqual({
       scope_kind: 'platform',
-      workload_class: 'autoresearch',
       role: 'agent',
       provider: 'pricetag-glm',
     });
@@ -174,7 +173,6 @@ describe('dispatch defaults', () => {
       defaultBody({ ...primary, fallbackProvider: 'vertex', fallbackModel: ' claude-sonnet-5 ' }),
     ).toEqual({
       scope_kind: 'platform',
-      workload_class: 'autoresearch',
       role: 'agent',
       provider: 'pricetag-glm',
       fallback_provider: 'vertex',
@@ -197,10 +195,7 @@ describe('dispatch defaults', () => {
 
   it('refuses what the server refuses', () => {
     expect(defaultErrors(emptyDefaultForm()).get('provider')).toBe('pick a provider');
-    expect(defaultErrors({ ...primary, role: 'decision' }).get('role')).toBe(
-      'an autoresearch loop runs no route task',
-    );
-    expect(defaultErrors({ ...primary, role: 'decision', workloadClass: 'playbook' }).has('role')).toBe(false);
+    expect(defaultErrors({ ...primary, role: 'decision' }).has('role')).toBe(false);
     expect(defaultErrors({ ...primary, scopeKind: 'domain', scopeRef: 'vllm' }).get('scopeRef')).toBe(
       'a domain is spelled owner/repo',
     );
@@ -219,7 +214,6 @@ describe('dispatch defaults', () => {
     const form = defaultFormOf({
       scope_kind: 'domain',
       scope_ref: 'org/vllm',
-      workload_class: 'playbook',
       role: 'decision',
       provider: 'pricetag-glm',
       model: null,
@@ -229,7 +223,6 @@ describe('dispatch defaults', () => {
     expect(defaultBody(form)).toEqual({
       scope_kind: 'domain',
       scope_ref: 'org/vllm',
-      workload_class: 'playbook',
       role: 'decision',
       provider: 'pricetag-glm',
       fallback_provider: 'vertex',

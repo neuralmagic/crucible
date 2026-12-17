@@ -122,7 +122,7 @@ pub(crate) enum SandboxError {
 }
 
 /// Point a turn at its named sandbox: the profile's image, its endpoints added to the pack's
-/// egress, and every relayed secret, relay file, broker, and MCP server it does not list withheld.
+/// egress, and every relayed secret, relay file, and MCP server it does not list withheld.
 pub(crate) fn enter_sandbox(args: &mut Args, name: &str) -> Result<(), SandboxError> {
     if args.agent_backend != crate::manifest::AgentBackend::Openshell {
         return Err(SandboxError::NotOpenshell {
@@ -144,7 +144,6 @@ pub(crate) fn enter_sandbox(args: &mut Args, name: &str) -> Result<(), SandboxEr
     args.env.retain(|(key, _)| !withheld.contains(key.as_str()));
     args.relay
         .retain(|relay| profile.relays.contains(&relay.dest));
-    args.broker.enabled &= profile.broker;
     args.mcp_scope = profile.mcp;
     args.sandbox_image = Some(profile.image.trim().to_string());
     for endpoint in profile.endpoints {
@@ -190,12 +189,6 @@ pub(crate) fn resolved_agent(
             effort,
             ..
         } => (*harness, model.as_ref(), *effort),
-        // The loop's candidate turn is the only engine op that runs an agent, and it runs on the
-        // run's knobs with none of its own.
-        TaskKind::Engine {
-            op: crate::plan::ir::EngineOp::Propose,
-            ..
-        } => (None, None, None),
         _ => return None,
     };
     let args = agent_knobs(args, knobs.0, knobs.1, knobs.2);
@@ -368,9 +361,6 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
         }
         TaskKind::TopK { .. } => {
             return Attempt::failed(0.0, "reducer task reached the runner".to_string());
-        }
-        TaskKind::Engine { .. } => {
-            return Attempt::failed(0.0, "engine task reached a non-loop runner".to_string());
         }
         TaskKind::Block(_) => {
             return Attempt::failed(0.0, "block task reached the runner".to_string());
@@ -675,69 +665,6 @@ fn report_spend(lane: &Lane<'_>, banked: f64, live: &mut TurnCost, ev: &AgentEve
     }
 }
 
-#[cfg(feature = "autoresearch")]
-/// What the scored loop's candidate turn reports while it runs.
-pub(crate) enum CandidateEvent<'a> {
-    /// The turn is about to start, resuming or starting this session if it has one.
-    Starting(Option<&'a crate::agent::agent_session::SessionTurn>),
-    /// One line of the agent's output, with the event it decoded to, if any.
-    Line(&'a str, RawStream, Option<&'a AgentEvent>),
-}
-
-/// The scored loop's candidate turn for `task`: `prompt`, or `resume_prompt` when the task's
-/// session resumes, run in the shared workspace under `deadline`. The turn edits the
-/// workspace and writes no result file, so a turn whose transport held passes, and one whose
-/// own result says it failed is a measured failure of the candidate.
-#[cfg(feature = "autoresearch")]
-pub(crate) fn candidate_turn(
-    runner: &HarnessRunner,
-    task: &Task,
-    prompt: &str,
-    resume_prompt: &str,
-    deadline: Option<Deadline>,
-    on_event: &mut dyn FnMut(CandidateEvent<'_>),
-) -> Attempt {
-    let session = match crate::agent::agent_session::prepare_named(
-        &runner.paths.state,
-        task.session.as_deref(),
-    ) {
-        Ok(session) => session,
-        Err(note) => return Attempt::transport(TransportCause::Workspace, note),
-    };
-    on_event(CandidateEvent::Starting(session.as_ref()));
-    let cx = TurnCx {
-        args: &runner.dispatch,
-        paths: &runner.paths,
-        name: &task.name.0,
-        deadline,
-        ledgered: task.session.is_some(),
-        lane: None,
-    };
-    let prompt = crate::agent::agent_session::effective_prompt(
-        session.as_ref(),
-        prompt,
-        Some(resume_prompt),
-    );
-    let (cost, stop) = stream_turn(
-        &cx,
-        prompt,
-        session.as_ref(),
-        0.0,
-        &mut |line, stream, ev| on_event(CandidateEvent::Line(line, stream, ev)),
-    );
-    let outcome = match stop {
-        TurnStop::Clean => AttemptOutcome::Pass(serde_json::json!({ "cost_usd": cost })),
-        TurnStop::TimedOut(deadline) => AttemptOutcome::TimedOut(deadline),
-        TurnStop::Transport(failure) => AttemptOutcome::Transport(failure),
-        TurnStop::Reported(failure) => AttemptOutcome::fail(failure.note),
-    };
-    Attempt {
-        outcome,
-        cost_usd: cost,
-        repairs: Vec::new(),
-    }
-}
-
 /// Resume `session` to fix a passing attempt whose output breaks the task's declared emits or
 /// files, for at most `task.repair` turns. Each turn is told what broke, in the masked notes
 /// validation produced, and its result replaces the attempt's; a turn that writes no result
@@ -936,7 +863,6 @@ mod tests {
         ]
         .into();
         args.relay = vec![relay(".jira"), relay(".kube/config")];
-        args.broker.enabled = true;
         args.mcp_scope = vec!["jira".into()];
         args.openshell.endpoints = vec!["github.com:443:full".into()];
         args.sandboxes = [
@@ -946,7 +872,6 @@ mod tests {
                     image: " ghcr.io/acme/sandbox-go@sha256:bb ".into(),
                     secrets: vec!["registry".into()],
                     relays: vec![".kube/config".into()],
-                    broker: true,
                     mcp: vec!["buildit".into()],
                     endpoints: vec![
                         "proxy.golang.org:443:read-only".into(),
@@ -984,7 +909,6 @@ mod tests {
         );
         assert_eq!(env_keys(&args), ["REGISTRY_TOKEN", "CLOUD_ML_REGION"]);
         assert_eq!(relay_dests(&args), [".kube/config"]);
-        assert!(args.broker.enabled);
         assert_eq!(args.mcp_scope, ["buildit"]);
         assert_eq!(
             args.openshell.endpoints,
@@ -994,12 +918,11 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_sandbox_gets_no_secret_relay_or_broker() {
+    fn a_bare_sandbox_gets_no_secret_or_relay() {
         let mut args = sandboxed_args();
         enter_sandbox(&mut args, "bare").unwrap();
         assert_eq!(env_keys(&args), ["CLOUD_ML_REGION"]);
         assert!(relay_dests(&args).is_empty());
-        assert!(!args.broker.enabled);
         assert!(args.mcp_scope.is_empty());
         assert_eq!(args.openshell.endpoints, ["github.com:443:full"]);
     }
@@ -1182,33 +1105,6 @@ mod tests {
             "the harness's own model slot is what it hands the turn"
         );
 
-        let propose = crate::plan::ir::Task {
-            task: TaskKind::Engine {
-                op: crate::plan::ir::EngineOp::Propose,
-                source: None,
-                tiebreak: None,
-            },
-            ..emitting("a", &[])
-        };
-        assert_eq!(
-            resolved_agent(&args, &propose).map(|a| a.model),
-            Some("opus".to_string()),
-            "the loop's candidate turn runs on the run's knobs"
-        );
-        let measure = crate::plan::ir::Task {
-            task: TaskKind::Engine {
-                op: crate::plan::ir::EngineOp::Measure,
-                source: None,
-                tiebreak: None,
-            },
-            ..emitting("a", &[])
-        };
-        assert_eq!(
-            resolved_agent(&args, &measure),
-            None,
-            "measure runs no agent"
-        );
-
         assert_eq!(resolved_agent(&args, &emitting("a", &[])), None);
     }
 
@@ -1312,9 +1208,7 @@ mod tests {
         manifest.resolve_workflow(dir).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
         workflow
-            .admit(&crate::plan::workflow::WorkflowCaps::for_lane(
-                workflow.workflow_type,
-            ))
+            .admit(&crucible::plan::workflow::WorkflowCaps::playbook_engine())
             .unwrap();
         let plan = crate::plan::ir::Plan {
             version: 1,
@@ -2052,9 +1946,6 @@ workflow(type = "playbook", tasks = [prod, cons, serial_stranger, isolated_stran
             agent_cmd = "./bump.sh"
             goal = "raise the value"
             toolbox_dir = "toolbox"
-            [judge]
-            measure_cmd = "cat value.txt"
-            direction = "higher"
             "#,
         )
         .unwrap();
@@ -2216,18 +2107,8 @@ workflow(type = "playbook", tasks = [draft, shape, polish, audit_a, audit_b, rou
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("a playbook workflow");
-        assert_eq!(
-            workflow.workflow_type,
-            crate::plan::workflow::WorkflowType::Playbook
-        );
-        assert!(manifest.is_task(), "a playbook carries no judge");
 
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type)
-                .with_persistent_sessions(),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
 
         let mut settled: Vec<(String, &'static str)> = Vec::new();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
@@ -2364,11 +2245,7 @@ workflow(type = "playbook", tasks = [discover, audit, roundup])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("workflow");
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
         // Three nodes, before anything runs and whatever `discover` finds.
         assert_eq!(plan.plan().tasks.len(), 3);
 
@@ -2440,13 +2317,7 @@ workflow(type = "playbook", tasks = [discover, audit, roundup])
         .unwrap();
         let mut narrow = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         narrow.resolve_workflow(&dir).unwrap();
-        let plan = crate::plan::template::iteration_template(
-            Some(narrow.workflow.as_ref().unwrap()),
-            &crate::plan::workflow::WorkflowCaps::for_lane(
-                crate::plan::workflow::WorkflowType::Playbook,
-            ),
-        )
-        .unwrap();
+        let plan = narrow.workflow.as_ref().unwrap().playbook_plan().unwrap();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
             .unwrap()
             .0;
@@ -2552,11 +2423,7 @@ workflow(type = "playbook", tasks = [discover, audit, tally])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("workflow");
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
 
         let mut rows: Vec<(String, &'static str, String)> = Vec::new();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
@@ -2673,11 +2540,7 @@ workflow(type = "playbook", tasks = [good, bad, after])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
             .unwrap()
             .0;
@@ -3082,9 +2945,6 @@ workflow(type = "playbook", tasks = [analyze, implement, report])
             backend = "command"
             agent_cmd = "./quiet.sh"
             goal = "say nothing"
-            [judge]
-            measure_cmd = "echo 0"
-            direction = "higher"
             "#,
         )
         .unwrap();
@@ -3580,11 +3440,7 @@ workflow(type = "playbook", tasks = [discover, audit, roundup])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("workflow");
-        crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap()
+        workflow.playbook_plan().unwrap()
     }
 
     /// A scratch pack directory with `crucible.toml`, an empty fake-agent script, and the
@@ -4544,11 +4400,7 @@ workflow(type = "playbook", tasks = [echo])
         let mut manifest = crate::manifest::Manifest::load(&manifest_path).unwrap();
         manifest.resolve_workflow_with(&dir, &supplied).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
         let mut runner = crate::cli::setup::prep_plan_runner_with_params(
             &manifest_path,
             None,
@@ -4846,12 +4698,7 @@ workflow(type = "playbook", tasks = [author, repro])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type)
-                .with_persistent_sessions(),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
             .unwrap()
             .0;

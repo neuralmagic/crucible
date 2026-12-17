@@ -28,7 +28,7 @@ import {
   TextField,
 } from './formControls';
 import { PlaybookParamFields } from './PlaybookParamFields';
-import { relativeTime } from './journeyView';
+import { relativeTime } from './time';
 import { PackDispatchNotice } from './PackDispatchNotice';
 import { DispatchTargetField } from './DispatchTargetField';
 import { ProviderModelField } from './ProviderModelField';
@@ -470,7 +470,6 @@ export function PlaybookLaunchPage() {
             />
             <ProviderModelField
               idPrefix="launch"
-              workloadClass="playbook"
               value={agent}
               onChange={(next) => {
                 setAgent(next);

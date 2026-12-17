@@ -2,6 +2,7 @@
 //! once. The policy allowlist, the gateway rule builder, the disclosure, and the broker URL all
 //! read and write this type rather than splitting the string themselves.
 
+use anyhow::{Context, Result};
 use std::fmt;
 use std::str::FromStr;
 
@@ -255,6 +256,46 @@ impl fmt::Display for Endpoint {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("endpoint URL has an empty authority: {url:?}")]
+pub struct EmptyEndpointAuthority {
+    url: String,
+}
+
+pub fn endpoint_from_url(url: &str) -> Result<Endpoint> {
+    let (rest, default_port) = url
+        .strip_prefix("https://")
+        .map(|rest| (rest, 443u16))
+        .or_else(|| url.strip_prefix("http://").map(|rest| (rest, 80u16)))
+        .with_context(|| format!("URL must start with http:// or https://, got {url:?}"))?;
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    if host_port.is_empty() {
+        return Err(EmptyEndpointAuthority {
+            url: url.to_owned(),
+        }
+        .into());
+    }
+    let (host, port) = if host_port.starts_with('[') {
+        match host_port.find("]:") {
+            Some(bracket_end) => {
+                let p: u16 = host_port[bracket_end + 2..]
+                    .parse()
+                    .with_context(|| format!("invalid port in URL {url:?}"))?;
+                (&host_port[..bracket_end + 1], p)
+            }
+            None => (host_port, default_port),
+        }
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let p: u16 = p_str
+            .parse()
+            .with_context(|| format!("invalid port in URL {url:?}"))?;
+        (h, p)
+    } else {
+        (host_port, default_port)
+    };
+    Ok(Endpoint::l4(host, port, Access::Full))
 }
 
 #[cfg(test)]

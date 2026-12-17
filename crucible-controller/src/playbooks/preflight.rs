@@ -71,7 +71,7 @@ pub async fn resolve_harness(
     provider: Option<&str>,
     domain: Option<&str>,
 ) -> anyhow::Result<Option<ResolvedHarness>> {
-    use crate::playbooks::providers::{DispatchOverride, WorkloadClass, resolve_dispatch};
+    use crate::playbooks::providers::{DispatchOverride, resolve_dispatch};
     let over = provider.map(|provider_id| DispatchOverride {
         provider_id,
         model: None,
@@ -81,15 +81,13 @@ pub async fn resolve_harness(
     } else {
         HarnessSource::Default
     };
-    Ok(
-        resolve_dispatch(pool, over, domain, WorkloadClass::Playbook)
-            .await?
-            .map(|r| ResolvedHarness {
-                harness: r.harness,
-                provider: r.provider.id,
-                source,
-            }),
-    )
+    Ok(resolve_dispatch(pool, over, domain)
+        .await?
+        .map(|r| ResolvedHarness {
+            harness: r.harness,
+            provider: r.provider.id,
+            source,
+        }))
 }
 
 /// The capability predicate a harness needs its sandbox to provide.

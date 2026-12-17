@@ -2,7 +2,7 @@
 
 use crate::client::Db;
 use crate::config::ControllerCfg;
-use crate::issues::model::{InputKind, split_issue_key};
+use crate::issues::model::InputKind;
 use crate::model::{ParkReason, ParkedBy, Status};
 use crate::runs::blob_store::objects::StorageUnavailable;
 use crate::runs::ingest;
@@ -10,12 +10,9 @@ use crate::runs::workpod::RunDisposition;
 use anyhow::Result;
 use std::time::Duration;
 
-/// Fold a finished run into the ledger and advance the issue: ingest the session log
-/// (runs + per-candidate rows + the run's cost) then transition `running` → `pr-open` when the run
-/// opened at least one draft PR, else `running` → `done`. Called by the pod-watch completion edge —
+/// Fold a finished run into the ledger and advance the issue: ingest the session log (the run row
+/// and the run's cost) then transition `running` → `done`. Called by the pod-watch completion edge —
 /// kept here so the ingest → advance logic is the reconcile module's, not the watcher's.
-/// `pr-open` is record-only (a human merges the PR; [`reconcile_step`] takes no action on it), so
-/// an issue resting there is waiting on a human, distinct from a `done` run that kept nothing.
 ///
 /// `session` is the run's NDJSON, already persisted in the artifact store under `run_id`
 /// ([`crate::runs::blob_store::put_run_session`]); the stored `session_uri` points there.
@@ -25,17 +22,15 @@ use std::time::Duration;
 ///
 /// This is where the completion edge's span lives — the ingest is the work, whereas the
 /// [`ingest_completion`] check that precedes it is a poll that finds nothing on almost every tick.
-#[tracing::instrument(skip(db, session, emission), fields(issue_key = %key, %run_id))]
+#[tracing::instrument(skip(db, session), fields(issue_key = %key, %run_id))]
 pub async fn complete_run(
     db: &Db,
     key: &str,
-    scope_id: Option<i64>,
     run_id: &str,
     pod: Option<&str>,
     session: &str,
-    emission: Option<&crate::launches::emission::EmissionCtx>,
 ) -> Result<RunDisposition> {
-    let parsed = ingest_run(db, key, scope_id, run_id, pod, session).await?;
+    let parsed = ingest_run(db, key, run_id, pod, session).await?;
     // A run that ERRORED parks (retryable — `done` means solved-or-exhausted, and completing on an
     // error buried the first live loop failure as terminal; Will's call 2026-07-07). The engine's
     // own shutdown reason and the failing task's note ride the park so the next person needs no
@@ -67,16 +62,7 @@ pub async fn complete_run(
         .await?;
         return Ok(RunDisposition::Errored);
     }
-    // A run that opened draft PR(s) rests at `pr-open` (waiting on a human merge); one that kept
-    // nothing lands `done`. The first opened PR is the transition's evidence pointer.
-    let (to, reason, evidence) = match parsed.pr_links.first() {
-        Some(pr) => (
-            Status::PrOpen,
-            "run finished; draft PR opened",
-            Some(pr.url.as_str()),
-        ),
-        None => (Status::Done, "run finished; outcome ingested", None),
-    };
+    let reason = "run finished; outcome ingested";
     let reason = match parsed.transport_losses() {
         0 => reason.to_string(),
         1 => format!("{reason}; 1 task attempt died on transport"),
@@ -87,47 +73,15 @@ pub async fn complete_run(
         db.events(),
         key,
         Status::Running,
-        to,
+        Status::Done,
         Some(&reason),
-        evidence,
+        None,
     )
     .await?;
     if advanced && processed_its_inputs(parsed.outcome.as_deref()) {
         crate::launches::schedules::ScheduleStore::new(db.clone())
             .advance_cursor(key, run_id, &parsed.result)
             .await?;
-    }
-    // File the tracker review trail (epic + one task per PR) AFTER the transition so a CAS loss
-    // (duplicate completion enqueue) can't double-file. Best-effort: the run is complete either
-    // way, and the emissions ledger makes a retry on the next reconcile safe.
-    if let (Some(ctx), Some(scope_id)) = (emission, scope_id)
-        && !parsed.pr_links.is_empty()
-    {
-        match crate::launches::emission::emit_for_completed_run(
-            db,
-            ctx,
-            key,
-            scope_id,
-            run_id,
-            &parsed.pr_links,
-        )
-        .await
-        {
-            Ok(out) if out.created > 0 || out.updated > 0 => {
-                tracing::info!(
-                    issue_key = %key,
-                    created = out.created,
-                    updated = out.updated,
-                    "emission: review trail filed"
-                )
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!(
-                error = format!("{e:#}"),
-                issue_key = %key,
-                "emission: review-trail filing failed (continuing)"
-            ),
-        }
     }
     Ok(RunDisposition::Finished)
 }
@@ -138,7 +92,6 @@ pub async fn complete_run(
 pub(crate) async fn ingest_run(
     db: &Db,
     key: &str,
-    scope_id: Option<i64>,
     run_id: &str,
     pod: Option<&str>,
     session: &str,
@@ -149,7 +102,6 @@ pub(crate) async fn ingest_run(
         db,
         &ingest::IngestTarget {
             run_id,
-            scope_id,
             issue: Some(key),
             pod,
             session_uri: &session_uri,
@@ -167,23 +119,11 @@ pub(crate) async fn ingest_run(
         }
     };
     if let Some(m) = db.metrics() {
+        let issue = crate::issues::store::get_issue(db.pool(), key).await?;
         // Repo (not the run id) is the run metric's bounded dimension.
-        let repo = split_issue_key(key)
-            .map(|(repo, _)| repo)
-            .unwrap_or_else(|_| "unknown".to_string());
+        let repo = issue.as_ref().map_or("unknown", |i| i.repo.as_str());
         let outcome = parsed.outcome.as_deref().unwrap_or("incomplete");
-        let iterations = parsed
-            .candidates
-            .iter()
-            .filter(|c| c.kind == "deep")
-            .count() as u64;
-        m.record_run(
-            outcome,
-            &repo,
-            parsed.elapsed_secs,
-            iterations,
-            parsed.best_score,
-        );
+        m.record_run(outcome, repo, parsed.elapsed_secs);
     }
     Ok(parsed)
 }
@@ -282,22 +222,8 @@ async fn settle_run(
         .await?;
         return Ok(false);
     }
-    let emission = crate::launches::emission::EmissionCtx::from_cfg(cfg);
-    let disposition = complete_run(
-        db,
-        key,
-        run.scope,
-        &run.run_id,
-        run.pod.as_deref(),
-        &session,
-        emission.as_ref(),
-    )
-    .await?;
-    crate::runs::pod_token::revoke(
-        db.pool(),
-        &crate::runs::pod_token::Subject::Run(run.run_id.clone()),
-    )
-    .await?;
+    let disposition = complete_run(db, key, &run.run_id, run.pod.as_deref(), &session).await?;
+    crate::runs::pod_token::revoke(db.pool(), &run.run_id).await?;
     // The run's session is ingested and its cost booked (once, in `complete_run`'s ingest):
     // close the WorkPod ledger row + GC the run pod. Best-effort — a leaked pod is swept
     // later, never fatal to the completion.
@@ -628,11 +554,7 @@ async fn fail_run_without_terminal_evidence(
         pod,
     )
     .await?;
-    crate::runs::pod_token::revoke(
-        db.pool(),
-        &crate::runs::pod_token::Subject::Run(run_id.to_string()),
-    )
-    .await
+    crate::runs::pod_token::revoke(db.pool(), run_id).await
 }
 
 #[cfg(test)]

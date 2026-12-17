@@ -34,7 +34,7 @@ echo "OK: crucible-controller check-fips passed inside $CONTROLLER_IMAGE"
 '
 
 for img_and_bins in \
-    "$RUNTIME_IMAGE|/usr/local/bin/crucible /usr/local/bin/crucible-broker /usr/local/bin/crucible-git /usr/local/bin/buildit" \
+    "$RUNTIME_IMAGE|/usr/local/bin/crucible /usr/local/bin/crucible-git /usr/local/bin/buildit" \
     "$CONTROLLER_IMAGE|/usr/local/bin/crucible-controller /usr/local/bin/crux" \
     "$BUILDIT_IMAGE|/usr/local/bin/buildit" \
     "$KUEUE_IMAGE|/usr/local/bin/crucible-kueue"; do

@@ -34,7 +34,7 @@ use crate::plan::starlark::values::{
     SendBackValue, SessionValue, TaskDefaultsValue, TaskValue, WhenValue, WorkflowValue,
 };
 use crate::plan::starlark::{namespaces, targets};
-use crate::plan::workflow::{WorkflowCfg, WorkflowType};
+use crate::plan::workflow::WorkflowCfg;
 
 /// Constructors that historically took one positional argument. Everything else is named-only.
 const POSITIONAL: &[&str] = &[
@@ -405,7 +405,7 @@ fn target<'v>(
         })
         .map_err(|error| located(&at, error));
     match built {
-        Ok(value) => Ok(alloc(eval.heap(), value, state.context_mut().lane)),
+        Ok(value) => Ok(alloc(eval.heap(), value)),
         Err(error) => Err(state.throw(error)),
     }
 }
@@ -455,67 +455,6 @@ fn target_value<'v>(
         named.insert(name, convert(value)?);
     }
     crate::plan::starlark::call::construct(ctor, named)
-}
-
-/// The scored loop's own constructors. A playbook never sees these, so a playbook author
-/// cannot name one and cannot be offered one by a did-you-mean.
-#[starlark_module]
-pub(crate) fn scored(builder: &mut GlobalsBuilder) {
-    fn apply<'v>(
-        #[starlark(args)] args: UnpackTuple<Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        dispatch("apply", args, kwargs, eval)
-    }
-
-    fn decide<'v>(
-        #[starlark(args)] args: UnpackTuple<Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        dispatch("decide", args, kwargs, eval)
-    }
-
-    fn default_autoresearch<'v>(
-        #[starlark(args)] args: UnpackTuple<Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        dispatch("default_autoresearch", args, kwargs, eval)
-    }
-
-    fn grade<'v>(
-        #[starlark(args)] args: UnpackTuple<Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        dispatch("grade", args, kwargs, eval)
-    }
-
-    fn measure<'v>(
-        #[starlark(args)] args: UnpackTuple<Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        dispatch("measure", args, kwargs, eval)
-    }
-
-    fn propose<'v>(
-        #[starlark(args)] args: UnpackTuple<Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        dispatch("propose", args, kwargs, eval)
-    }
-
-    fn top_k<'v>(
-        #[starlark(args)] args: UnpackTuple<Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        dispatch("top_k", args, kwargs, eval)
-    }
 }
 
 #[starlark_module]
@@ -577,7 +516,7 @@ pub(crate) fn dispatch<'v>(
         return Ok(failed(heap));
     }
     match call(function, args, kwargs, state, &at) {
-        Ok(value) => Ok(alloc(heap, value, state.context_mut().lane)),
+        Ok(value) => Ok(alloc(heap, value)),
         Err(error) => {
             if let Some(name) = &broken {
                 state.mark_broken(name, error.message());
@@ -608,8 +547,7 @@ fn invoke_method<'v>(
             reference,
             declared,
         } => {
-            let error = if methods.lane != WorkflowType::Autoresearch
-                && reference.field.0 == "optional"
+            let error = if reference.field.0 == "optional"
                 && matches!(
                     declared.field("optional"),
                     crate::plan::ir::Declared::Typed(_) | crate::plan::ir::Declared::Untyped
@@ -802,7 +740,10 @@ fn call<'v>(
             ));
         }
     }
-    if POSITIONAL.contains(&function) && kwargs.is_empty() {
+    if POSITIONAL.contains(&function)
+        && kwargs.is_empty()
+        && (function != "workflow" || !args.items.is_empty())
+    {
         let one_positional = || {
             located(
                 at,
@@ -831,7 +772,7 @@ fn call<'v>(
                 .and_then(|tasks| assemble(tasks, Default::default(), state))
                 .and_then(|tasks| {
                     let workflow = WorkflowCfg {
-                        workflow_type: WorkflowType::Autoresearch,
+                        declared_type: (),
                         result: None,
                         tasks,
                         file: None,
@@ -844,11 +785,6 @@ fn call<'v>(
                     };
                     validated(workflow, state)
                 }),
-            ("default_autoresearch", dsl::Value::List(tasks)) => {
-                dsl::task_list("default_autoresearch", tasks)
-                    .and_then(dsl::default_autoresearch)
-                    .map(dsl::Value::Workflow)
-            }
             _ => Err(CompileError::WrongPositionalType {
                 function: function.to_owned(),
             }),
@@ -1058,13 +994,12 @@ fn plain(text: &str) -> dsl::Result<String> {
     Ok(text.to_owned())
 }
 
-fn alloc<'v>(heap: Heap<'v>, value: dsl::Value, lane: WorkflowType) -> Value<'v> {
+fn alloc<'v>(heap: Heap<'v>, value: dsl::Value) -> Value<'v> {
     alloc_at(
         heap,
         value,
         0,
         MethodContext {
-            lane,
             invoke: invoke_method,
         },
     )
@@ -1137,20 +1072,19 @@ fn alloc_at<'v>(
 
 pub(crate) fn register_namespaces(
     builder: &mut GlobalsBuilder,
-    lane: WorkflowType,
     edition: crate::manifest::edition::Edition,
 ) {
-    for namespace in ["task", "pack", "scored", "bound", "condition"] {
+    for namespace in ["task", "pack", "bound", "condition"] {
         if !namespaces::ALIASES
             .iter()
-            .any(|alias| alias.namespace == namespace && alias.lane.includes(lane))
+            .any(|alias| alias.namespace == namespace)
         {
             continue;
         }
         builder.namespace(namespace, |builder| {
             for alias in namespaces::ALIASES
                 .iter()
-                .filter(|alias| alias.namespace == namespace && alias.lane.includes(lane))
+                .filter(|alias| alias.namespace == namespace)
             {
                 builder.set(alias.member, Constructor(alias));
             }
@@ -1159,9 +1093,7 @@ pub(crate) fn register_namespaces(
     builder.set("param", NamespaceValue(NamespaceKind::Param, edition));
     builder.set("workflow", NamespaceValue(NamespaceKind::Workflow, edition));
     builder.set("report", NamespaceValue(NamespaceKind::Report, edition));
-    if lane != WorkflowType::Autoresearch {
-        builder.set("route", NamespaceValue(NamespaceKind::Route, edition));
-    }
+    builder.set("route", NamespaceValue(NamespaceKind::Route, edition));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1222,12 +1154,11 @@ impl<'v> StarlarkValue<'v> for NamespaceValue {
     ) -> starlark::Result<Value<'v>> {
         if self.1 == crate::manifest::edition::Edition::Three {
             let (state, at) = compile_site(eval)?;
-            let lane = state.context_mut().lane;
             return Err(state.throw(located(
                 &at,
                 CompileError::EditionSyntax {
                     syntax: format!("{}(...)", self.0.name()),
-                    replacement: namespaces::modern_name(self.0.name(), lane)
+                    replacement: namespaces::modern_name(self.0.name())
                         .unwrap_or(self.0.name())
                         .to_owned(),
                 },
@@ -1300,11 +1231,10 @@ impl<'v> StarlarkValue<'v> for Constructor {
                     .alloc(AllocList(std::mem::take(&mut positional.items))),
             );
         }
-        if let namespaces::Target::Workflow(lane) = self.0.target {
+        if self.0.target == namespaces::Target::Workflow {
             let failure = if named.contains_key("type") {
                 Some(CompileError::FixedWorkflowType {
                     constructor: self.0.name,
-                    lane: namespaces::workflow_name(lane),
                 })
             } else if !positional.items.is_empty()
                 && (positional.items.len() != 1 || named.contains_key("tasks"))
@@ -1336,10 +1266,6 @@ impl<'v> StarlarkValue<'v> for Constructor {
             if let Some(tasks) = positional.items.pop() {
                 named.insert("tasks".to_owned(), tasks);
             }
-            named.insert(
-                "type".to_owned(),
-                eval.heap().alloc(namespaces::workflow_name(lane)),
-            );
         }
         dispatch(self.0.target.function(), positional, named, eval)
     }

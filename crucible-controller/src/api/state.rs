@@ -4,8 +4,6 @@
 use crate::client::Db;
 use crate::daemon::overrides::QueueOverrideSink;
 use crate::daemon::queue::WorkQueue;
-#[cfg(feature = "autoresearch")]
-use crate::issues::repo_ref::RepoWhitelist;
 use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -60,7 +58,6 @@ impl<T: Serialize> IntoResponse for Json<T> {
 #[derive(Debug, Clone)]
 pub struct Caps {
     pub max_concurrent_pods: u32,
-    pub max_scopes_per_day: u32,
     pub daily_cost_ceiling: f64,
 }
 
@@ -73,13 +70,6 @@ pub struct ApiState {
     pub(crate) queue: WorkQueue,
     pub(crate) caps: Option<Caps>,
     pub(crate) roles: crate::identity::auth::Roles,
-    /// The daemon's autopilot flag; `None` where no daemon loaded one.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) autopilot: Option<crate::daemon::autopilot_flag::AutopilotFlag>,
-    /// Whether the autoresearch routes are mounted: the feature is built and
-    /// `CONTROLLER_AUTORESEARCH` is on.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) autoresearch: bool,
     /// The namespace loop pods run in — the read-only live relay (`GET /api/runs/:id/live`) resolves
     /// a running run's pod IP here, the same namespace the pod dispatch uses.
     pub(crate) pod_namespace: String,
@@ -95,11 +85,6 @@ pub struct ApiState {
     /// source tags, `PUT /api/config/overrides` writes the ConfigMap. `None` in tests / when no
     /// override store is threaded (both config endpoints then answer 503).
     pub(crate) config: Option<crate::daemon::overrides_store::ConfigStore>,
-    /// The `POST /api/repos` org whitelist + env-seeded-repo exemption (Lane O3), built once off
-    /// the parsed `ControllerCfg` at startup (`cfg.repo_whitelist()`). Deploy-pinned — never part
-    /// of the Lane O2 runtime-override set.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) repo_whitelist: Arc<RepoWhitelist>,
     /// `ControllerCfg::scratch_root()` — the flow-cache root (`GET /api/runs/{id}/flow`).
     pub(crate) scratch_dir: std::path::PathBuf,
     /// The daemon's manual reconcile trigger: `POST /api/reconcile` fires `notify_one` and the
@@ -109,9 +94,6 @@ pub struct ApiState {
     /// The Jira Cloud creds the `POST /api/jira` adopt path fetches with (controller-side only).
     /// `None` when unconfigured — the endpoint then answers a clear 503 instead of a broken fetch.
     pub(crate) jira: Option<crate::launches::jira::JiraConfig>,
-    /// The experiment-emission context (`ControllerCfg::emission_ctx`) behind
-    /// `POST /api/emissions/run`. `None` ⇒ the endpoint answers 503.
-    pub(crate) emission: Option<crate::launches::emission::EmissionCtx>,
     /// The deploy's named broker codegen contracts (`ControllerCfg::broker_contracts`): the set
     /// `GET /api/config/broker-contracts` lists and `POST /api/scenarios` validates a named
     /// `codegen_contract` against. Deploy-pinned like `repo_whitelist`, never a Lane O2 override.
@@ -235,7 +217,6 @@ impl ApiState {
             queue,
             caps: Some(Caps {
                 max_concurrent_pods: cfg.profile.max_concurrent_pods,
-                max_scopes_per_day: cfg.profile.max_scopes_per_day,
                 daily_cost_ceiling: cfg.profile.daily_cost_ceiling,
             }),
             roles: crate::identity::auth::Roles::new(
@@ -243,10 +224,6 @@ impl ApiState {
                 cfg.operators.clone(),
                 cfg.operator_groups.clone(),
             ),
-            #[cfg(feature = "autoresearch")]
-            autopilot: cfg.autopilot.clone(),
-            #[cfg(feature = "autoresearch")]
-            autoresearch: cfg.autoresearch_enabled(),
             pod_namespace: cfg.pod_namespace.clone(),
             cluster_stats: Arc::new(crate::runs::cluster_stats::ClusterStats::new(
                 clusters.clone(),
@@ -265,12 +242,9 @@ impl ApiState {
             control_port: cfg.control_port,
             rex_port: cfg.rex_port,
             config,
-            #[cfg(feature = "autoresearch")]
-            repo_whitelist: Arc::new(cfg.repo_whitelist()),
             scratch_dir: cfg.scratch_root().to_path_buf(),
             reconcile_now,
             jira: cfg.jira_config(),
-            emission: crate::launches::emission::EmissionCtx::from_cfg(cfg),
             broker_contracts: cfg.broker_contracts.clone(),
             playbook_caps: crate::config::PlaybookCaps {
                 max_cost: cfg.playbook_max_cost_cap,
@@ -390,9 +364,6 @@ impl ApiState {
     /// few fields a test cares about with `..ApiState::test(db)` struct-update syntax.
     pub(crate) fn test(db: Db) -> Self {
         let schedules = crate::launches::schedules::ScheduleStore::new(db.clone());
-        #[cfg(feature = "autoresearch")]
-        let autopilot =
-            crate::daemon::autopilot_flag::AutopilotFlag::seeded(db.pool().clone(), true);
         let clusters = Arc::new(crate::runs::clusters::ClusterClients::new(None));
         let queue = WorkQueue::new();
         let overrides = Arc::new(crate::daemon::overrides::OverrideStore::new(
@@ -405,10 +376,6 @@ impl ApiState {
             queue,
             caps: None,
             roles: crate::identity::auth::Roles::new(vec![], vec![], vec![]),
-            #[cfg(feature = "autoresearch")]
-            autopilot: Some(autopilot),
-            #[cfg(feature = "autoresearch")]
-            autoresearch: true,
             pod_namespace: "autoresearch".to_string(),
             cluster_stats: Arc::new(crate::runs::cluster_stats::ClusterStats::new(
                 clusters.clone(),
@@ -425,12 +392,9 @@ impl ApiState {
             control_port: 7777,
             rex_port: 7297,
             config: None,
-            #[cfg(feature = "autoresearch")]
-            repo_whitelist: Arc::new(RepoWhitelist::default()),
             scratch_dir: std::path::PathBuf::new(),
             reconcile_now: Arc::new(tokio::sync::Notify::new()),
             jira: None,
-            emission: None,
             broker_contracts: Default::default(),
             playbook_caps: Default::default(),
             dispatch: crate::playbooks::dispatch::DispatchCapability::new(

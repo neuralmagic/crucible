@@ -1,6 +1,5 @@
 //! The launches slice's HTTP handlers, mounted by [`crate::api`].
 
-pub(crate) mod emissions;
 pub(crate) mod playbook_runs;
 pub(crate) mod schedules;
 pub(crate) mod watches;

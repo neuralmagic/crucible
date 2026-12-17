@@ -66,10 +66,9 @@ impl TryFrom<i64> for Edition {
 
 /// What `crucible check` and run start say about an edition-1 pack whose host commands inherit
 /// the engine's environment.
-pub const INHERITED_ENV_WARNING: &str = "this pack is edition 1, so measure_cmd, the [world] \
-     hooks, and workflow command and evaluate tasks inherit the engine's whole environment, \
-     credentials included; set `edition = 2` at the top of the manifest and declare what they \
-     read in [judge].env, [world].env, or [workflow].env";
+pub const INHERITED_ENV_WARNING: &str = "this pack is edition 1, so workflow command and \
+     evaluate tasks inherit the engine's whole environment, credentials included; set \
+     `edition = 2` at the top of the manifest and declare what they read in [workflow].env";
 
 #[cfg(test)]
 mod tests {

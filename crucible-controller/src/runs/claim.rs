@@ -15,21 +15,11 @@ use anyhow::Result;
 /// dispatch state back off these events, so the text is a shared constant rather than a literal.
 pub(crate) const PLAYBOOK_DISPATCH_FAILED: &str = "playbook dispatch failed";
 
-/// The reason stamped on a loop run whose dispatch failed.
-#[cfg(feature = "autoresearch")]
-pub(crate) const LOOP_DISPATCH_FAILED: &str = "loop-run dispatch failed";
-
 /// What a run is dispatched for, which decides what its claim records.
 #[derive(Debug, Clone)]
 pub(crate) enum RunOrigin {
     /// A playbook launch: its spend is attributed to the launcher and its image was preflighted.
     Playbook { image: RunImage },
-    /// An approved scope's loop run.
-    #[cfg(feature = "autoresearch")]
-    Loop {
-        scope: i64,
-        identity_digest: Option<String>,
-    },
 }
 
 /// The issue a dispatch claims and the run it records for it.
@@ -89,8 +79,6 @@ impl RunClaim<'_> {
         match (&self.origin, dispatch) {
             (RunOrigin::Playbook { .. }, RunDispatch::Pod) => "playbook pod launched",
             (RunOrigin::Playbook { .. }, RunDispatch::Local) => "playbook running locally",
-            #[cfg(feature = "autoresearch")]
-            (RunOrigin::Loop { .. }, _) => "loop pod launched",
         }
     }
 
@@ -98,8 +86,6 @@ impl RunClaim<'_> {
     pub(crate) fn failed(&self) -> &'static str {
         match self.origin {
             RunOrigin::Playbook { .. } => PLAYBOOK_DISPATCH_FAILED,
-            #[cfg(feature = "autoresearch")]
-            RunOrigin::Loop { .. } => LOOP_DISPATCH_FAILED,
         }
     }
 
@@ -119,33 +105,22 @@ impl RunClaim<'_> {
         {
             return Ok(false);
         }
-        let (scope, identity_digest, image) = match &self.origin {
-            RunOrigin::Playbook { image } => (None, None, Some(image)),
-            #[cfg(feature = "autoresearch")]
-            RunOrigin::Loop {
-                scope,
-                identity_digest,
-            } => (Some(*scope), identity_digest.clone(), None),
-        };
+        let RunOrigin::Playbook { image } = &self.origin;
         crate::runs::store::insert_run(
             &mut *tx,
             &NewRun {
                 run_id: self.run_id.to_string(),
-                scope,
                 issue: Some(self.key.to_string()),
-                identity_digest,
+                identity_digest: None,
                 status: "running".to_string(),
                 pod: placed.work_pod.map(|w| w.pod_name.clone()),
                 session_uri: None,
-                best_score: None,
                 cost_usd: None,
             },
         )
         .await?;
-        if let Some(image) = image {
-            crate::runs::store::attribute_run(&mut *tx, self.run_id).await?;
-            crate::runs::store::set_run_image(&mut *tx, self.run_id, image).await?;
-        }
+        crate::runs::store::attribute_run(&mut *tx, self.run_id).await?;
+        crate::runs::store::set_run_image(&mut *tx, self.run_id, image).await?;
         if placed.stamp_dispatcher {
             crate::runs::store::stamp_dispatcher(&mut *tx, self.run_id).await?;
         }

@@ -1,9 +1,7 @@
 import { useEffect, useState } from 'react';
-import { AlertDialog } from '@base-ui-components/react/alert-dialog';
 import { Dialog } from '@base-ui-components/react/dialog';
 import { useQueryClient } from '@tanstack/react-query';
 import { $api } from '../api/client';
-import { AutopilotToggle } from '../AutopilotToggle';
 import { formatError } from '../api/errors';
 import { useLiveEvents } from '../api/useLiveEvents';
 import type { components } from '../api/schema.d';
@@ -27,8 +25,6 @@ import {
 } from '../ui';
 import type { StatusTone } from '../ui';
 import {
-  ALL_TIERS,
-  DEPRECATED_KNOBS,
   KNOB_KINDS,
   currentOverrideSet,
   formatKnobValue,
@@ -44,14 +40,12 @@ import {
   Note,
   NumberInputField,
   TextAreaField,
-  TextField,
 } from './formControls';
 import { issueStatusColor } from './issueStatus';
 
 type KnobView = components['schemas']['KnobView'];
 type ConfigOverridesBody = components['schemas']['ConfigOverridesBody'];
 type Source = components['schemas']['Source'];
-type RepoRow = components['schemas']['RepoHealthDto'];
 type EventDto = components['schemas']['EventDto'];
 
 const SOURCE_TONE: Record<Source, StatusTone> = {
@@ -73,23 +67,18 @@ function KnobEditDialog({ knob, allKnobs, onClose }: { knob: KnobView; allKnobs:
   const rawValue: unknown = knob.value;
   const [boolVal, setBoolVal] = useState<boolean>(typeof rawValue === 'boolean' ? rawValue : false);
   const [numVal, setNumVal] = useState<number>(typeof rawValue === 'number' ? rawValue : 0);
-  const [tiersVal, setTiersVal] = useState<string[]>(
-    Array.isArray(rawValue) ? rawValue.filter((t): t is string => typeof t === 'string') : [],
-  );
   const [justification, setJustification] = useState('');
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const canSubmit =
     kind !== null &&
     justification.trim().length > 0 &&
-    (kind !== 'tiers' || tiersVal.length > 0) &&
     !mutation.isPending;
 
   const handleSubmit = async () => {
     setSubmitError(null);
     if (!isKnobKey(knob.name) || kind === null) return;
-    const value: number | boolean | string[] =
-      kind === 'bool' ? boolVal : kind === 'tiers' ? tiersVal : numVal;
+    const value = kind === 'bool' ? boolVal : numVal;
     const nextSet = withKnobValue(currentOverrideSet(allKnobs), knob.name, value);
     const body: ConfigOverridesBody = { ...nextSet, justification: justification.trim() };
     try {
@@ -130,29 +119,6 @@ function KnobEditDialog({ knob, allKnobs, onClose }: { knob: KnobView; allKnobs:
                     checked={boolVal}
                     onChange={setBoolVal}
                   />
-                ) : kind === 'tiers' ? (
-                  <div className="grid gap-1.5">
-                    <span className="font-mono text-label font-semibold uppercase tracking-group text-ink-3">
-                      Value
-                    </span>
-                    <div className="flex w-fit border border-rule-hard [&>*]:border-r [&>*]:border-rule [&>*:last-child]:border-r-0">
-                      {ALL_TIERS.map((tier) => (
-                        <Button
-                          key={tier}
-                          selected={tiersVal.includes(tier)}
-                          onClick={() => {
-                            setTiersVal((prev) =>
-                              prev.includes(tier)
-                                ? prev.filter((t) => t !== tier)
-                                : ALL_TIERS.filter((t) => prev.includes(t) || t === tier),
-                            );
-                          }}
-                        >
-                          {tier}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
                 ) : (
                   <NumberInputField
                     id="knob-value"
@@ -204,16 +170,9 @@ function knobColumns(isAdmin: boolean, onEdit: (knob: KnobView) => void) {
       enableSorting: false,
       meta: { shrink: true },
       cell: ({ row }) => (
-        <span className="flex items-center gap-2">
-          <Mono weight="semibold" tone="ink">
-            {row.original.name}
-          </Mono>
-          {isKnobKey(row.original.name) && DEPRECATED_KNOBS.has(row.original.name) && (
-            <Mono size="micro" uppercase tone="amber" className="border border-amber px-1">
-              deprecated
-            </Mono>
-          )}
-        </span>
+        <Mono weight="semibold" tone="ink">
+          {row.original.name}
+        </Mono>
       ),
     }),
     knobHelper.accessor('value', {
@@ -289,343 +248,6 @@ function FlagsSection({ isAdmin }: { isAdmin: boolean }) {
             setEditing(null);
           }}
         />
-      )}
-    </Section>
-  );
-}
-
-// --- repos / onboarding --------------------------------------------------------
-
-function AddRepoForm({ allowedOrgs }: { allowedOrgs: string[] }) {
-  const qc = useQueryClient();
-  const mutation = $api.useMutation('post', '/api/repos');
-  const [repo, setRepo] = useState('');
-  const [justification, setJustification] = useState('');
-  const [error, setError] = useState<string | null>(null);
-
-  const canSubmit = repo.trim().length > 0 && justification.trim().length > 0 && !mutation.isPending;
-
-  const handleSubmit = async () => {
-    setError(null);
-    try {
-      await mutation.mutateAsync({ body: { repo: repo.trim(), justification: justification.trim() } });
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['get', '/api/repos'] }),
-        qc.invalidateQueries({ queryKey: ['get', '/api/events'] }),
-      ]);
-      setRepo('');
-      setJustification('');
-    } catch (err: unknown) {
-      setError(formatError(err));
-    }
-  };
-
-  return (
-    <FormGrid>
-      <TextField
-        id="add-repo"
-        label="Repository"
-        required
-        value={repo}
-        onChange={setRepo}
-        placeholder="org/name"
-        mono
-        hint={
-          allowedOrgs.length > 0 ? (
-            <span className="flex flex-wrap items-center gap-1.5">
-              Allowed orgs:
-              {allowedOrgs.map((org) => (
-                <Mono key={org} className="border border-rule-hard px-1">
-                  {org}
-                </Mono>
-              ))}
-            </span>
-          ) : (
-            'No orgs are whitelisted — new-repo adds are locked closed (set CONTROLLER_ALLOWED_ORGS).'
-          )
-        }
-      />
-      <TextAreaField
-        id="add-repo-justification"
-        label="Justification"
-        required
-        value={justification}
-        onChange={setJustification}
-        rows={2}
-        placeholder="Why onboard this repo?"
-      />
-      {error !== null && <FormError>{error}</FormError>}
-      <div>
-        <Button
-          className="uppercase"
-          variant="filled"
-          onClick={() => void handleSubmit()}
-          disabled={!canSubmit}
-        >
-          {mutation.isPending ? 'Adding…' : 'Add repo'}
-        </Button>
-      </div>
-    </FormGrid>
-  );
-}
-
-const repoHelper = createDataColumnHelper<RepoRow>();
-
-interface RepoActions {
-  isAdmin: boolean;
-  busy: boolean;
-  onPause: (repo: string) => void;
-  onResume: (repo: string) => void;
-  onUnwatch: (repo: string) => void;
-}
-
-function countColumn(id: 'new' | 'scoped' | 'awaiting_approval' | 'running' | 'pr_open' | 'parked' | 'done' | 'total', header: string) {
-  return repoHelper.accessor(id, {
-    header,
-    enableSorting: false,
-    meta: { shrink: true, align: 'end', className: 'font-mono text-data' },
-  });
-}
-
-function repoColumns(actions: RepoActions) {
-  return repoHelper.columns([
-    repoHelper.accessor('repo', {
-      header: 'Repo',
-      enableSorting: false,
-      meta: { shrink: true },
-      cell: ({ getValue }) => (
-        <Mono weight="semibold" tone="ink">
-          {getValue()}
-        </Mono>
-      ),
-    }),
-    repoHelper.display({
-      id: 'state',
-      header: 'State',
-      meta: { shrink: true },
-      cell: ({ row }) => (
-        <span className="flex items-center gap-2">
-          <Status
-            status={row.original.watched ? 'watched' : 'unwatched'}
-            tone={row.original.watched ? 'green' : 'grey'}
-          />
-          {row.original.paused && <Status status="paused" tone="amber" />}
-        </span>
-      ),
-    }),
-    repoHelper.accessor('added_by', {
-      header: 'Added by',
-      enableSorting: false,
-      meta: { shrink: true, hideNarrow: true },
-      cell: ({ row }) => (
-        <Mono title={row.original.added_at ?? undefined}>{row.original.added_by ?? '—'}</Mono>
-      ),
-    }),
-    countColumn('new', 'New'),
-    countColumn('scoped', 'Scoped'),
-    countColumn('awaiting_approval', 'Await'),
-    countColumn('running', 'Running'),
-    countColumn('pr_open', 'PR'),
-    countColumn('parked', 'Parked'),
-    countColumn('done', 'Done'),
-    countColumn('total', 'Total'),
-    repoHelper.accessor('watermark', {
-      header: 'Watermark',
-      enableSorting: false,
-      meta: { shrink: true, hideNarrow: true },
-      cell: ({ getValue }) => <Mono tone="ink-3">{getValue() || '—'}</Mono>,
-    }),
-    repoHelper.display({
-      id: 'actions',
-      header: '',
-      meta: { shrink: true, align: 'end' },
-      cell: ({ row }) => {
-        if (!actions.isAdmin) return null;
-        const repo = row.original.repo;
-        return (
-          <span className="flex justify-end gap-1.5">
-            {row.original.paused ? (
-              <Button
-                className="border border-rule-hard px-2.5 uppercase"
-                disabled={actions.busy}
-                onClick={() => {
-                  actions.onResume(repo);
-                }}
-              >
-                Resume
-              </Button>
-            ) : (
-              <Button
-                className="border border-rule-hard px-2.5 uppercase"
-                disabled={actions.busy}
-                onClick={() => {
-                  actions.onPause(repo);
-                }}
-              >
-                Pause
-              </Button>
-            )}
-            <Button
-              className="border border-red px-2.5 text-red hover:bg-red hover:text-surface uppercase"
-              onClick={() => {
-                actions.onUnwatch(repo);
-              }}
-            >
-              Unwatch
-            </Button>
-          </span>
-        );
-      },
-    }),
-  ]);
-}
-
-function ReposTable({ repos, actions }: { repos: RepoRow[]; actions: RepoActions }) {
-  const columns = repoColumns(actions);
-  const table = useDataTable({ columns, data: repos, getRowId: (row) => row.repo });
-  return (
-    <DataTable
-      table={table}
-      empty={<Empty title="No repositories" description="No repositories tracked yet." />}
-    />
-  );
-}
-
-function ReposSection({ isAdmin }: { isAdmin: boolean }) {
-  const qc = useQueryClient();
-  const repos = $api.useQuery('get', '/api/repos');
-  const access = $api.useQuery('get', '/api/access');
-  const pause = $api.useMutation('post', '/api/repos/{repo}/pause');
-  const resume = $api.useMutation('post', '/api/repos/{repo}/resume');
-  const unwatch = $api.useMutation('delete', '/api/repos/{repo}');
-  const [confirmUnwatch, setConfirmUnwatch] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-
-  const refresh = () => qc.invalidateQueries({ queryKey: ['get', '/api/repos'] });
-
-  const runAction = async (fn: () => Promise<unknown>) => {
-    setActionError(null);
-    try {
-      await fn();
-      await refresh();
-    } catch (err: unknown) {
-      setActionError(formatError(err));
-    }
-  };
-
-  const actions: RepoActions = {
-    isAdmin,
-    busy: pause.isPending || resume.isPending,
-    onPause: (repo) => void runAction(() => pause.mutateAsync({ params: { path: { repo } } })),
-    onResume: (repo) => void runAction(() => resume.mutateAsync({ params: { path: { repo } } })),
-    onUnwatch: setConfirmUnwatch,
-  };
-
-  return (
-    <Section>
-      <SectionHeader title="Repos & onboarding" note="the watch set discovery sweeps" />
-      <SectionBody>
-        <p className="m-0 max-w-[80ch] text-ink-2">
-          Add a repo (org must be whitelisted, must exist on GitHub); pause to stop discovery without
-          losing its rows; unwatch to drop it from the sweep (rows and issues are kept).
-        </p>
-        <div className="mt-3.5">
-          {isAdmin ? (
-            <AddRepoForm allowedOrgs={access.data?.allowed_orgs ?? []} />
-          ) : (
-            <Note>Admin access required to add or manage repos.</Note>
-          )}
-        </div>
-        {actionError !== null && <FormError className="mt-3.5">{actionError}</FormError>}
-      </SectionBody>
-
-      {repos.isError ? (
-        <Empty title="Failed to load repos" description={formatError(repos.error)} />
-      ) : repos.isPending ? (
-        <LoadingBlock label="Loading repos" />
-      ) : (
-        <ReposTable repos={repos.data} actions={actions} />
-      )}
-
-      <AlertDialog.Root
-        open={confirmUnwatch !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirmUnwatch(null);
-        }}
-      >
-        <AlertDialog.Portal>
-          <AlertDialog.Backdrop className={DIALOG_BACKDROP} />
-          <AlertDialog.Popup className={DIALOG_POPUP}>
-            <AlertDialog.Title className={DIALOG_TITLE}>Unwatch repository?</AlertDialog.Title>
-            <AlertDialog.Description className="m-0 px-4 py-3.5 text-ink-2">
-              Discovery stops for <Mono weight="semibold" tone="ink">{confirmUnwatch}</Mono>. Its
-              rows and issues are kept — this only removes it from the sweep. You can add it back
-              later.
-            </AlertDialog.Description>
-            <div className="flex justify-end border-t border-rule">
-              <Button
-                className="uppercase"
-                onClick={() => {
-                  setConfirmUnwatch(null);
-                }}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="filled"
-                className="bg-red uppercase"
-                disabled={unwatch.isPending}
-                onClick={() => {
-                  const repo = confirmUnwatch;
-                  if (repo === null) return;
-                  void runAction(() => unwatch.mutateAsync({ params: { path: { repo } } })).then(() =>
-                    setConfirmUnwatch(null),
-                  );
-                }}
-              >
-                {unwatch.isPending ? 'Unwatching…' : 'Unwatch'}
-              </Button>
-            </div>
-          </AlertDialog.Popup>
-        </AlertDialog.Portal>
-      </AlertDialog.Root>
-    </Section>
-  );
-}
-
-// --- autopilot -----------------------------------------------------------------
-
-function AutopilotSection({ isAdmin }: { isAdmin: boolean }) {
-  const autopilot = $api.useQuery('get', '/api/autopilot');
-
-  if (isAdmin) return <AutopilotToggle />;
-
-  return (
-    <Section>
-      <SectionHeader title="Autopilot" />
-      {autopilot.isPending ? (
-        <LoadingBlock label="Loading autopilot" />
-      ) : autopilot.isError ? (
-        <Empty title="Autopilot unavailable" description={formatError(autopilot.error)} />
-      ) : (
-        <SectionBody className="grid gap-3">
-          <Status
-            status={autopilot.data.enabled ? 'enabled' : 'disabled'}
-            tone={autopilot.data.enabled ? 'green' : 'amber'}
-          />
-          {autopilot.data.changed_by && (
-            <div className="grid gap-1">
-              <Mono>
-                changed by{' '}
-                <Mono weight="semibold" tone="ink">
-                  {autopilot.data.changed_by}
-                </Mono>
-              </Mono>
-              {autopilot.data.reason && <Mono>reason {autopilot.data.reason}</Mono>}
-            </div>
-          )}
-          <Note>Admin access required to flip the kill switch.</Note>
-        </SectionBody>
       )}
     </Section>
   );
@@ -784,8 +406,7 @@ function AccessSection() {
       <SectionBody>
         <p className="m-0 max-w-[80ch] text-ink-2">
           Role whitelists come from the environment. Below them, the recent control-plane activity:
-          config overrides, repo watch-set changes, autopilot flips, and human-initiated issue
-          overrides.
+          config overrides and human-initiated issue overrides.
         </p>
         {access.isError ? (
           <Note className="mt-3.5">Failed to load access lists ({formatError(access.error)}).</Note>
@@ -840,8 +461,6 @@ export function AdminPage() {
         }
       />
       <FlagsSection isAdmin={isAdmin} />
-      <ReposSection isAdmin={isAdmin} />
-      <AutopilotSection isAdmin={isAdmin} />
       <ReconcileSection isAdmin={isAdmin} />
       <AccessSection />
     </>

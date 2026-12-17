@@ -24,8 +24,8 @@ pub struct Git {
 
 impl Git {
     fn listening(&self) -> bool {
-        crate::control::broker::port_open(&format!("127.0.0.1:{}", self.port))
-            && crate::control::broker::port_open(TLS_BIND)
+        crucible::openshell::port_open(&format!("127.0.0.1:{}", self.port))
+            && crucible::openshell::port_open(TLS_BIND)
     }
 
     /// Wait until both of the sidecar's listeners accept connections.

@@ -255,13 +255,7 @@ struct StoredCursor {
 }
 
 /// The statuses a launch can still finish a run from, and so still advance a cursor from.
-const IN_FLIGHT: [Status; 5] = [
-    Status::New,
-    Status::Scoped,
-    Status::AwaitingApproval,
-    Status::Building,
-    Status::Running,
-];
+const IN_FLIGHT: [Status; 2] = [Status::New, Status::Running];
 
 /// What [`ScheduleStore::fire_now`] did with a schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2652,7 +2646,7 @@ mod tests {
             "a refused firing leaves the window alone"
         );
 
-        for status in [Status::Done, Status::PrOpen, Status::Parked] {
+        for status in [Status::Done, Status::Parked] {
             set_status(&pool, &fired[0], status).await;
             set_due(&pool, &scheduled.id, Some("2026-08-23T13:00:00Z")).await;
             assert_eq!(

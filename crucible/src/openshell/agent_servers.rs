@@ -193,26 +193,15 @@ impl AgentServers {
         self.servers.iter()
     }
 
-    /// Refuse a granted server named like the turn's broker or one of its `[mcp]` servers: their
-    /// `.mcp.json` keys would collide, and a server named `broker` would share the broker's
-    /// gateway provider.
-    pub fn check_names<'a>(
-        &self,
-        broker: Option<&str>,
-        mcp: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), NameClash> {
+    pub fn check_names<'a>(&self, mcp: impl IntoIterator<Item = &'a str>) -> Result<(), NameClash> {
         let mcp: Vec<&str> = mcp.into_iter().collect();
         for g in &self.servers {
             let name = g.server.name.as_str();
-            let clash = |what| NameClash {
-                name: name.to_string(),
-                what,
-            };
-            if name == "broker" || broker == Some(name) {
-                return Err(clash("provisioning broker"));
-            }
             if mcp.contains(&name) {
-                return Err(clash("[mcp] server"));
+                return Err(NameClash {
+                    name: name.to_string(),
+                    what: "[mcp] server",
+                });
             }
         }
         Ok(())
@@ -413,30 +402,18 @@ mod tests {
     }
 
     #[test]
-    fn a_granted_server_may_not_share_a_name_with_the_broker_or_a_pack_server() {
+    fn a_granted_server_may_not_share_a_name_with_a_pack_server() {
         let servers = granted(&[
             server("kueue", KUEUE, Transport::Remote),
             server("docs", "https://docs.example/mcp", Transport::Remote),
         ]);
-        assert_eq!(servers.check_names(Some("crucible"), ["notes"]), Ok(()));
+        assert_eq!(servers.check_names(["notes"]), Ok(()));
         assert_eq!(
-            servers.check_names(Some("docs"), []),
-            Err(NameClash {
-                name: "docs".into(),
-                what: "provisioning broker"
-            })
-        );
-        assert_eq!(
-            servers.check_names(None, ["notes", "kueue"]),
+            servers.check_names(["notes", "kueue"]),
             Err(NameClash {
                 name: "kueue".into(),
                 what: "[mcp] server"
             })
-        );
-        let broker = granted(&[server("broker", "https://b.example/mcp", Transport::Remote)]);
-        assert!(
-            broker.check_names(None, []).is_err(),
-            "crucible-broker is the broker's provider"
         );
     }
 
