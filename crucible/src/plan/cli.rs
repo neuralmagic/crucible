@@ -896,8 +896,8 @@ impl crate::plan::run::Engine for FullEngine {
         crate::plan::events::trace_context()
     }
 
-    fn flush_before_exit(&self) -> Option<fn()> {
-        Some(crate::process::flush_all_before_exit)
+    fn on_stop_signal(&self) -> Option<fn()> {
+        Some(crate::process::stop_and_flush)
     }
 
     fn configure_dispatch(&mut self, dispatch: &mut Self::Dispatch, plan: &ValidPlan) {

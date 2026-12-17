@@ -1,6 +1,6 @@
 //! Process-wide stop signal and exit-time flush hooks.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
@@ -13,6 +13,11 @@ static FLUSH: OnceLock<Mutex<Vec<FlushHook>>> = OnceLock::new();
 
 /// One registered exit-time flush.
 type FlushHook = Box<dyn Fn() + Send>;
+
+pub(crate) fn stop_and_flush() {
+    STOP.store(true, Ordering::SeqCst);
+    flush_all_before_exit();
+}
 
 /// Run every registered flush hook. Safe to call with nothing registered.
 pub(crate) fn flush_all_before_exit() {

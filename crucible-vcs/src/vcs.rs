@@ -1,4 +1,5 @@
-//! Git-as-memory on the agent's workspace, via libgit2 (no `git` subprocess).
+//! Git-as-memory on the agent's workspace, via libgit2 (no `git` subprocess) except where a
+//! partial clone's missing blobs must be fetched, which only the `git` binary does.
 //! Wraps the porcelain equivalents of `add -A`, `diff --cached [--shortstat]`,
 //! `commit`, `reset --hard`, and `clean -fd -e ...`.
 
@@ -206,6 +207,65 @@ pub(crate) fn reset_to(ws: &Path, sha: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `error` reports an object the repository does not hold.
+fn missing_object(error: &git2::Error) -> bool {
+    error.class() == git2::ErrorClass::Odb && error.code() == git2::ErrorCode::NotFound
+}
+
+/// The change `commit` made to `parent`, as a binary-safe patch. A partial clone holds every
+/// commit and tree but not every blob; libgit2 cannot fetch them, so the `git` binary renders
+/// the patch and lazily fetches what it needs from the promisor remote.
+fn commit_patch(
+    ws: &Path,
+    repo: &Repository,
+    parent: &git2::Commit<'_>,
+    commit: &git2::Commit<'_>,
+) -> Result<Vec<u8>> {
+    let mut opts = git2::DiffOptions::new();
+    opts.show_binary(true);
+    let diff = repo
+        .diff_tree_to_tree(
+            Some(&parent.tree().context("parent tree")?),
+            Some(&commit.tree().context("commit tree")?),
+            Some(&mut opts),
+        )
+        .context("diff commit against its parent")?;
+    let mut patch = Vec::new();
+    match diff.print(DiffFormat::Patch, |_, _, line| {
+        if matches!(line.origin(), '+' | '-' | ' ') {
+            patch.push(line.origin() as u8);
+        }
+        patch.extend_from_slice(line.content());
+        true
+    }) {
+        Ok(()) => Ok(patch),
+        Err(e) if missing_object(&e) => {
+            let parent = parent.id().to_string();
+            let commit = commit.id().to_string();
+            crate::cli::git(
+                ws,
+                [
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--binary",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    &parent,
+                    &commit,
+                ],
+            )
+            .read_bytes()
+            .context("render patch")
+        }
+        Err(e) => Err(e).context("render patch"),
+    }
+}
+
 /// The commits from `base` (exclusive) to `HEAD`, oldest first, following first parents, each as
 /// its summary line and its change as a binary-safe patch.
 pub(crate) fn commits_since(ws: &Path, base: &str) -> Result<Vec<(String, Vec<u8>)>> {
@@ -221,24 +281,7 @@ pub(crate) fn commits_since(ws: &Path, base: &str) -> Result<Vec<(String, Vec<u8
         let parent = commit
             .parent(0)
             .with_context(|| format!("{} does not descend from {base}", commit.id()))?;
-        let mut opts = git2::DiffOptions::new();
-        opts.show_binary(true);
-        let diff = repo
-            .diff_tree_to_tree(
-                Some(&parent.tree().context("parent tree")?),
-                Some(&commit.tree().context("commit tree")?),
-                Some(&mut opts),
-            )
-            .context("diff commit against its parent")?;
-        let mut patch = Vec::new();
-        diff.print(DiffFormat::Patch, |_, _, line| {
-            if matches!(line.origin(), '+' | '-' | ' ') {
-                patch.push(line.origin() as u8);
-            }
-            patch.extend_from_slice(line.content());
-            true
-        })
-        .context("render patch")?;
+        let patch = commit_patch(ws, &repo, &parent, &commit)?;
         let summary =
             String::from_utf8_lossy(commit.summary_bytes().unwrap_or_default()).into_owned();
         out.push((summary, patch));
@@ -371,6 +414,92 @@ mod tests {
         let sig = repo.signature().expect("sig");
         repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
             .expect("commit");
+    }
+
+    /// Run git in `dir` with a fixed identity and return its trimmed stdout.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn a_partial_clone_fetches_the_blobs_a_commit_patch_needs() {
+        let tmp = tempdir();
+        let origin = tmp.as_path().join("origin");
+        std::fs::create_dir_all(origin.join("cmake")).expect("origin dirs");
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        fs::write(origin.join("cmake/utils.cmake"), "v1\n").expect("text");
+        fs::write(origin.join("blob.bin"), [0u8, 1, 2, 3]).expect("binary");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "base"]);
+        let base = git(&origin, &["rev-parse", "HEAD"]);
+        fs::write(origin.join("cmake/utils.cmake"), "v2\n").expect("text");
+        fs::write(origin.join("blob.bin"), [9u8, 8, 7, 6, 5]).expect("binary");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "later"]);
+        let tree = git(&origin, &["rev-parse", "HEAD^{tree}"]);
+
+        let src = format!("file://{}", origin.display());
+        let ws = tmp.as_path().join("workspace");
+        git(
+            tmp.as_path(),
+            &[
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                "--no-checkout",
+                &src,
+                ws.to_str().expect("utf-8"),
+            ],
+        );
+        // A commit whose tree is the remote tip's, made without a checkout, so its blobs were
+        // never fetched: what a task committing a fetched tree leaves behind.
+        git(&ws, &["update-ref", "--no-deref", "HEAD", &base]);
+        let commit = git(&ws, &["commit-tree", &tree, "-p", &base, "-m", "task edit"]);
+        git(&ws, &["update-ref", "--no-deref", "HEAD", &commit]);
+
+        let commits = commits_since(&ws, &base).expect("render through the git binary");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].0, "task edit");
+
+        let fresh = tmp.as_path().join("fresh");
+        git(
+            tmp.as_path(),
+            &["clone", "-q", &src, fresh.to_str().expect("utf-8")],
+        );
+        git(&fresh, &["checkout", "-q", &base]);
+        apply_patch(&fresh, &commits[0].1).expect("the rendered patch applies");
+        assert_eq!(
+            fs::read_to_string(fresh.join("cmake/utils.cmake")).expect("text"),
+            "v2\n"
+        );
+        assert_eq!(
+            fs::read(fresh.join("blob.bin")).expect("binary"),
+            [9u8, 8, 7, 6, 5]
+        );
     }
 
     #[test]

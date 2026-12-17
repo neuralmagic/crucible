@@ -273,6 +273,10 @@ pub struct KueueCfg {
     pub tls: bool,
     #[serde(default)]
     pub results_bucket: Option<String>,
+    /// A Secret in the server's namespace whose keys become its environment, for the results
+    /// bucket's credentials and endpoint (`AWS_ACCESS_KEY_ID`, `AWS_ENDPOINT_URL`, ...).
+    #[serde(default)]
+    pub results_bucket_secret: Option<String>,
 }
 
 impl KueueCfg {

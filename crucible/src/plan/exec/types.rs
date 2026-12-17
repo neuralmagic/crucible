@@ -78,6 +78,8 @@ pub struct ExecCfg<'a> {
     pub calls: Option<&'a crate::plan::call_run::Controller>,
     pub ensure_grace: Duration,
     pub dispatch_ceiling: Option<NonZeroU64>,
+    /// Whether a stop signal asked the run to settle at its next checkpoint.
+    pub stop: Option<&'a dyn Fn() -> bool>,
 }
 
 pub const DEFAULT_DISPATCH_CEILING: NonZeroU64 = NonZeroU64::MIN.saturating_add(9_999);
@@ -100,7 +102,14 @@ impl Default for ExecCfg<'_> {
             calls: None,
             ensure_grace: crate::duration::EnsureGrace::DEFAULT.get(),
             dispatch_ceiling: None,
+            stop: None,
         }
+    }
+}
+
+impl ExecCfg<'_> {
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop.is_some_and(|stop| stop())
     }
 }
 
@@ -406,6 +415,8 @@ pub enum PlanExit {
         task: TaskName,
         reason: Option<String>,
     },
+    /// A stop signal ended dispatch at a checkpoint; the tasks that settled stay settled.
+    Stopped,
 }
 
 impl PlanExit {
@@ -420,6 +431,7 @@ impl PlanExit {
             }
             PlanExit::Truncated { .. } | PlanExit::ShortCircuit { .. } => "error",
             PlanExit::CompletedEarly { .. } => "complete",
+            PlanExit::Stopped => "stopped",
         }
     }
 }

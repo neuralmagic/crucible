@@ -1743,7 +1743,6 @@ dependencies = [
  "crucible-mcp-auth",
  "crucible-task",
  "crucible-vcs",
- "ctrlc",
  "flate2",
  "forge",
  "fs_extra",

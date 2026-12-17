@@ -259,7 +259,7 @@ pub async fn reconcile_on_startup(
 /// FAILED onto the failed-pod retention policy — so its row doesn't hang at `running` and its pod
 /// eventually gets swept. (A vanished/unreachable pod is deliberately left for the completion edge:
 /// the run may have finished and published its log before the pod was reaped, and marking it failed
-/// here would race that ingest.)
+/// here would race that ingest.) A pod whose run is being cancelled is left for the cancel to close.
 async fn reconcile_run_on_startup(
     db: &Db,
     dispatcher: &dyn PodDispatcher,
@@ -268,6 +268,7 @@ async fn reconcile_run_on_startup(
     now: &str,
 ) -> Result<()> {
     match row.state {
+        WorkPodState::Running if row.cancellation().is_some() => {}
         WorkPodState::Running => {
             if let Ok(TerminalState {
                 phase: TurnPhase::Failed,

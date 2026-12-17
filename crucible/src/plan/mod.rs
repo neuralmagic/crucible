@@ -34,6 +34,7 @@ pub mod runner;
 pub mod session_events;
 pub mod setup;
 pub mod starlark;
+pub mod stop;
 pub mod task_runner;
 pub mod term_img;
 pub mod workflow;

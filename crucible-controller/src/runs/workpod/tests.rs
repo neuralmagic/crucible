@@ -400,6 +400,13 @@ fn stamp_run_pod_sets_name_workkind_runid_and_managed_meta() {
         Some("crucible-run-owner-repo-7-42"),
         "the controller owns the pod name"
     );
+    assert_eq!(
+        pod.spec
+            .as_ref()
+            .and_then(|spec| spec.termination_grace_period_seconds),
+        Some(crate::runs::workpod::run::RUN_POD_TERMINATION_GRACE_SECS),
+        "a cancelled pod gets time to settle and upload"
+    );
     let ann = pod.metadata.annotations.as_ref().unwrap();
     assert_eq!(
         ann.get(crate::daemon::ISSUE_KEY_ANNOTATION)
@@ -430,9 +437,12 @@ fn stamp_run_pod_sets_name_workkind_runid_and_managed_meta() {
         pod.metadata.owner_references.as_ref().unwrap()[0].uid,
         "uid-9"
     );
-    assert!(
-        pod.spec.is_none(),
-        "a local-measure run gets no overlay env, so nothing forces a spec into existence"
+    assert_eq!(
+        pod.spec
+            .as_ref()
+            .and_then(|spec| spec.termination_grace_period_seconds),
+        Some(crate::runs::workpod::run::RUN_POD_TERMINATION_GRACE_SECS),
+        "the run pod gets the cancellation grace"
     );
 }
 

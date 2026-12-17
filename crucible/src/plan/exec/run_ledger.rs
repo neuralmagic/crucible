@@ -35,6 +35,8 @@ pub(crate) struct RunLedger<'p, 'a> {
     pub(crate) on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     pub(crate) recorded: usize,
     pub(crate) rows: BTreeSet<TaskName>,
+    /// A stop signal ended dispatch before the plan settled naturally.
+    pub(crate) interrupted: bool,
 }
 
 impl<'p, 'a> RunLedger<'p, 'a> {
@@ -63,6 +65,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             on_result,
             recorded: 0,
             rows: BTreeSet::new(),
+            interrupted: false,
         }
     }
 

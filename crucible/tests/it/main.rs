@@ -21,6 +21,7 @@ mod render_parity;
 mod rerun_e2e;
 mod resume_e2e;
 mod route_e2e;
+mod stop_e2e;
 mod task_sdk_contract;
 mod task_timing_e2e;
 mod transcript_e2e;

@@ -276,7 +276,11 @@ impl Surface {
                         issuer = identity.issuer(),
                         "serving the AWS identity issuer"
                     );
-                    router.merge(aws_identity::router(&identity))
+                    let kueue = agent_auth
+                        .as_ref()
+                        .and_then(|a| a.profile.kueue.as_ref())
+                        .map(|k| aws_identity::KueueFederation::from_kueue(k, clusters.clone()));
+                    router.merge(aws_identity::router(Arc::new(identity), kueue))
                 }
                 None => router,
             };

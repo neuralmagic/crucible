@@ -185,9 +185,9 @@ pub trait Engine {
         None
     }
 
-    /// What to flush before an exit signal leaves the process. Only an engine with buffered
-    /// writers registers one; a shell-only runner has nothing to lose.
-    fn flush_before_exit(&self) -> Option<fn()> {
+    /// What to run on a stop signal: cancel in-flight agent turns and flush buffered writers. A
+    /// shell-only runner has neither.
+    fn on_stop_signal(&self) -> Option<fn()> {
         None
     }
 
@@ -489,14 +489,8 @@ pub fn run<E: Engine>(
     }
     // A task under a deadline runs in a process group of its own, where the terminal's SIGINT
     // does not reach it.
-    let flush = engine.flush_before_exit();
-    let _ = ctrlc::set_handler(move || {
-        crate::deadline::terminate_live_children();
-        if let Some(flush) = flush {
-            flush();
-        }
-        std::process::exit(130);
-    });
+    let stop = crate::plan::stop::StopSignal::install(engine.on_stop_signal())?;
+    let stop_requested = || stop.requested();
     // Manifest runs append plan wire events to the run's session log so tailers (and the
     // controller's ingest) see the graph and its live progress; shell runs have no state dir.
     let append = |f: &std::fs::File, ev: &SessionEvent| {
@@ -660,6 +654,7 @@ pub fn run<E: Engine>(
     let queued = playbook.then(crate::plan::queued::watch_from_env).flatten();
     let blocks = plan.plan().tasks.iter().any(|t| t.block().is_some());
     let mut took = BTreeMap::new();
+    let mut nested = Vec::new();
     let out = execute(
         &plan,
         &substrate,
@@ -677,6 +672,7 @@ pub fn run<E: Engine>(
             ensure_grace: ensure_grace.unwrap_or(crate::duration::EnsureGrace::DEFAULT.get()),
             dispatch_ceiling: (playbook || blocks)
                 .then(|| max_dispatches.unwrap_or(crate::plan::exec::DEFAULT_DISPATCH_CEILING)),
+            stop: Some(&stop_requested),
             ..ExecCfg::default()
         },
         runner.as_mut(),
@@ -685,6 +681,9 @@ pub fn run<E: Engine>(
             let started = clock.ran(&task.name);
             if let Some(secs) = started {
                 took.insert(task.name.clone(), secs);
+            }
+            if task.name.as_str().contains('/') {
+                nested.push((task.name.clone(), result.clone()));
             }
             let secs = started.unwrap_or(0.0);
             if let Some(f) = &events {
@@ -707,7 +706,13 @@ pub fn run<E: Engine>(
     write_report(&report);
     print!(
         "{}",
-        format_run_summary(&plan, &out.results, &took, std::io::stdout().is_terminal(),)
+        format_run_summary(
+            &plan,
+            &out.results,
+            &nested,
+            &took,
+            std::io::stdout().is_terminal()
+        )
     );
     let exit = match &out.exit {
         PlanExit::Completed => "completed".to_string(),
@@ -716,6 +721,7 @@ pub fn run<E: Engine>(
         PlanExit::BudgetExceeded => "budget exceeded".to_string(),
         PlanExit::TimeExceeded => "wall-clock ceiling reached".to_string(),
         PlanExit::DispatchesExceeded => "dispatch ceiling reached".to_string(),
+        PlanExit::Stopped => "stopped by an operator".to_string(),
         PlanExit::CompletedEarly { task, reason } => match reason {
             Some(reason) => format!("completed early by {task}: {reason}"),
             None => format!("completed early by {task}"),
@@ -862,23 +868,35 @@ fn split_output_fields(value: &serde_json::Value) -> OutputSummary {
 fn format_run_summary(
     plan: &ValidPlan,
     results: &BTreeMap<TaskName, crate::plan::exec::TaskResult>,
+    nested: &[(TaskName, crate::plan::exec::TaskResult)],
     took: &BTreeMap<TaskName, f64>,
     color: bool,
 ) -> String {
-    let rows: Vec<_> = plan
-        .tasks_topo()
-        .filter_map(|t| results.get(&t.name).map(|r| (t, r)))
-        .collect();
+    let mut rows: Vec<(&TaskName, &crate::plan::exec::TaskResult)> = Vec::new();
+    for t in plan.tasks_topo() {
+        let Some(r) = results.get(&t.name) else {
+            continue;
+        };
+        rows.push((&t.name, r));
+        if t.block().is_some() {
+            rows.extend(
+                nested
+                    .iter()
+                    .filter(|(path, _)| in_block(path, &t.name))
+                    .map(|(path, r)| (path, r)),
+            );
+        }
+    }
     if rows.is_empty() {
         return String::new();
     }
     let name_w = rows
         .iter()
-        .map(|(t, _)| t.name.0.chars().count())
+        .map(|(name, _)| name.0.chars().count())
         .max()
         .unwrap_or(0);
     let mut out = String::from("\n");
-    for (t, r) in rows {
+    for (task, r) in rows {
         let OutputSummary { inline, mut leaves } = r
             .output
             .as_ref()
@@ -891,14 +909,14 @@ fn format_run_summary(
             ));
         }
         let glyph = status_glyph(r.status, color);
-        let name = format!("{:<width$}", t.name.0, width = name_w);
+        let name = format!("{:<width$}", task.0, width = name_w);
         let name_styled = if r.status == TaskStatus::Skipped || r.status == TaskStatus::NotTaken {
             paint(&name, "2", color)
         } else {
             paint(&name, "1", color)
         };
         let time_col = took
-            .get(&t.name)
+            .get(task)
             .map(|secs| format!("{:>6}", elapsed(*secs)))
             .unwrap_or_else(|| "      ".to_string());
         let mut line = format!("  {glyph} {name_styled}  {}", paint(&time_col, "2", color));
@@ -934,6 +952,17 @@ fn format_run_summary(
     out
 }
 
+/// Whether `path` is an execution inside `block`, other than a revise round, which the summary
+/// folds into its task's row as it does at the root.
+fn in_block(path: &TaskName, block: &TaskName) -> bool {
+    let inside = path
+        .as_str()
+        .strip_prefix(block.as_str())
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('['));
+    let last = path.as_str().rsplit('/').next().unwrap_or_default();
+    inside && !(last.ends_with(']') && last.contains("[round-"))
+}
+
 /// `secs` as the run summary prints a task's wall time: `4.2s`, `12m03s`, `1h05m09s`.
 fn elapsed(secs: f64) -> String {
     if secs < 60.0 {
@@ -951,7 +980,12 @@ fn elapsed(secs: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::plan::run::{OutputSummary, elapsed, split_output_fields};
+    use std::collections::BTreeMap;
+
+    use crate::plan::exec::TaskResult;
+    use crate::plan::ir::{Plan, TaskName};
+    use crate::plan::run::{OutputSummary, elapsed, format_run_summary, split_output_fields};
+    use crucible_contract::session::TaskStatus;
 
     #[test]
     fn split_output_fields_puts_short_scalars_inline_and_long_fields_as_leaves() {
@@ -968,6 +1002,43 @@ mod tests {
         assert!(inline.contains(&("issues".to_string(), "[]".to_string())));
         assert!(leaves.contains(&("open_questions".to_string(), "[3 items]".to_string())));
         assert!(leaves.iter().any(|(k, _)| k == "notes"));
+    }
+
+    #[test]
+    fn the_summary_lists_each_block_execution_under_its_block_and_folds_revise_rounds() {
+        let plan = Plan::from_json_str(
+            &serde_json::json!({"version": 1, "budget": {"usd": 1}, "task": [
+                {"name": "setup", "kind": "command", "command": "true"},
+                {"name": "stage", "kind": "block", "depends_on": ["setup"], "task": [
+                    {"name": "draft", "kind": "command", "command": "true"},
+                    {"name": "check", "kind": "command", "command": "true", "depends_on": ["draft"],
+                     "revise": {"task": "draft", "max_rounds": 2}},
+                ]},
+            ]})
+            .to_string(),
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
+        let pass = || TaskResult::undispatched(TaskStatus::Pass, "");
+        let results: BTreeMap<TaskName, TaskResult> = [("setup", pass()), ("stage", pass())]
+            .map(|(n, r)| (TaskName(n.into()), r))
+            .into();
+        let nested: Vec<(TaskName, TaskResult)> = [
+            "stage/draft[round-1]",
+            "stage/check[round-1]",
+            "stage/draft",
+            "stage/check",
+        ]
+        .map(|n| (TaskName(n.into()), pass()))
+        .into();
+        let names: Vec<String> =
+            format_run_summary(&plan, &results, &nested, &BTreeMap::new(), false)
+                .lines()
+                .filter(|line| !line.starts_with("    "))
+                .filter_map(|line| line.split_whitespace().nth(1).map(str::to_owned))
+                .collect();
+        assert_eq!(names, ["setup", "stage", "stage/draft", "stage/check"]);
     }
 
     #[test]

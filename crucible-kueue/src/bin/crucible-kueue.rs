@@ -266,6 +266,27 @@ struct Cli {
     results_bucket: Option<crucible_objects::BucketUri>,
     #[arg(
         long,
+        env = "CRUCIBLE_KUEUE_RESULTS_AWS_ROLE_ARN",
+        requires_all = ["results_bucket", "results_aws_token_url", "results_aws_sa_token"],
+        help = "IAM role ARN assumed with a web-identity JWT fetched from `--results-aws-token-url`"
+    )]
+    results_aws_role_arn: Option<String>,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_RESULTS_AWS_TOKEN_URL",
+        requires_all = ["results_aws_role_arn", "results_aws_sa_token"],
+        help = "Controller endpoint exchanging this pod's service account token for an AWS web-identity JWT"
+    )]
+    results_aws_token_url: Option<url::Url>,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_RESULTS_AWS_SA_TOKEN",
+        requires_all = ["results_aws_role_arn", "results_aws_token_url"],
+        help = "File holding the projected service account token presented to `--results-aws-token-url`"
+    )]
+    results_aws_sa_token: Option<PathBuf>,
+    #[arg(
+        long,
         env = "CRUCIBLE_KUEUE_RESULTS_STORE",
         group = "results_backend",
         help = "Local directory where uploaded results are kept until their Job is deleted, for tests and local development without an S3 bucket"
@@ -497,6 +518,118 @@ enum KubeAuthz {
     Token,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum AwsTokenExchangeError {
+    #[error("service account token {path} is empty")]
+    EmptyServiceAccountToken { path: PathBuf },
+    #[error("AWS token exchange at {url} returned HTTP {status}")]
+    HttpStatus {
+        url: url::Url,
+        status: reqwest::StatusCode,
+    },
+    #[error("AWS token exchange at {url} returned an empty token")]
+    EmptyWebIdentityToken { url: url::Url },
+}
+
+#[derive(serde::Deserialize)]
+struct AwsTokenResponse {
+    token: String,
+}
+
+async fn fetch_aws_web_identity_token(
+    client: &reqwest::Client,
+    token_url: &url::Url,
+    sa_token_path: &std::path::Path,
+) -> anyhow::Result<String> {
+    let sa_token = tokio::fs::read_to_string(sa_token_path)
+        .await
+        .with_context(|| format!("reading service account token {}", sa_token_path.display()))?;
+    let sa_token = sa_token.trim();
+    if sa_token.is_empty() {
+        return Err(AwsTokenExchangeError::EmptyServiceAccountToken {
+            path: sa_token_path.to_path_buf(),
+        }
+        .into());
+    }
+    let resp = client
+        .post(token_url.clone())
+        .bearer_auth(sa_token)
+        .send()
+        .await
+        .with_context(|| format!("requesting AWS web-identity token from {token_url}"))?;
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .context("reading AWS web-identity token response")?;
+    if !status.is_success() {
+        return Err(AwsTokenExchangeError::HttpStatus {
+            url: token_url.clone(),
+            status,
+        }
+        .into());
+    }
+    let parsed: AwsTokenResponse =
+        serde_json::from_slice(&body).context("parsing AWS web-identity token response")?;
+    if parsed.token.trim().is_empty() {
+        return Err(AwsTokenExchangeError::EmptyWebIdentityToken {
+            url: token_url.clone(),
+        }
+        .into());
+    }
+    Ok(parsed.token)
+}
+
+async fn build_results_store(cli: &Cli) -> anyhow::Result<Option<Store>> {
+    match (&cli.results_bucket, &cli.results_store) {
+        (Some(bucket), _) => {
+            if let (Some(role_arn), Some(token_url), Some(sa_token)) = (
+                &cli.results_aws_role_arn,
+                &cli.results_aws_token_url,
+                &cli.results_aws_sa_token,
+            ) {
+                let client = reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(20))
+                    .build()
+                    .context("building HTTP client for AWS token exchange")?;
+                let token_url = token_url.clone();
+                let sa_token = sa_token.clone();
+                let session_name = cli
+                    .cluster
+                    .as_deref()
+                    .map(|c| format!("crucible-kueue-{c}"))
+                    .unwrap_or_else(|| "crucible-kueue".to_string());
+                let conf = crucible_crypto::aws::web_identity_config_async(
+                    role_arn.clone(),
+                    session_name,
+                    move || {
+                        let client = client.clone();
+                        let token_url = token_url.clone();
+                        let sa_token = sa_token.clone();
+                        Box::pin(async move {
+                            fetch_aws_web_identity_token(&client, &token_url, &sa_token)
+                                .await
+                                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                                    e.into()
+                                })
+                        })
+                    },
+                )
+                .await;
+                return Ok(Some(Store::s3(
+                    crucible_objects::ObjectStore::from_sdk_config(&conf, bucket.clone()),
+                )));
+            }
+            Ok(Some(Store::s3(
+                crucible_objects::ObjectStore::from_env(bucket.clone()).await,
+            )))
+        }
+        (None, Some(path)) => Ok(Some(Store::local(path.clone()))),
+        (None, None) => Ok(None),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -566,13 +699,7 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
-    let results_store = match (&cli.results_bucket, &cli.results_store) {
-        (Some(bucket), _) => Some(Store::s3(
-            crucible_objects::ObjectStore::from_env(bucket.clone()).await,
-        )),
-        (None, Some(path)) => Some(Store::local(path.clone())),
-        (None, None) => None,
-    };
+    let results_store = build_results_store(&cli).await?;
     let mut config = cli.config(results_store)?;
     crucible_kueue::install_tls_provider();
     let options = kube::config::KubeConfigOptions {
@@ -1064,5 +1191,47 @@ mod tests {
             RESOURCE,
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn results_aws_federation_flags_require_each_other_and_a_bucket() {
+        let base = [
+            "crucible-kueue",
+            "--run-issuer",
+            "https://a.example=https://a.example/keys",
+            "--cluster",
+            "pirate",
+            "--resource",
+            RESOURCE,
+            "--results-image",
+            "quay.io/example/crucible-kueue:1",
+            "--results-url",
+            "https://k:8850",
+            "--results-bucket",
+            "s3://evidence/mpp/kueue/pirate",
+        ];
+        let with =
+            |extra: &[&str]| Cli::try_parse_from(base.iter().copied().chain(extra.iter().copied()));
+        assert!(with(&["--results-aws-role-arn", "arn:aws:iam::123456789012:role/r"]).is_err());
+        assert!(
+            with(&[
+                "--results-aws-role-arn",
+                "arn:aws:iam::123456789012:role/r",
+                "--results-aws-token-url",
+                "https://controller.example/aws/token?cluster=pirate",
+            ])
+            .is_err()
+        );
+        assert!(
+            with(&[
+                "--results-aws-role-arn",
+                "arn:aws:iam::123456789012:role/r",
+                "--results-aws-token-url",
+                "https://controller.example/aws/token?cluster=pirate",
+                "--results-aws-sa-token",
+                "/var/run/secrets/aws/token",
+            ])
+            .is_ok()
+        );
     }
 }

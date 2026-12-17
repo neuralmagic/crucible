@@ -463,7 +463,8 @@ mod tests {
     #[test]
     fn a_required_variable_the_engine_lacks_refuses_and_an_optional_one_does_not() {
         let unset = |_: &str| None;
-        let env = HostEnv::resolve_with("[workflow]", &declared(&["EPP_ENDPOINT?"]), unset).unwrap();
+        let env =
+            HostEnv::resolve_with("[workflow]", &declared(&["EPP_ENDPOINT?"]), unset).unwrap();
         assert_eq!(format!("{env:?}"), "[]");
         let error = HostEnv::resolve_with(
             "[workflow]",
@@ -509,7 +510,8 @@ mod tests {
     #[test]
     fn an_optional_variable_the_engine_sets_reaches_the_command() {
         let lookup = |name: &str| (name == "EPP_ENDPOINT").then(|| OsString::from("10.0.0.1:8000"));
-        let env = HostEnv::resolve_with("[workflow]", &declared(&["EPP_ENDPOINT?"]), lookup).unwrap();
+        let env =
+            HostEnv::resolve_with("[workflow]", &declared(&["EPP_ENDPOINT?"]), lookup).unwrap();
         let seen = env_of(&env);
         assert!(
             seen.lines().any(|l| l == "EPP_ENDPOINT=10.0.0.1:8000"),
