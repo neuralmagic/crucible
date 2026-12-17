@@ -142,6 +142,15 @@ pub struct WorkPodRow {
     pub(crate) pod_uid: Option<String>,
 }
 
+impl WorkPodRow {
+    /// The note a cancel left on a pod it deleted whose run has not settled yet.
+    pub(crate) fn cancellation(&self) -> Option<&str> {
+        (self.state == WorkPodState::Running)
+            .then_some(self.result.as_deref())
+            .flatten()
+    }
+}
+
 /// A `work_pods` row to insert (a freshly dispatched or queued pod). The DB stamps the timestamps.
 #[derive(Debug, Clone)]
 pub struct NewWorkPod {

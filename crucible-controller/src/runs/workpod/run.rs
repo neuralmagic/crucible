@@ -458,6 +458,9 @@ pub fn stamp_run_pod(
     owner: Option<OwnerReference>,
     codegen_contract: Option<&str>,
 ) {
+    pod.spec
+        .get_or_insert_with(Default::default)
+        .termination_grace_period_seconds = Some(RUN_POD_TERMINATION_GRACE_SECS);
     pod.metadata.name = Some(pod_name.to_string());
     apply_managed_meta(pod, issue_key, owner);
     pod.metadata
@@ -479,6 +482,9 @@ pub fn stamp_run_pod(
         set_container_env(pod, CODEGEN_OVERLAY_ENV, contract);
     }
 }
+
+/// How long a cancelled run pod may take to settle and upload before the kubelet kills it.
+pub(crate) const RUN_POD_TERMINATION_GRACE_SECS: i64 = 60;
 
 /// The env var the broker reads its per-scenario tool contract from, merged over
 /// `BROKER_CODEGEM_TOOLS_DEFAULTS` (the deploy profile's cluster-wide default).

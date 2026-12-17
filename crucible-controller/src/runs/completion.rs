@@ -35,56 +35,15 @@ pub async fn complete_run(
     session: &str,
     emission: Option<&crate::launches::emission::EmissionCtx>,
 ) -> Result<RunDisposition> {
-    crate::decisions::run_ended(db, run_id).await;
-    let session_uri = crate::runs::blob_store::run_session_uri(run_id);
-    let parsed = match ingest::ingest_session(
-        db,
-        &ingest::IngestTarget {
-            run_id,
-            scope_id,
-            issue: Some(key),
-            pod,
-            session_uri: &session_uri,
-        },
-        session,
-    )
-    .await
-    {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            if let Some(m) = db.metrics() {
-                m.record_ingest_failure();
-            }
-            return Err(e);
-        }
-    };
-    if let Some(m) = db.metrics() {
-        // Repo (not the run id) is the run metric's bounded dimension.
-        let repo = split_issue_key(key)
-            .map(|(repo, _)| repo)
-            .unwrap_or_else(|_| "unknown".to_string());
-        let outcome = parsed.outcome.as_deref().unwrap_or("incomplete");
-        let iterations = parsed
-            .candidates
-            .iter()
-            .filter(|c| c.kind == "deep")
-            .count() as u64;
-        m.record_run(
-            outcome,
-            &repo,
-            parsed.elapsed_secs,
-            iterations,
-            parsed.best_score,
-        );
-    }
+    let parsed = ingest_run(db, key, scope_id, run_id, pod, session).await?;
     // A run that ERRORED parks (retryable — `done` means solved-or-exhausted, and completing on an
     // error buried the first live loop failure as terminal; Will's call 2026-07-07). The engine's
     // own shutdown reason and the failing task's note ride the park so the next person needs no
-    // session forensics. A playbook that hit its cost or time ceiling parks the same way; a loop's
-    // `budget` is its exhausted end and completes.
+    // session forensics. A playbook that hit its cost or time ceiling, or that a signal stopped,
+    // parks the same way; a loop's `budget` is its exhausted end and completes.
     let parks = match parsed.outcome.as_deref() {
         Some("error") => true,
-        Some("budget") => crate::issues::store::get_issue(db.pool(), key)
+        Some("budget" | "stopped") => crate::issues::store::get_issue(db.pool(), key)
             .await?
             .is_some_and(|issue| matches!(issue.kind, InputKind::Playbook { .. })),
         _ => false,
@@ -171,6 +130,62 @@ pub async fn complete_run(
         }
     }
     Ok(RunDisposition::Finished)
+}
+
+/// Fold a terminal session into the ledger and book its cost, without deciding the issue's next
+/// state. Completion advances the issue on the result; cancellation settles a run it is stopping.
+#[tracing::instrument(skip(db, session), fields(issue_key = %key, %run_id))]
+pub(crate) async fn ingest_run(
+    db: &Db,
+    key: &str,
+    scope_id: Option<i64>,
+    run_id: &str,
+    pod: Option<&str>,
+    session: &str,
+) -> Result<ingest::ParsedRun> {
+    crate::decisions::run_ended(db, run_id).await;
+    let session_uri = crate::runs::blob_store::run_session_uri(run_id);
+    let parsed = match ingest::ingest_session(
+        db,
+        &ingest::IngestTarget {
+            run_id,
+            scope_id,
+            issue: Some(key),
+            pod,
+            session_uri: &session_uri,
+        },
+        session,
+    )
+    .await
+    {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            if let Some(m) = db.metrics() {
+                m.record_ingest_failure();
+            }
+            return Err(e);
+        }
+    };
+    if let Some(m) = db.metrics() {
+        // Repo (not the run id) is the run metric's bounded dimension.
+        let repo = split_issue_key(key)
+            .map(|(repo, _)| repo)
+            .unwrap_or_else(|_| "unknown".to_string());
+        let outcome = parsed.outcome.as_deref().unwrap_or("incomplete");
+        let iterations = parsed
+            .candidates
+            .iter()
+            .filter(|c| c.kind == "deep")
+            .count() as u64;
+        m.record_run(
+            outcome,
+            &repo,
+            parsed.elapsed_secs,
+            iterations,
+            parsed.best_score,
+        );
+    }
+    Ok(parsed)
 }
 
 fn processed_its_inputs(outcome: Option<&str>) -> bool {

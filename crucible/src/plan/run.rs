@@ -186,9 +186,9 @@ pub trait Engine {
         None
     }
 
-    /// What to flush before an exit signal leaves the process. Only an engine with buffered
-    /// writers registers one; a shell-only runner has nothing to lose.
-    fn flush_before_exit(&self) -> Option<fn()> {
+    /// What to run on a stop signal: cancel in-flight agent turns and flush buffered writers. A
+    /// shell-only runner has neither.
+    fn on_stop_signal(&self) -> Option<fn()> {
         None
     }
 
@@ -501,14 +501,8 @@ pub fn run<E: Engine>(
     }
     // A task under a deadline runs in a process group of its own, where the terminal's SIGINT
     // does not reach it.
-    let flush = engine.flush_before_exit();
-    let _ = ctrlc::set_handler(move || {
-        crate::deadline::terminate_live_children();
-        if let Some(flush) = flush {
-            flush();
-        }
-        std::process::exit(130);
-    });
+    let stop = crate::plan::stop::StopSignal::install(engine.on_stop_signal())?;
+    let stop_requested = || stop.requested();
     // Manifest runs append plan wire events to the run's session log so tailers (and the
     // controller's ingest) see the graph and its live progress; shell runs have no state dir.
     let append = |f: &std::fs::File, ev: &SessionEvent| {
@@ -690,6 +684,7 @@ pub fn run<E: Engine>(
             ensure_grace: ensure_grace.unwrap_or(crate::duration::EnsureGrace::DEFAULT.get()),
             dispatch_ceiling: (playbook || blocks)
                 .then(|| max_dispatches.unwrap_or(crate::plan::exec::DEFAULT_DISPATCH_CEILING)),
+            stop: Some(&stop_requested),
             ..ExecCfg::default()
         },
         runner.as_mut(),
@@ -738,6 +733,7 @@ pub fn run<E: Engine>(
         PlanExit::BudgetExceeded => "budget exceeded".to_string(),
         PlanExit::TimeExceeded => "wall-clock ceiling reached".to_string(),
         PlanExit::DispatchesExceeded => "dispatch ceiling reached".to_string(),
+        PlanExit::Stopped => "stopped by an operator".to_string(),
         PlanExit::CompletedEarly { task, reason } => match reason {
             Some(reason) => format!("completed early by {task}: {reason}"),
             None => format!("completed early by {task}"),

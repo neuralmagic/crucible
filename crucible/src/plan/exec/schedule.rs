@@ -146,10 +146,18 @@ impl<'p, 'c> Schedule<'p, 'c> {
         // isolation-marked, the whole simultaneously-ready isolated set as one batch. For a
         // plan with no isolated tasks this reproduces the serial topo walk exactly.
         loop {
+            if self.cfg.stop_requested() {
+                ledger.interrupted = true;
+                break;
+            }
             let settled_before = ledger.recorded;
             let mut dispatch: Vec<Unit<'p>> = Vec::new();
             self.walk(ROOT, ledger, &mut dispatch)?;
             dispatch.retain(|(f, t)| self.stopped(*f, t, ledger).is_none());
+            if self.cfg.stop_requested() {
+                ledger.interrupted = true;
+                break;
+            }
             if let Some(interval) = self.poll_parked(ledger, dispatch.is_empty(), settled_before)? {
                 // Every runnable task waits on a request: wait for the next poll.
                 std::thread::sleep(interval);

@@ -52,6 +52,10 @@ pub(crate) fn run<'p>(
     }
 
     for round in 1..=body.max_rounds {
+        if cfg.stop_requested() {
+            ledger.interrupted = true;
+            break;
+        }
         let verdict = rounds
             .last()
             .and_then(|rows| rows.iter().find(|row| row.task.name == reviewer.name))
@@ -68,6 +72,11 @@ pub(crate) fn run<'p>(
 
         for &t in &body.body {
             if stopped {
+                break;
+            }
+            if cfg.stop_requested() {
+                stopped = true;
+                ledger.interrupted = true;
                 break;
             }
             if let Some(result) = folded(t, round) {
@@ -217,6 +226,12 @@ pub(crate) fn run<'p>(
     let Some(last) = rounds.last() else {
         return Ok(());
     };
+    if cfg.stop_requested()
+        && (ledger.interrupted || last.iter().any(|row| row.result.status != TaskStatus::Pass))
+    {
+        ledger.interrupted = true;
+        return Ok(());
+    }
     for row in last
         .iter()
         .filter(|row| !prior.contains_key(&row.task.name))
