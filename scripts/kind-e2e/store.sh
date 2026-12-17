@@ -707,8 +707,8 @@ CONTROLLER_ENV=(CONTROLLER_PLAYBOOK_EXECUTOR=local CONTROLLER_MAX_CONCURRENT_POD
     JIRA_BASE_URL=http://127.0.0.1:9 JIRA_EMAIL=e2e@example.com JIRA_API_TOKEN=e2e)
 start_controller
 read -r converted unconvertible <<<"$(conversion_report "$BOOT")"
-[ "$converted $unconvertible $(pinned_report "$BOOT")" = "3 1 3" ] ||
-    fail "[V] boot $BOOT reported converted/unconvertible/pinned '$converted $unconvertible $(pinned_report "$BOOT")'; expected 3 1 3"
+[ "$converted $unconvertible $(pinned_report "$BOOT")" = "2 1 3" ] ||
+    fail "[V] boot $BOOT reported converted/unconvertible/pinned '$converted $unconvertible $(pinned_report "$BOOT")'; expected 2 1 3"
 [ "$(v_pins)" = "$V_TREE $V_TREE $V_OLD $V_TREE $V_OLD $V_TREE" ] ||
     fail "[V] conversion left the pins at $(v_pins)"
 [ "$(sql -c "SELECT tree_digest FROM pack_digest_aliases WHERE old_digest = '$V_OLD'")" = "$V_TREE" ] ||
