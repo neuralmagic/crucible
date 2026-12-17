@@ -45,7 +45,7 @@ fn enforce_emits(task: &Task, outcome: AttemptOutcome) -> AttemptOutcome {
         other => return other,
     };
     if task.bounded_outputs {
-        for field in task.emits.names() {
+        for field in task.effective_emits().unwrap_or_default().names() {
             if let Some(value) = value.get(&field)
                 && let Err(error) = crate::plan::input_delivery::encode(
                     &field,
@@ -325,4 +325,34 @@ pub(crate) fn run_batch_with_retries<'a>(
             .collect(),
         overrun,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::attempt::AttemptOutcome;
+    use crate::plan::exec::dispatch::enforce_emits;
+    use crate::plan::ir::Task;
+    use serde_json::json;
+
+    #[test]
+    fn named_route_outputs_obey_the_field_limit_without_explicit_emits() {
+        let mut task: Task = serde_json::from_value(json!({
+            "name":"gate", "kind":"route", "needs":"human",
+            "decider":{"kind":"human"},
+            "questions":{"selected":{"type":"pick", "instructions":"Which?",
+                "source":{"task":"scan", "field":"items"}, "multiple":true}}
+        }))
+        .unwrap();
+        task.bounded_outputs = true;
+        assert!(task.emits.is_empty());
+        let output = json!({"selected":["x".repeat(crate::plan::input_delivery::FIELD_BYTES)]});
+        let AttemptOutcome::Fail { note, output } =
+            enforce_emits(&task, AttemptOutcome::Pass(output))
+        else {
+            panic!("oversized route output passed");
+        };
+        assert!(note.contains("selected"), "{note}");
+        assert!(note.contains("1048576"), "{note}");
+        assert!(output.is_none());
+    }
 }
