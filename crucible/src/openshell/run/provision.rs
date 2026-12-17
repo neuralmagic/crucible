@@ -8,7 +8,7 @@ use crate::openshell::grpc::Gateway;
 use crate::openshell::run::credentials::{
     InferenceKey, ensure_token_grant_provider, inference_env,
 };
-use crate::openshell::run::stage;
+use crate::openshell::run::progress::stage;
 use crate::openshell::run::transfer::{run_os, write_temp};
 use crate::openshell::{gateway, grpc, policy, provider, sandbox};
 use anyhow::{Context, Result};

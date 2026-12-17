@@ -1,4 +1,4 @@
-use crate::openshell::run::OpenshellCliError;
+use crate::openshell::run::error::OpenshellCliError;
 use crate::openshell::sandbox;
 use anyhow::{Context, Result};
 use tokio::fs;

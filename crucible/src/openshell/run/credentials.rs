@@ -3,7 +3,7 @@ use crate::agent::sandbox_env::{EnvSource, SandboxEnv};
 use crate::args::SandboxTurn;
 use crate::knobs::Harness;
 use crate::openshell::grpc::Gateway;
-use crate::openshell::run::{InferenceKeyError, OpenshellCliError};
+use crate::openshell::run::error::{InferenceKeyError, OpenshellCliError};
 use crate::openshell::{grpc, provider};
 use anyhow::{Context, Result};
 use crucible::harness::{ApiFamily, AuthProvider};

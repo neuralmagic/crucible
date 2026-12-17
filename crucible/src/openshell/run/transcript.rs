@@ -3,7 +3,7 @@ use crate::agent::harness::{TurnArtifacts, backend};
 use crate::args::Paths;
 use crate::knobs::Harness;
 use crate::openshell::grpc::Gateway;
-use crate::openshell::run::OpenshellCliError;
+use crate::openshell::run::error::OpenshellCliError;
 use crate::openshell::run::transfer::run_os;
 use crate::openshell::sandbox;
 use anyhow::{Context, Result};
