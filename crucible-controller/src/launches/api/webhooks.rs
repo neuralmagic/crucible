@@ -1,6 +1,4 @@
-use crate::response::{
-    ApiError, ErrorBody, FieldError, Json, ValidationErrorBody, invalid_fields, not_found,
-};
+use crate::response::{ApiError, ApiResult, ErrorBody, FieldError, Json, ValidationErrorBody};
 
 use crate::api::state::*;
 
@@ -10,15 +8,17 @@ use crate::authz::decision::Resource;
 
 use crate::authz::model::Principal;
 
+use crate::launches::api::{Owner, Placement, enabled_label, missing};
+
+use crate::model::Trigger;
+
 use crate::launches::webhooks::transform::{Input, Transform};
 
 use crate::launches::webhooks::verify::{MintError, Verifier, VerifierKind};
 
 use crate::launches::webhooks::{Delivery, SaveError, Webhook};
 
-use crate::playbooks::api::admission::{
-    Admissible, AuthorizedLaunch, LaunchRequest, admit_pack, decide_launch,
-};
+use crate::playbooks::api::admission::{Admissible, AuthorizedLaunch, LaunchRequest, admit_pack};
 
 use crate::playbooks::registry::PlaybookRow;
 
@@ -333,16 +333,16 @@ fn delivery_url(state: &ApiState, id: &str, kind: VerifierKind, secret: &str) ->
     })
 }
 
-fn save_refusal(e: SaveError) -> Response {
+fn save_refusal(e: SaveError) -> ApiError {
     match e {
         SaveError::Mint(e @ MintError::NoWebhookKey(_)) => {
-            invalid_fields(vec![field_error("verifier", e.to_string())])
+            ApiError::invalid_fields(vec![field_error("verifier", e.to_string())])
         }
         e @ SaveError::VerifierFixed => {
-            invalid_fields(vec![field_error("verifier", e.to_string())])
+            ApiError::invalid_fields(vec![field_error("verifier", e.to_string())])
         }
         SaveError::Internal(e) => crate::launches::api::save_failed(e),
-        other => ApiError::from(anyhow::Error::new(other)).into_response(),
+        other => ApiError::from(anyhow::Error::new(other)),
     }
 }
 
@@ -353,7 +353,6 @@ struct AuthorizedWebhook {
     derive: serde_json::Map<String, serde_json::Value>,
 }
 
-#[allow(clippy::result_large_err)]
 fn check_verifier(body: &WebhookBody) -> Result<Verifier, Vec<FieldError>> {
     let kind = VerifierKind::parse(&body.verifier)
         .map_err(|e| vec![field_error("verifier", e.to_string())])?;
@@ -387,12 +386,11 @@ fn check_verifier(body: &WebhookBody) -> Result<Verifier, Vec<FieldError>> {
 
 /// Validate a webhook body: the verifier, the bounds, and the transform here, the launch half
 /// through the same [`admit_pack`] a form POST, a schedule, and a watch use.
-#[allow(clippy::result_large_err)]
 async fn authorize_webhook(
     state: &ApiState,
     caller: &crate::authz::Caller,
     body: &WebhookBody,
-) -> Result<AuthorizedWebhook, Response> {
+) -> ApiResult<AuthorizedWebhook> {
     let mut refused = Vec::new();
     let verifier = match check_verifier(body) {
         Ok(v) => Some(v),
@@ -473,7 +471,7 @@ async fn authorize_webhook(
             verifier,
             derive,
         }),
-        _ => Err(invalid_fields(refused)),
+        _ => Err(ApiError::invalid_fields(refused)),
     }
 }
 
@@ -483,24 +481,12 @@ fn new_webhook<'a>(
     saver: &'a crate::playbooks::api::saver::Saver,
 ) -> crate::launches::webhooks::NewWebhook<'a> {
     crate::launches::webhooks::NewWebhook {
-        standing: crate::launches::standing::NewStanding {
-            playbook: &authorized.launch.pack.id,
-            target: crate::launches::standing::StandingTarget::Adopted(
-                authorized.launch.pack.revision(),
-            ),
-            eligible_draft_version: None,
-            params: &authorized.launch.params,
-            schema_digest: &authorized.launch.pack.schema_digest,
-            bounds: &authorized.launch.bounds,
-            advance_dedupe: false,
-            enabled: body.enabled,
-            created_by: saver.actor.as_deref(),
-            owner_principal: saver.owner_principal.as_deref(),
-            owner_groups: Some(&saver.groups),
-            dispatch_target: Some(&saver.dispatch_target),
-            agent_provider: saver.provider.as_deref(),
-            agent_model: saver.model.as_deref(),
-        },
+        standing: crate::launches::api::new_standing(
+            &authorized.launch,
+            saver,
+            body.enabled,
+            false,
+        ),
         verifier: &authorized.verifier,
         filter: &body.filter,
         dedupe: &body.dedupe,
@@ -518,32 +504,23 @@ fn resource_of(w: &Webhook) -> Resource {
     )
 }
 
-#[allow(clippy::result_large_err)]
-async fn audit(
-    state: &ApiState,
-    id: &str,
-    from: &str,
-    to: &str,
-    reason: &str,
-    actor: Option<&str>,
-) -> Result<(), Response> {
-    state
-        .audit_required(
-            crate::event_log::Event::now(
-                &crate::model::Trigger::Webhook.event_key(id),
-                from,
-                to,
-                Some(reason),
-                None,
-            )
-            .by(actor),
-        )
-        .await
-        .map_err(|e| ApiError::from(e).into_response())
+impl WebhookBody {
+    fn placement(&self) -> Placement<'_> {
+        Placement {
+            dispatch_target: self.dispatch_target.as_deref(),
+            provider: self.provider.as_deref(),
+            model: self.model.as_deref(),
+        }
+    }
 }
 
-fn state_of(enabled: bool) -> &'static str {
-    if enabled { "enabled" } else { "disabled" }
+fn reason(webhook: &Webhook) -> String {
+    format!(
+        "playbook {} on {} deliveries as {}",
+        webhook.core.playbook,
+        webhook.verifier.as_str(),
+        webhook.core.adopted_label()
+    )
 }
 
 /// Create a webhook and mint its secret. The secret is in this response and nowhere else.
@@ -564,74 +541,38 @@ pub(crate) async fn create_webhook(
     groups: crate::identity::auth::Groups,
     caller: crate::authz::Caller,
     axum::Json(body): axum::Json<WebhookBody>,
-) -> Response {
-    let authorized = match authorize_webhook(&state, &caller, &body).await {
-        Ok(ok) => ok,
-        Err(refusal) => return refusal,
-    };
-    let saver = match crate::playbooks::api::saver::resolve_saver(
+) -> ApiResult<Response> {
+    let authorized = authorize_webhook(&state, &caller, &body).await?;
+    let saver = crate::launches::api::saver(
         &state,
         &caller,
         &groups,
-        crate::playbooks::api::saver::Ownership::Snapshot {
+        Owner::New {
             asked: body.owner.as_deref(),
         },
-        crate::playbooks::api::saver::SaverRequest {
-            agent: authorized.launch.pack.agent.clone(),
-            dispatch_target: body.dispatch_target.as_deref(),
-            provider: body.provider.as_deref(),
-            model: body.model.as_deref(),
-        },
+        &authorized.launch,
+        body.placement(),
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(refusal) => return refusal.into_response(),
-    };
-    if let Err(denied) = crate::authz::owner::decide_create(
-        &state,
-        &caller,
-        ResourceType::StandingLaunch,
-        &Principal::stored(saver.owner_principal.as_deref()),
-    )
-    .await
-    {
-        return denied.into_response();
-    }
-    if let Err(denied) = decide_launch(&state, &caller, authorized.launch.pack.target()).await {
-        return denied;
-    }
-    let created = match crate::launches::webhooks::create(
+    .await?;
+    let created = crate::launches::webhooks::create(
         state.db.pool(),
         state.webhook_keys.as_deref(),
         &new_webhook(&authorized, &body, &saver),
     )
     .await
-    {
-        Ok(created) => created,
-        Err(e) => return save_refusal(e),
-    };
+    .map_err(save_refusal)?;
     let webhook = created.webhook;
-    let reason = format!(
-        "playbook {} on {} deliveries as {}",
-        webhook.core.playbook,
-        webhook.verifier.as_str(),
-        webhook.core.adopted_label()
-    );
-    if let Err(refusal) = audit(
+    crate::launches::api::audit(
         &state,
+        Trigger::Webhook,
         &webhook.core.id,
-        "new",
-        state_of(webhook.core.enabled),
-        &reason,
+        ("new", enabled_label(webhook.core.enabled)),
+        &reason(&webhook),
         saver.actor.as_deref(),
     )
-    .await
-    {
-        return refusal;
-    }
+    .await?;
     let url = delivery_url(&state, &webhook.core.id, webhook.verifier, &created.secret);
-    (
+    Ok((
         StatusCode::CREATED,
         Json(WebhookSecretDto {
             webhook: dto(&state, webhook),
@@ -639,7 +580,7 @@ pub(crate) async fn create_webhook(
             delivery_url: url,
         }),
     )
-        .into_response()
+        .into_response())
 }
 
 /// `GET /api/webhooks` — the webhooks the caller may read, enabled first.
@@ -693,17 +634,14 @@ pub(crate) async fn list_webhook_presets() -> Json<Vec<WebhookPresetDto>> {
     )
 }
 
-#[allow(clippy::result_large_err)]
 async fn readable_webhook(
     state: &ApiState,
     caller: &crate::authz::Caller,
     id: &str,
     verb: Verb,
-) -> Result<Webhook, Response> {
-    let row = crate::launches::webhooks::get(state.db.pool(), id)
-        .await
-        .map_err(|e| ApiError::from(e).into_response())?;
-    crate::authz::owner::decide_row(
+) -> ApiResult<Webhook> {
+    let row = crate::launches::webhooks::get(state.db.pool(), id).await?;
+    Ok(crate::authz::owner::decide_row(
         state,
         caller,
         ResourceType::StandingLaunch,
@@ -712,8 +650,7 @@ async fn readable_webhook(
         row,
         |w| Principal::stored(w.core.owner_principal.as_deref()),
     )
-    .await
-    .map_err(IntoResponse::into_response)
+    .await?)
 }
 
 /// `GET /api/webhooks/{id}` — one webhook, the source an edit form prefills from.
@@ -730,11 +667,9 @@ pub(crate) async fn get_webhook(
     State(state): State<ApiState>,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
-) -> Response {
-    match readable_webhook(&state, &caller, &id, Verb::Read).await {
-        Ok(w) => Json(dto(&state, w)).into_response(),
-        Err(refusal) => refusal,
-    }
+) -> ApiResult<Json<WebhookDto>> {
+    let webhook = readable_webhook(&state, &caller, &id, Verb::Read).await?;
+    Ok(Json(dto(&state, webhook)))
 }
 
 /// Replace a webhook: the launch, the transform, and the bounds. The verifier and its secret stay;
@@ -758,106 +693,61 @@ pub(crate) async fn update_webhook(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<WebhookBody>,
-) -> Response {
-    let snapshot = match crate::launches::api::authorize_standing(
+) -> ApiResult<Json<WebhookDto>> {
+    let snapshot = crate::launches::api::authorize_standing(
         &state,
         &caller,
+        Trigger::Webhook,
         &id,
         Verb::Update,
-        &format!("no webhook {id:?}"),
     )
-    .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(refusal) => return refusal,
-    };
-    let prior = match crate::launches::webhooks::get(state.db.pool(), &id).await {
-        Ok(Some(prior)) => prior,
-        Ok(None) => return not_found(format!("no webhook {id:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let authorized = match authorize_webhook(&state, &caller, &body).await {
-        Ok(ok) => ok,
-        Err(refusal) => return refusal,
-    };
-    let saver = match crate::playbooks::api::saver::resolve_saver(
+    .await?;
+    let prior = crate::launches::webhooks::get(state.db.pool(), &id)
+        .await?
+        .ok_or_else(|| missing(Trigger::Webhook, &id))?;
+    let authorized = authorize_webhook(&state, &caller, &body).await?;
+    let transform_kept = prior.core.adopts(&authorized.launch.pack)
+        && prior.filter == body.filter
+        && prior.dedupe == body.dedupe
+        && prior.derive == serde_json::Value::Object(authorized.derive.clone())
+        && prior.max_launches_per_hour == body.max_launches_per_hour;
+    let saver = crate::launches::api::saver(
         &state,
         &caller,
         &groups,
-        crate::playbooks::api::saver::Ownership::Keep {
-            principal: snapshot.principal.as_deref(),
-            groups: snapshot.groups.as_ref(),
+        Owner::Kept {
+            snapshot: &snapshot,
+            prior: transform_kept.then(|| prior.core.terms()),
         },
-        crate::playbooks::api::saver::SaverRequest {
-            agent: authorized.launch.pack.agent.clone(),
-            dispatch_target: body.dispatch_target.as_deref(),
-            provider: body.provider.as_deref(),
-            model: body.model.as_deref(),
-        },
+        &authorized.launch,
+        body.placement(),
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let firing_changed = prior.core.playbook != authorized.launch.pack.id
-        || !prior.core.adopts(&authorized.launch.pack)
-        || prior.core.params != authorized.launch.params
-        || prior.core.dispatch_target.as_deref() != Some(saver.dispatch_target.as_str())
-        || prior.core.agent_provider != saver.provider
-        || prior.core.agent_model != saver.model
-        || prior.filter != body.filter
-        || prior.dedupe != body.dedupe
-        || prior.derive != serde_json::Value::Object(authorized.derive.clone())
-        || prior.max_launches_per_hour != body.max_launches_per_hour;
-    if firing_changed
-        && let Err(denied) = decide_launch(&state, &caller, authorized.launch.pack.target()).await
-    {
-        return denied;
-    }
+    .await?;
     if prior.verifier() != authorized.verifier {
-        return save_refusal(SaveError::VerifierFixed);
+        return Err(save_refusal(SaveError::VerifierFixed));
     }
-    let webhook = match crate::launches::webhooks::update(
+    let webhook = crate::launches::webhooks::update(
         state.db.pool(),
         &id,
         &new_webhook(&authorized, &body, &saver),
     )
     .await
-    {
-        Ok(Some(updated)) => updated,
-        Ok(None) => return not_found(format!("no webhook {id:?}")),
-        Err(e) => return save_refusal(e),
-    };
-    if !webhook.core.enabled
-        && let Err(e) = crate::launches::webhooks::settle_pending(
-            state.db.pool(),
-            &id,
-            "the webhook is disabled",
-        )
-        .await
-    {
-        return ApiError::from(e).into_response();
+    .map_err(save_refusal)?
+    .ok_or_else(|| missing(Trigger::Webhook, &id))?;
+    if !webhook.core.enabled {
+        crate::launches::webhooks::settle_pending(state.db.pool(), &id, "the webhook is disabled")
+            .await?;
     }
-    let reason = format!(
-        "playbook {} on {} deliveries as {}",
-        webhook.core.playbook,
-        webhook.verifier.as_str(),
-        webhook.core.adopted_label()
-    );
-    if let Err(refusal) = audit(
+    crate::launches::api::audit(
         &state,
+        Trigger::Webhook,
         &id,
-        "edited",
-        state_of(webhook.core.enabled),
-        &reason,
+        ("edited", enabled_label(webhook.core.enabled)),
+        &reason(&webhook),
         saver.actor.as_deref(),
     )
-    .await
-    {
-        return refusal;
-    }
-    Json(dto(&state, webhook)).into_response()
+    .await?;
+    Ok(Json(dto(&state, webhook)))
 }
 
 /// Delete a webhook. Its deliveries and consumed keys go with it; the launches it made stay.
@@ -876,34 +766,8 @@ pub(crate) async fn delete_webhook(
     identity: crate::identity::session::Identity,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
-) -> Response {
-    if let Err(refusal) = readable_webhook(&state, &caller, &id, Verb::Delete).await {
-        return refusal;
-    }
-    if let Err(e) =
-        crate::launches::webhooks::settle_pending(state.db.pool(), &id, "the webhook is deleted")
-            .await
-    {
-        return ApiError::from(e).into_response();
-    }
-    match crate::launches::standing::delete(state.db.pool(), &id).await {
-        Ok(true) => {}
-        Ok(false) => return not_found(format!("no webhook {id:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
-    }
-    if let Err(refusal) = audit(
-        &state,
-        &id,
-        "enabled",
-        "deleted",
-        "webhook deleted",
-        identity.as_deref(),
-    )
-    .await
-    {
-        return refusal;
-    }
-    StatusCode::NO_CONTENT.into_response()
+) -> ApiResult<StatusCode> {
+    crate::launches::api::delete(&state, &caller, &identity, Trigger::Webhook, &id).await
 }
 
 /// Pause or resume a webhook without re-authorizing it. A paused webhook's address answers not
@@ -925,44 +789,24 @@ pub(crate) async fn set_webhook_enabled(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<WebhookEnabledBody>,
-) -> Response {
-    if let Err(refusal) = readable_webhook(&state, &caller, &id, Verb::Update).await {
-        return refusal;
+) -> ApiResult<Json<WebhookDto>> {
+    crate::launches::api::set_enabled(
+        &state,
+        &caller,
+        &identity,
+        Trigger::Webhook,
+        &id,
+        body.enabled,
+    )
+    .await?;
+    if !body.enabled {
+        crate::launches::webhooks::settle_pending(state.db.pool(), &id, "the webhook is disabled")
+            .await?;
     }
-    let prior =
-        match crate::launches::standing::set_enabled(state.db.pool(), &id, body.enabled).await {
-            Ok(Some(prior)) => prior,
-            Ok(None) => return not_found(format!("no webhook {id:?}")),
-            Err(e) => return ApiError::from(e).into_response(),
-        };
-    if !body.enabled
-        && let Err(e) = crate::launches::webhooks::settle_pending(
-            state.db.pool(),
-            &id,
-            "the webhook is disabled",
-        )
-        .await
-    {
-        return ApiError::from(e).into_response();
-    }
-    if prior != body.enabled
-        && let Err(refusal) = audit(
-            &state,
-            &id,
-            state_of(prior),
-            state_of(body.enabled),
-            "by request",
-            identity.as_deref(),
-        )
-        .await
-    {
-        return refusal;
-    }
-    match crate::launches::webhooks::get(state.db.pool(), &id).await {
-        Ok(Some(w)) => Json(dto(&state, w)).into_response(),
-        Ok(None) => not_found(format!("no webhook {id:?}")),
-        Err(e) => ApiError::from(e).into_response(),
-    }
+    let webhook = crate::launches::webhooks::get(state.db.pool(), &id)
+        .await?
+        .ok_or_else(|| missing(Trigger::Webhook, &id))?;
+    Ok(Json(dto(&state, webhook)))
 }
 
 /// Replace a webhook's secret. Deliveries signed or addressed with the old one are refused from
@@ -983,46 +827,34 @@ pub(crate) async fn rotate_webhook_secret(
     identity: crate::identity::session::Identity,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
-) -> Response {
-    if let Err(refusal) = readable_webhook(&state, &caller, &id, Verb::Update).await {
-        return refusal;
-    }
-    let secret = match crate::launches::webhooks::rotate_secret(
+) -> ApiResult<Json<WebhookSecretDto>> {
+    readable_webhook(&state, &caller, &id, Verb::Update).await?;
+    let secret = crate::launches::webhooks::rotate_secret(
         state.db.pool(),
         state.webhook_keys.as_deref(),
         &id,
     )
     .await
-    {
-        Ok(Some(secret)) => secret,
-        Ok(None) => return not_found(format!("no webhook {id:?}")),
-        Err(e) => return save_refusal(e),
-    };
-    if let Err(refusal) = audit(
+    .map_err(save_refusal)?
+    .ok_or_else(|| missing(Trigger::Webhook, &id))?;
+    crate::launches::api::audit(
         &state,
+        Trigger::Webhook,
         &id,
-        "secret",
-        "replaced",
+        ("secret", "replaced"),
         "secret replaced",
         identity.as_deref(),
     )
-    .await
-    {
-        return refusal;
-    }
-    match crate::launches::webhooks::get(state.db.pool(), &id).await {
-        Ok(Some(w)) => {
-            let url = delivery_url(&state, &id, w.verifier, &secret);
-            Json(WebhookSecretDto {
-                webhook: dto(&state, w),
-                secret,
-                delivery_url: url,
-            })
-            .into_response()
-        }
-        Ok(None) => not_found(format!("no webhook {id:?}")),
-        Err(e) => ApiError::from(e).into_response(),
-    }
+    .await?;
+    let webhook = crate::launches::webhooks::get(state.db.pool(), &id)
+        .await?
+        .ok_or_else(|| missing(Trigger::Webhook, &id))?;
+    let url = delivery_url(&state, &id, webhook.verifier, &secret);
+    Ok(Json(WebhookSecretDto {
+        webhook: dto(&state, webhook),
+        secret,
+        delivery_url: url,
+    }))
 }
 
 /// A page of a webhook's deliveries.
@@ -1053,25 +885,18 @@ pub(crate) async fn list_webhook_deliveries(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     axum::extract::Query(page): axum::extract::Query<DeliveriesQuery>,
-) -> Response {
-    if let Err(refusal) = readable_webhook(&state, &caller, &id, Verb::Read).await {
-        return refusal;
-    }
+) -> ApiResult<Json<Vec<WebhookDeliveryDto>>> {
+    readable_webhook(&state, &caller, &id, Verb::Read).await?;
     let limit = page
         .limit
         .unwrap_or(crate::launches::webhooks::LIST_LIMIT)
         .clamp(1, crate::launches::webhooks::LIST_LIMIT);
-    match crate::launches::webhooks::deliveries(state.db.pool(), &id, page.before.as_deref(), limit)
-        .await
-    {
-        Ok(rows) => Json(
-            rows.into_iter()
-                .map(WebhookDeliveryDto::from)
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => ApiError::from(e).into_response(),
-    }
+    let rows =
+        crate::launches::webhooks::deliveries(state.db.pool(), &id, page.before.as_deref(), limit)
+            .await?;
+    Ok(Json(
+        rows.into_iter().map(WebhookDeliveryDto::from).collect(),
+    ))
 }
 
 /// Run a transform on a sample delivery and say what each part makes of it. Nothing is stored.
@@ -1084,12 +909,11 @@ pub(crate) async fn list_webhook_deliveries(
         (status = 422, description = "An expression was refused", body = ValidationErrorBody)
     )
 )]
-pub(crate) async fn preview_webhook(axum::Json(body): axum::Json<WebhookPreviewBody>) -> Response {
-    let transform = match Transform::compile(&body.filter, &body.dedupe, &derive_map(&body.derive))
-    {
-        Ok(t) => t,
-        Err(refused) => return invalid_fields(refused),
-    };
+pub(crate) async fn preview_webhook(
+    axum::Json(body): axum::Json<WebhookPreviewBody>,
+) -> ApiResult<Json<WebhookPreviewDto>> {
+    let transform = Transform::compile(&body.filter, &body.dedupe, &derive_map(&body.derive))
+        .map_err(ApiError::invalid_fields)?;
     let headers: serde_json::Map<String, serde_json::Value> = body
         .headers
         .into_iter()
@@ -1101,12 +925,11 @@ pub(crate) async fn preview_webhook(axum::Json(body): axum::Json<WebhookPreviewB
         headers: &headers,
         received_at: &crate::clock::now_rfc3339(),
     });
-    Json(WebhookPreviewDto {
+    Ok(Json(WebhookPreviewDto {
         filter: evaluated.filter.into(),
         dedupe: evaluated.dedupe.into(),
         derive: evaluated.params.map(serde_json::Value::Object).into(),
-    })
-    .into_response()
+    }))
 }
 
 /// A body to check: the expressions of a transform, with no sample.

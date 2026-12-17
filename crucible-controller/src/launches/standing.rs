@@ -159,6 +159,27 @@ impl Standing {
             (None, _) => self.adopted_tar_digest.as_deref() == Some(pack.tar_digest.as_str()),
         }
     }
+
+    pub(crate) fn terms(&self) -> FiringTerms<'_> {
+        FiringTerms {
+            playbook: &self.playbook,
+            params: &self.params,
+            dispatch_target: self.dispatch_target.as_deref(),
+            provider: self.agent_provider.as_deref(),
+            model: self.agent_model.as_deref(),
+        }
+    }
+}
+
+/// What a standing launch's firings launch: the pack, the values, and where they dispatch. An edit
+/// that changes any of them is decided as a launch of its own.
+#[derive(Debug, PartialEq)]
+pub(crate) struct FiringTerms<'a> {
+    pub playbook: &'a str,
+    pub params: &'a serde_json::Value,
+    pub dispatch_target: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
 }
 
 /// How an audit line names what a standing row adopted: the rev, and the tree when it is not the
@@ -239,9 +260,11 @@ pub(crate) async fn insert(
 }
 
 /// Replace the authorization under `id`. The failure count starts over: an edited row is not still
-/// N failures deep into the run it used to be. `false` when there is no row under that id.
+/// N failures deep into the run it used to be. `false` when there is no `trigger` row under that
+/// id.
 pub(crate) async fn replace(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    trigger: Trigger,
     id: &str,
     new: &NewStanding<'_>,
     now: &str,
@@ -261,7 +284,7 @@ pub(crate) async fn replace(
             adopted_tree_digest = p.tree_digest, adopted_variant = p.variant, max_queue = $18
         FROM (VALUES (1)) one
         LEFT JOIN playbooks p ON p.id = $2 AND $3 = 'adopted'
-        WHERE c.id = $1
+        WHERE c.id = $1 AND c.trigger = $19
         "#,
     )
     .bind(id)
@@ -287,6 +310,7 @@ pub(crate) async fn replace(
             .as_ref()
             .map(crate::model::MaxQueue::as_str),
     )
+    .bind(trigger.as_str())
     .execute(&mut **tx)
     .await
     .context("replace standing launch")?;
@@ -294,18 +318,25 @@ pub(crate) async fn replace(
 }
 
 /// Flip `enabled` without touching the authorization. `None` when there is no row under that id.
-pub(crate) async fn set_enabled(pool: &PgPool, id: &str, enabled: bool) -> Result<Option<bool>> {
+pub(crate) async fn set_enabled(
+    pool: &PgPool,
+    trigger: Trigger,
+    id: &str,
+    enabled: bool,
+) -> Result<Option<bool>> {
     let now = crate::clock::now_rfc3339();
     let prior: Option<bool> = sqlx::query_scalar(
         "UPDATE playbook_standing_launches c SET enabled = $2, updated_at = $3,
              consecutive_failures = CASE WHEN $2 THEN 0 ELSE consecutive_failures END
-         FROM (SELECT id, enabled FROM playbook_standing_launches WHERE id = $1) prior
+         FROM (SELECT id, enabled FROM playbook_standing_launches WHERE id = $1 AND trigger = $4)
+             prior
          WHERE c.id = prior.id
          RETURNING prior.enabled",
     )
     .bind(id)
     .bind(enabled)
     .bind(&now)
+    .bind(trigger.as_str())
     .fetch_optional(pool)
     .await
     .context("set standing launch enabled")?;
@@ -314,12 +345,14 @@ pub(crate) async fn set_enabled(pool: &PgPool, id: &str, enabled: bool) -> Resul
 
 /// Delete the core row; the sidecar cascades. `false` when there was none under that id. The
 /// launches it already fired are ordinary runs and stay.
-pub(crate) async fn delete(pool: &PgPool, id: &str) -> Result<bool> {
-    let deleted = sqlx::query("DELETE FROM playbook_standing_launches WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("delete standing launch")?;
+pub(crate) async fn delete(pool: &PgPool, trigger: Trigger, id: &str) -> Result<bool> {
+    let deleted =
+        sqlx::query("DELETE FROM playbook_standing_launches WHERE id = $1 AND trigger = $2")
+            .bind(id)
+            .bind(trigger.as_str())
+            .execute(pool)
+            .await
+            .context("delete standing launch")?;
     Ok(deleted.rows_affected() > 0)
 }
 
@@ -601,11 +634,17 @@ pub(crate) struct OwnerSnapshot {
     pub groups: Option<serde_json::Value>,
 }
 
-pub(crate) async fn owner_snapshot(pool: &PgPool, id: &str) -> Result<Option<OwnerSnapshot>> {
+pub(crate) async fn owner_snapshot(
+    pool: &PgPool,
+    trigger: Trigger,
+    id: &str,
+) -> Result<Option<OwnerSnapshot>> {
     sqlx::query_as::<_, (Option<String>, Option<serde_json::Value>)>(
-        "SELECT owner_principal, owner_groups FROM playbook_standing_launches WHERE id = $1",
+        "SELECT owner_principal, owner_groups FROM playbook_standing_launches
+         WHERE id = $1 AND trigger = $2",
     )
     .bind(id)
+    .bind(trigger.as_str())
     .fetch_optional(pool)
     .await
     .context("read a standing launch's owner snapshot")

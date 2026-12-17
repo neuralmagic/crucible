@@ -401,7 +401,7 @@ pub(crate) async fn create_playbook_draft(
         )
         .await
     {
-        return refused;
+        return refused.into_response();
     }
     let seed = match template.as_deref() {
         Some(t) => crate::playbooks::drafts::DraftSeed::Template {
@@ -443,7 +443,7 @@ pub(crate) async fn create_playbook_draft(
         .await;
     let catalog = match crate::playbooks::api::registry::catalog(&state).await {
         Ok(c) => c,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     (
         StatusCode::CREATED,
@@ -1173,7 +1173,7 @@ pub(crate) async fn save_playbook_draft(
     }
     let catalog = match crate::playbooks::api::registry::catalog(&state).await {
         Ok(c) => c,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     let mut files = body.files;
     let backends = crate::calls::api::backends(&state);
@@ -1629,7 +1629,7 @@ pub(crate) async fn launch_playbook_draft(
     .await
     {
         Ok(a) => a,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     let head = authorized.pack;
     let bounds = authorized.bounds;
@@ -1659,7 +1659,7 @@ pub(crate) async fn launch_playbook_draft(
     .await
     {
         Ok(v) => v,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     let rerun = match crate::runs::api::rerun::admit_launch(
         &state,
@@ -2037,7 +2037,7 @@ pub(crate) async fn publish_playbook_draft(
         )
         .await
     {
-        return refused;
+        return refused.into_response();
     }
     let (version, tree) =
         match crate::playbooks::drafts::newest_compiling(state.db.pool(), &id).await {

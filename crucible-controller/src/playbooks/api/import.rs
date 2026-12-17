@@ -370,7 +370,7 @@ pub(crate) async fn propose_pack_import(
         .await;
     let catalog = match crate::playbooks::api::registry::catalog(&state).await {
         Ok(c) => c,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     let actions = match import_actions(&state, &caller, &import).await {
         Ok(a) => a,
@@ -507,7 +507,7 @@ pub(crate) async fn compile_pack_import(
     }
     let catalog = match crate::playbooks::api::registry::catalog(&state).await {
         Ok(c) => c,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     match crate::playbooks::imports::compile(state.db.pool(), &id, body.params).await {
         Ok(preview) => Json(ImportCompileDto {
@@ -578,7 +578,7 @@ pub(crate) async fn register_pack_import(
         )
         .await
     {
-        return refused;
+        return refused.into_response();
     }
     let actor = identity.as_deref();
     let git = match crate::playbooks::registry::PackGit::resolve(state.pack_pr_app.as_ref()).await {
@@ -663,7 +663,7 @@ pub(crate) async fn discard_pack_import(
         .await;
     let catalog = match crate::playbooks::api::registry::catalog(&state).await {
         Ok(c) => c,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     let actions = match import_actions(&state, &caller, &import).await {
         Ok(a) => a,
@@ -804,7 +804,7 @@ pub(crate) async fn create_draft_from_git(
         .await;
     let catalog = match crate::playbooks::api::registry::catalog(&state).await {
         Ok(c) => c,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     (
         StatusCode::CREATED,
@@ -889,7 +889,7 @@ pub(crate) async fn draft_from_pack_import(
         .await;
     let catalog = match crate::playbooks::api::registry::catalog(&state).await {
         Ok(c) => c,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     (
         StatusCode::CREATED,

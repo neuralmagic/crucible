@@ -668,7 +668,7 @@ mod tests {
             "a held row is left out"
         );
 
-        standing::set_enabled(&pool, &later.id, false).await?;
+        standing::set_enabled(&pool, Trigger::Deferred, &later.id, false).await?;
         assert_eq!(
             OneShotTrigger
                 .next_due(&db, std::slice::from_ref(&earlier.id))

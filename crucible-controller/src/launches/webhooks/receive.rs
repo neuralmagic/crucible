@@ -368,13 +368,22 @@ mod tests {
         )
         .await;
         let disabled = webhook(&pool, &keys, VerifierKind::PathToken, None).await;
-        crate::launches::standing::set_enabled(&pool, &disabled.webhook.core.id, false)
-            .await
-            .expect("disable");
+        crate::launches::standing::set_enabled(
+            &pool,
+            crate::model::Trigger::Webhook,
+            &disabled.webhook.core.id,
+            false,
+        )
+        .await
+        .expect("disable");
         let deleted = webhook(&pool, &keys, VerifierKind::PathToken, None).await;
-        crate::launches::standing::delete(&pool, &deleted.webhook.core.id)
-            .await
-            .expect("delete");
+        crate::launches::standing::delete(
+            &pool,
+            crate::model::Trigger::Webhook,
+            &deleted.webhook.core.id,
+        )
+        .await
+        .expect("delete");
         let state = HooksState::new(pool.clone(), Some(keys));
         let token_id = &token.webhook.core.id;
         let signed_id = &signed.webhook.core.id;
@@ -522,7 +531,7 @@ mod tests {
         .expect("key");
 
         assert!(
-            crate::launches::standing::delete(&pool, &id)
+            crate::launches::standing::delete(&pool, crate::model::Trigger::Webhook, &id)
                 .await
                 .expect("delete")
         );

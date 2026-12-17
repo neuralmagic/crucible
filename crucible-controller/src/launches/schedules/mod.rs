@@ -342,6 +342,16 @@ impl Schedule {
             self.adopted_tree_digest.as_deref(),
         )
     }
+
+    pub(crate) fn terms(&self) -> standing::FiringTerms<'_> {
+        standing::FiringTerms {
+            playbook: &self.playbook,
+            params: &self.params,
+            dispatch_target: self.dispatch_target.as_deref(),
+            provider: self.agent_provider.as_deref(),
+            model: self.agent_model.as_deref(),
+        }
+    }
 }
 
 /// The column set every read projects: the core row beside the sidecar.
@@ -460,16 +470,18 @@ impl ScheduleStore {
             .begin()
             .await
             .context("update schedule: begin")?;
-        let prior_playbook: Option<String> =
-            sqlx::query_scalar("SELECT playbook FROM playbook_standing_launches WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .context("update schedule: prior playbook")?;
+        let prior_playbook: Option<String> = sqlx::query_scalar(
+            "SELECT playbook FROM playbook_standing_launches WHERE id = $1 AND trigger = $2",
+        )
+        .bind(id)
+        .bind(Trigger::Schedule.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .context("update schedule: prior playbook")?;
         let Some(prior_playbook) = prior_playbook else {
             return Ok(None);
         };
-        if !standing::replace(&mut tx, id, &new.standing, &updated_at).await? {
+        if !standing::replace(&mut tx, Trigger::Schedule, id, &new.standing, &updated_at).await? {
             return Ok(None);
         }
         let cursor_from = new.cursor.map(|c| c.source());
@@ -532,10 +544,6 @@ impl ScheduleStore {
 
     /// Delete a schedule. `false` when there was none under that id. The launches it already fired
     /// are ordinary runs and stay.
-    pub(crate) async fn delete(&self, id: &str) -> Result<bool> {
-        standing::delete(self.db.pool(), id).await
-    }
-
     /// Make an enabled schedule due at `now`, so the next sweep fires it as it would a cron
     /// window. A window already overdue keeps its own time. Refused while a launch that may
     /// advance its cursor is in flight: the last run to finish writes the cursor, so two firings
@@ -3416,8 +3424,8 @@ mod tests {
         assert_eq!(updated.consecutive_failures, 0);
 
         let store = ScheduleStore::new(Db::new(pool.clone()));
-        assert!(store.delete(&stored.id).await?);
-        assert!(!store.delete(&stored.id).await?);
+        assert!(standing::delete(&pool, Trigger::Schedule, &stored.id).await?);
+        assert!(!standing::delete(&pool, Trigger::Schedule, &stored.id).await?);
         assert!(store.get(&stored.id).await?.is_none());
         Ok(())
     }
@@ -3677,7 +3685,7 @@ mod tests {
             "a held schedule is left out"
         );
 
-        standing::set_enabled(&pool, &later.id, false).await?;
+        standing::set_enabled(&pool, Trigger::Schedule, &later.id, false).await?;
         assert_eq!(
             trigger
                 .next_due(&db, std::slice::from_ref(&earlier.id))
