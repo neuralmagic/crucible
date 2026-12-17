@@ -32,6 +32,8 @@ export interface ParamFieldSpec {
   choices: string[] | null;
   /// The bool param that must be true for this one to be supplied; greyed out and omitted otherwise.
   enabledBy: string | null;
+  /// The bool param that must be false for this one to be supplied; greyed out and omitted otherwise.
+  disabledBy: string | null;
   /// The task output the choices come from, and the latest passing run's value of it.
   choicesFrom: ChoicesSource | null;
   choicesSnapshot: Snapshot<string[] | Record<string, string[]>> | null;
@@ -276,12 +278,18 @@ export function parseParamsSchema(schema: unknown): ParsedParamsSchema {
       choices = spelled.map((item) => (item.ok ? (item.value ?? '') : ''));
     }
     const enabledBy = stringField(raw, 'x-enabled-by');
-    if (!enabledBy.ok) {
-      return { kind: 'unrenderable', reason: `param ${name} has a non-string x-enabled-by` };
+    const disabledBy = stringField(raw, 'x-disabled-by');
+    if (!enabledBy.ok || !disabledBy.ok) {
+      return { kind: 'unrenderable', reason: `param ${name} has a non-string x-enabled-by or x-disabled-by` };
     }
-    const gate = enabledBy.value === null ? undefined : properties[enabledBy.value];
-    if (enabledBy.value !== null && !(isRecord(gate) && gate.type === 'boolean')) {
-      return { kind: 'unrenderable', reason: `param ${name} is enabled by ${enabledBy.value}, which is not a declared bool` };
+    if (enabledBy.value !== null && disabledBy.value !== null) {
+      return { kind: 'unrenderable', reason: `param ${name} is both enabled and disabled by a gate` };
+    }
+    for (const [verb, gateName] of [['enabled', enabledBy.value], ['disabled', disabledBy.value]] as const) {
+      const gate = gateName === null ? undefined : properties[gateName];
+      if (gateName !== null && !(isRecord(gate) && gate.type === 'boolean')) {
+        return { kind: 'unrenderable', reason: `param ${name} is ${verb} by ${gateName}, which is not a declared bool` };
+      }
     }
     const choicesSpec = choicesSource(raw['x-choices-from']);
     const placeholderSpec = choicesSource(raw['x-placeholder-from']);
@@ -317,6 +325,7 @@ export function parseParamsSchema(schema: unknown): ParsedParamsSchema {
       multiline: multiline.value,
       choices,
       enabledBy: enabledBy.value,
+      disabledBy: disabledBy.value,
       choicesFrom,
       choicesSnapshot:
         choicesFrom === null ? null : snapshot(raw['x-choices-snapshot'], choicesShape(keyedChoices)),
@@ -354,19 +363,28 @@ export type ParamBlock =
   | { kind: 'field'; spec: ParamFieldSpec }
   | { kind: 'gated'; gate: ParamFieldSpec; fields: ParamFieldSpec[] };
 
-/// The form's blocks in declaration order. A boolean another field names in enabled_by renders once,
-/// as the head of a group at its first gated field's position, so the gate sits with what it unlocks.
+/// The bool param gating this one and the value it must hold for this one to be supplied.
+function gateOf(spec: ParamFieldSpec): { name: string; admits: boolean } | null {
+  if (spec.enabledBy !== null) return { name: spec.enabledBy, admits: true };
+  if (spec.disabledBy !== null) return { name: spec.disabledBy, admits: false };
+  return null;
+}
+
+/// The form's blocks in declaration order. A boolean another field names in enabled_by or
+/// disabled_by renders once, as the head of a group at its first gated field's position, so the
+/// gate sits with what it switches.
 export function paramBlocks(specs: readonly ParamFieldSpec[]): ParamBlock[] {
   const gates = new Map(
     specs
-      .filter((spec) => specs.some((other) => other.enabledBy === spec.name))
+      .filter((spec) => specs.some((other) => gateOf(other)?.name === spec.name))
       .map((spec) => [spec.name, spec])
   );
   const blocks: ParamBlock[] = [];
   const groups = new Map<string, ParamFieldSpec[]>();
   for (const spec of specs) {
     if (gates.has(spec.name)) continue;
-    const gate = spec.enabledBy === null ? undefined : gates.get(spec.enabledBy);
+    const gateName = gateOf(spec)?.name;
+    const gate = gateName === undefined ? undefined : gates.get(gateName);
     if (gate === undefined) {
       blocks.push({ kind: 'field', spec });
       continue;
@@ -445,9 +463,24 @@ export function refreshable(specs: readonly ParamFieldSpec[]): boolean {
   return specs.some((spec) => spec.choicesFrom !== null || spec.placeholderFrom !== null || spec.confirmFrom !== null);
 }
 
-/// Whether a gated param's switch is on, so its value is taken; an ungated param always is.
+/// Whether a gated param's switch is where it admits the param, so its value is taken; an ungated
+/// param always is.
 export function isEnabled(spec: ParamFieldSpec, values: Readonly<Record<string, string>>): boolean {
-  return spec.enabledBy === null || (values[spec.enabledBy] ?? '').trim().toLowerCase() === 'true';
+  const gate = gateOf(spec);
+  return gate === null || ((values[gate.name] ?? '').trim().toLowerCase() === 'true') === gate.admits;
+}
+
+/// The values a launch binds: a param its gate excludes is not sent, so it binds its default. Keyed
+/// options read their key from these, not from what a greyed-out input still holds.
+export function boundValues(
+  specs: readonly ParamFieldSpec[],
+  values: Readonly<Record<string, string>>
+): Record<string, string> {
+  const bound = { ...values };
+  for (const spec of specs) {
+    if (!isEnabled(spec, values)) bound[spec.name] = spec.defaultValue ?? '';
+  }
+  return bound;
 }
 
 /// Client-side convenience only. An unanchored `new RegExp` matches JSON Schema semantics, and a
@@ -508,9 +541,10 @@ export function trimmedParams(
   values: Readonly<Record<string, string>>
 ): Record<string, string> {
   const params: Record<string, string> = {};
+  const bound = boundValues(specs, values);
   for (const spec of specs) {
     const value = (values[spec.name] ?? '').trim();
-    const hidden = confirmation(spec, values)?.kind === 'hidden';
+    const hidden = confirmation(spec, bound)?.kind === 'hidden';
     if (!isEnabled(spec, values) || hidden || (value.length === 0 && !spec.required)) continue;
     params[spec.name] = value;
   }

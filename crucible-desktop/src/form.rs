@@ -79,11 +79,18 @@ pub struct Field {
     pub offer: Offer,
 }
 
+/// A bool field, and the value it must hold for the field it gates to be sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gate {
+    pub by: String,
+    pub admits: bool,
+}
+
 /// What a field offers beyond its kind, from the schema's `x-` keys.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Offer {
-    /// The bool field that must be on for this one to be sent (`x-enabled-by`).
-    pub enabled_by: Option<String>,
+    /// The bool field that switches whether this one is sent (`x-enabled-by`, `x-disabled-by`).
+    pub gate: Option<Gate>,
     /// Choices from the latest snapshot of a task output (`x-choices-snapshot`).
     pub snapshot: Option<Lists>,
     /// The choices are suggestions and any value is accepted (`x-allow-other`).
@@ -230,17 +237,20 @@ fn param_type(prop: &Value) -> Option<&str> {
 }
 
 fn offer(prop: &Value, props: &Map<String, Value>) -> Offer {
-    let enabled_by = prop
-        .get("x-enabled-by")
-        .and_then(Value::as_str)
-        .filter(|gate| {
+    let gate = [("x-enabled-by", true), ("x-disabled-by", false)]
+        .into_iter()
+        .find_map(|(key, admits)| Some((prop.get(key)?.as_str()?, admits)))
+        .filter(|(by, _)| {
             props
-                .get(*gate)
+                .get(*by)
                 .and_then(|g| g.get("type"))
                 .and_then(Value::as_str)
                 == Some("boolean")
         })
-        .map(str::to_string);
+        .map(|(by, admits)| Gate {
+            by: by.to_string(),
+            admits,
+        });
     let snapshot = prop.get("x-choices-from").and_then(|from| {
         let value = prop.get("x-choices-snapshot")?.get("value")?;
         match keyed_by(from, props)? {
@@ -276,7 +286,7 @@ fn offer(prop: &Value, props: &Map<String, Value>) -> Offer {
         from_task: ["x-choices-from", "x-placeholder-from", "x-confirm-from"]
             .iter()
             .any(|key| prop.get(*key).is_some()),
-        enabled_by,
+        gate,
         snapshot,
         confirm,
         allow_other: prop
@@ -318,6 +328,16 @@ fn entries<T>(value: &Value, read: impl Fn(&Value) -> Option<T>) -> Option<BTree
         .collect()
 }
 
+/// The text a launch binds for the key field `name`: its answer while it is sent, else its default.
+fn key_text(fields: &[Field], answers: &[Answer], name: &str) -> String {
+    match fields.iter().find(|f| f.name == name) {
+        Some(field) if !field.enabled(fields, answers) => field.default_text(),
+        _ => answer_to(fields, answers, name)
+            .map_or("", Answer::text)
+            .to_string(),
+    }
+}
+
 /// The answer to the field named `name`.
 fn answer_to<'a>(fields: &[Field], answers: &'a [Answer], name: &str) -> Option<&'a Answer> {
     fields
@@ -327,12 +347,11 @@ fn answer_to<'a>(fields: &[Field], answers: &'a [Answer], name: &str) -> Option<
 }
 
 impl Field {
-    /// Whether this field is sent: it has no gate, or its gate is on.
+    /// Whether this field is sent: it has no gate, or its gate holds the value that admits it.
     pub fn enabled(&self, fields: &[Field], answers: &[Answer]) -> bool {
-        self.offer
-            .enabled_by
-            .as_deref()
-            .is_none_or(|gate| matches!(answer_to(fields, answers, gate), Some(Answer::Flag(true))))
+        self.offer.gate.as_ref().is_none_or(|gate| {
+            matches!(answer_to(fields, answers, &gate.by), Some(Answer::Flag(on)) if *on == gate.admits)
+        })
     }
 
     /// Whether the form shows this field: it is sent, and it is not a confirmation nothing needs.
@@ -347,7 +366,7 @@ impl Field {
             Confirm::Unread => Confirmation::Optional,
             Confirm::Read(keyed) => match keyed
                 .entries
-                .get(answer_to(fields, answers, &keyed.by).map_or("", Answer::text))
+                .get(key_text(fields, answers, &keyed.by).as_str())
                 .map(|message| message.trim())
                 .filter(|message| !message.is_empty())
             {
@@ -380,7 +399,7 @@ impl Field {
             Lists::Keyed(keyed) => Some(
                 keyed
                     .entries
-                    .get(answer_to(fields, answers, &keyed.by).map_or("", Answer::text))
+                    .get(key_text(fields, answers, &keyed.by).as_str())
                     .cloned()
                     .unwrap_or_default(),
             ),
@@ -395,7 +414,7 @@ impl Field {
             .and_then(|keyed| {
                 keyed
                     .entries
-                    .get(answer_to(fields, answers, &keyed.by).map_or("", Answer::text))
+                    .get(key_text(fields, answers, &keyed.by).as_str())
             })
             .cloned()
             .unwrap_or_else(|| self.default_text())
@@ -1364,6 +1383,62 @@ mod tests {
         assert!(f[3].shown(&f, &with(true)));
     }
 
+    fn auto_release() -> serde_json::Value {
+        json!({
+            "properties": {
+                "auto": {"type": "boolean", "default": true},
+                "release": {"type": "string", "default": "3.0", "x-disabled-by": "auto"},
+                "component": {
+                    "type": "string",
+                    "x-choices-from": {"task": "sheet", "field": "components", "keyed_by": "release"},
+                    "x-choices-snapshot": {"value": {"3.0": ["vllm"], "3.1": ["llm-d"]}}
+                },
+                "branch": {
+                    "type": "string",
+                    "x-placeholder-from": {"task": "sheet", "field": "branches", "keyed_by": "release"},
+                    "x-placeholder-snapshot": {"value": {"3.0": "rhoai-3.0", "3.1": "rhoai-3.1"}}
+                }
+            },
+            "x-order": ["auto", "release", "component", "branch"]
+        })
+    }
+
+    #[test]
+    fn a_disabled_by_field_is_sent_only_while_its_switch_is_off() {
+        let f = fields(&auto_release());
+        let with = |on: bool| answer(&f, &[("auto", json!(on)), ("release", json!("3.1"))]);
+        assert!(!f[1].shown(&f, &with(true)));
+        assert!(f[1].shown(&f, &with(false)));
+        assert_eq!(
+            params(&f, &with(true))
+                .ok()
+                .and_then(|v| v.get("release").cloned()),
+            None
+        );
+        assert_eq!(
+            params(&f, &with(false))
+                .ok()
+                .and_then(|v| v.get("release").cloned()),
+            Some(json!("3.1"))
+        );
+    }
+
+    #[test]
+    fn a_gated_off_key_reads_as_its_default_for_the_fields_keyed_by_it() {
+        let f = fields(&auto_release());
+        let with = |on: bool| answer(&f, &[("auto", json!(on)), ("release", json!("3.1"))]);
+        assert_eq!(
+            f[2].offered(&f, &with(true)),
+            Some(vec!["vllm".to_string()])
+        );
+        assert_eq!(f[3].placeholder(&f, &with(true)), "rhoai-3.0");
+        assert_eq!(
+            f[2].offered(&f, &with(false)),
+            Some(vec!["llm-d".to_string()])
+        );
+        assert_eq!(f[3].placeholder(&f, &with(false)), "rhoai-3.1");
+    }
+
     #[test]
     fn a_gate_that_is_not_a_declared_bool_gates_nothing() {
         let f = fields(&json!({
@@ -1372,7 +1447,7 @@ mod tests {
                 "b": {"type": "string"}
             }
         }));
-        assert_eq!(f[0].offer.enabled_by, None);
+        assert_eq!(f[0].offer.gate, None);
     }
 
     #[test]

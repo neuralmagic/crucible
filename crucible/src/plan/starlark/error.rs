@@ -406,16 +406,24 @@ pub enum CompileError {
          confirm_from, and this source has none"
     )]
     RefreshWithoutProducers,
-    #[error("parameter {param:?} is enabled_by {gate:?}, which {detail}")]
-    ParamBadEnabledBy {
+    #[error("parameter {param:?} is {field} {gate:?}, which {detail}")]
+    ParamBadGate {
         param: String,
+        field: &'static str,
         gate: String,
         detail: &'static str,
     },
+    #[error("parameter {param:?} sets both enabled_by and disabled_by; keep one")]
+    ParamGatedTwice { param: String },
     #[error(
-        "parameter {name:?} was supplied while {gate:?} is false; set {gate} to true to use it"
+        "parameter {name:?} was supplied while {gate:?} is {}; set {gate} to {admits} to use it",
+        !admits
     )]
-    ParamNotEnabled { name: String, gate: String },
+    ParamNotEnabled {
+        name: String,
+        gate: String,
+        admits: bool,
+    },
     #[error(
         "no value for required parameter {name:?}{}",
         if doc.is_empty() { String::new() } else { format!(" ({doc})") }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  boundValues,
   clampCeiling,
   initialValues,
   isEnabled,
@@ -58,13 +59,14 @@ describe('parseParamsSchema', () => {
         multiline: false,
         choices: null,
         enabledBy: null,
+        disabledBy: null,
         choicesFrom: null,
         choicesSnapshot: null,
         allowOther: false,
         placeholderFrom: null,
         placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null,
       },
-      { name: 'depth', valueType: 'string', required: false, defaultValue: 'shallow', pattern: null, description: null, multiline: false, choices: null, enabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
+      { name: 'depth', valueType: 'string', required: false, defaultValue: 'shallow', pattern: null, description: null, multiline: false, choices: null, enabledBy: null, disabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
       {
         name: 'since',
         valueType: 'string',
@@ -75,13 +77,14 @@ describe('parseParamsSchema', () => {
         multiline: false,
         choices: null,
         enabledBy: null,
+        disabledBy: null,
         choicesFrom: null,
         choicesSnapshot: null,
         allowOther: false,
         placeholderFrom: null,
         placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null,
       },
-      { name: 'note', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
+      { name: 'note', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, disabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
     ]);
   });
 
@@ -93,7 +96,7 @@ describe('parseParamsSchema', () => {
       additionalProperties: false,
     });
     expect(specs).toEqual([
-      { name: 'topic', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
+      { name: 'topic', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, disabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
     ]);
   });
 
@@ -347,11 +350,83 @@ describe('parseParamsSchema', () => {
     expect(trimmedParams([override, branch], on)).toEqual({ override_branch: 'True', branch: 'main' });
   });
 
+  it('takes a disabled_by param only while its switch is off', () => {
+    const [auto, release] = specsOf({
+      type: 'object',
+      properties: {
+        auto_release: { type: 'boolean', default: true },
+        target_release: { type: 'string', default: '', pattern: '^[0-9.]+$', 'x-disabled-by': 'auto_release' },
+      },
+    });
+    if (!auto || !release) throw new Error('two specs');
+    expect([release.enabledBy, release.disabledBy]).toEqual([null, 'auto_release']);
+    const on = { auto_release: 'true', target_release: 'NOT A RELEASE' };
+    const off = { auto_release: 'False', target_release: '3.4' };
+    expect([isEnabled(release, on), isEnabled(release, off), isEnabled(auto, on)]).toEqual([false, true, true]);
+    expect(validateParam(release, on.target_release, on)).toBeNull();
+    expect(validateParam(release, 'NOT A RELEASE', { auto_release: 'false' })).not.toBeNull();
+    expect(trimmedParams([auto, release], on)).toEqual({ auto_release: 'true' });
+    expect(trimmedParams([auto, release], off)).toEqual({ auto_release: 'False', target_release: '3.4' });
+  });
+
   it('refuses a gate that is not a declared bool', () => {
-    for (const gate of ['missing', 'note', 7]) {
-      const schema = { type: 'object', properties: { note: { type: 'string' }, branch: { type: 'string', 'x-enabled-by': gate } } };
-      expect(parseParamsSchema(schema).kind).toBe('unrenderable');
+    for (const key of ['x-enabled-by', 'x-disabled-by']) {
+      for (const gate of ['missing', 'note', 7]) {
+        const schema = { type: 'object', properties: { note: { type: 'string' }, branch: { type: 'string', [key]: gate } } };
+        expect(parseParamsSchema(schema).kind).toBe('unrenderable');
+      }
     }
+  });
+
+  it('refuses a param that is both enabled_by and disabled_by', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        on: { type: 'boolean' },
+        off: { type: 'boolean' },
+        branch: { type: 'string', 'x-enabled-by': 'on', 'x-disabled-by': 'off' },
+      },
+    };
+    expect(parseParamsSchema(schema).kind).toBe('unrenderable');
+  });
+
+  it('reads a gated-off key as its default for the options keyed by it', () => {
+    const specs = specsOf({
+      type: 'object',
+      properties: {
+        auto_release: { type: 'boolean', default: true },
+        release: { type: 'string', default: '3.6', 'x-disabled-by': 'auto_release' },
+        component: {
+          type: 'string',
+          'x-choices-from': { task: 'options', field: 'components', keyed_by: 'release' },
+          'x-choices-snapshot': { value: { '3.6': ['vllm'], '3.7': ['flashinfer'] } },
+        },
+        branch: {
+          type: 'string',
+          'x-placeholder-from': { task: 'options', field: 'branches', keyed_by: 'release' },
+          'x-placeholder-snapshot': { value: { '3.6': 'rhai/3.6', '3.7': 'rhai/3.7' } },
+        },
+        accept: {
+          type: 'boolean',
+          default: false,
+          'x-confirm-from': { task: 'options', field: 'tentative', keyed_by: 'release' },
+          'x-confirm-snapshot': { value: { '3.7': '3.7 is tentative.' } },
+        },
+      },
+    });
+    const [, , component, branch, accept] = specs;
+    if (!component || !branch || !accept) throw new Error('five specs');
+    const auto = { auto_release: 'true', release: '3.7', component: '', branch: '', accept: 'false' };
+    const bound = boundValues(specs, auto);
+    expect(bound.release).toBe('3.6');
+    expect(offeredChoices(component, bound)).toEqual(['vllm']);
+    expect(placeholderFor(branch, bound)).toBe('rhai/3.6');
+    expect(confirmation(accept, bound)).toEqual({ kind: 'hidden' });
+    expect(trimmedParams(specs, auto)).toEqual({ auto_release: 'true' });
+    const manual = boundValues(specs, { ...auto, auto_release: 'false' });
+    expect(offeredChoices(component, manual)).toEqual(['flashinfer']);
+    expect(placeholderFor(branch, manual)).toBe('rhai/3.7');
+    expect(confirmation(accept, manual)).toEqual({ kind: 'needed', message: '3.7 is tentative.' });
   });
 
   it('renders an empty form for a pack that declares no params', () => {
@@ -464,6 +539,7 @@ describe('validateParam', () => {
       multiline: false,
       choices: null,
       enabledBy: null,
+      disabledBy: null,
       choicesFrom: null,
       choicesSnapshot: null,
       allowOther: false,
@@ -754,9 +830,14 @@ describe('runSnapshot', () => {
 });
 
 describe('paramBlocks', () => {
-  const spec = (name: string, valueType: ParamFieldSpec['valueType'], enabledBy: string | null = null): ParamFieldSpec => ({
+  const spec = (
+    name: string,
+    valueType: ParamFieldSpec['valueType'],
+    enabledBy: string | null = null,
+    disabledBy: string | null = null
+  ): ParamFieldSpec => ({
     name, valueType, required: false, defaultValue: null, pattern: null, description: null, multiline: false,
-    choices: valueType === 'boolean' ? ['true', 'false'] : null, enabledBy, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null,
+    choices: valueType === 'boolean' ? ['true', 'false'] : null, enabledBy, disabledBy, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null,
   });
 
   it('moves a gate to the head of a group at its first gated field and leaves other booleans alone', () => {
@@ -771,6 +852,18 @@ describe('paramBlocks', () => {
       'release',
       'override[branch,remote]',
       'tentative',
+    ]);
+  });
+
+  it('groups the fields a gate disables with the ones it enables', () => {
+    const specs = [
+      spec('auto_release', 'boolean'),
+      spec('target_release', 'string', null, 'auto_release'),
+      spec('channel', 'string', 'auto_release'),
+      spec('target_branch', 'string', null, 'auto_release'),
+    ];
+    expect(paramBlocks(specs).map((b) => (b.kind === 'field' ? b.spec.name : `${b.gate.name}[${b.fields.map((f) => f.name).join(',')}]`))).toEqual([
+      'auto_release[target_release,channel,target_branch]',
     ]);
   });
 });

@@ -522,6 +522,17 @@ params = {
 }
 ```
 
+`"disabled_by": "<bool param>"` is the inverse: the parameter is only taken while that boolean is
+false, so a default-on switch can hide a manual pick. Several parameters may name the same switch,
+and a parameter sets at most one of `enabled_by` and `disabled_by`:
+
+```python
+params = {
+    "auto_release": {"type": "bool", "default": True, "doc": "pick the release from the PR's milestone"},
+    "target_release": {"type": "string", "default": "", "disabled_by": "auto_release"},
+}
+```
+
 Parameters go into prompts and skill arguments. They do not go into a command line. If you
 put a parameter into `run`, the compiler rejects the pack:
 

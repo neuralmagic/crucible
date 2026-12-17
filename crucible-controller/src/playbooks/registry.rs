@@ -1388,22 +1388,25 @@ pub fn validate_params(
             message: format!("the stored params schema is not a usable JSON Schema: {e}"),
         }]
     })?;
-    for name in params.keys() {
-        let gate = schema
-            .pointer(&format!("/properties/{}/x-enabled-by", pointer_token(name)))
-            .and_then(serde_json::Value::as_str);
-        if let Some(gate) = gate
-            && typed.get(gate) != Some(&serde_json::Value::Bool(true))
-        {
-            errors.push(FieldError {
-                field: name.clone(),
-                message: format!("set {gate} to true to supply {name}"),
-            });
-        }
-    }
     let properties = schema
         .get("properties")
         .and_then(serde_json::Value::as_object);
+    for name in params.keys() {
+        let gate = properties.and_then(|p| p.get(name)).and_then(param_gate);
+        if let Some((gate, admits)) = gate {
+            let value = typed.get(gate).or_else(|| {
+                properties
+                    .and_then(|p| p.get(gate))
+                    .and_then(|g| g.get("default"))
+            });
+            if value != Some(&serde_json::Value::Bool(admits)) {
+                errors.push(FieldError {
+                    field: name.clone(),
+                    message: format!("set {gate} to {admits} to supply {name}"),
+                });
+            }
+        }
+    }
     for (name, property) in properties.into_iter().flatten() {
         if let Some(message) =
             crate::playbooks::choices::confirmation_needed(schema, property, params)
@@ -1481,6 +1484,14 @@ fn refreshable(schema: &serde_json::Value) -> bool {
                     .any(|from| v.get(from).is_some())
             })
         })
+}
+
+/// The bool param a params-schema property is gated by, and the value that param must bind for the
+/// property to be supplied.
+pub(crate) fn param_gate(property: &serde_json::Value) -> Option<(&str, bool)> {
+    [("x-enabled-by", true), ("x-disabled-by", false)]
+        .into_iter()
+        .find_map(|(key, admits)| Some((property.get(key)?.as_str()?, admits)))
 }
 
 /// A param name as one JSON Pointer reference token.
@@ -1694,6 +1705,41 @@ mod tests {
             assert_eq!(
                 errors.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
                 ["branch"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_by_param_is_refused_while_its_switch_is_on() {
+        let schema = declared_params(
+            "params = {\"auto_release\": {\"type\": \"bool\", \"default\": True}, \
+             \"target_release\": {\"type\": \"string\", \"default\": \"\", \"disabled_by\": \"auto_release\"}}\n\
+             workflow(type = \"playbook\", tasks = [])\n",
+            Path::new("workflow.star"),
+        )
+        .expect("schema");
+        assert!(validate_params(&schema, &params(&[])).is_ok());
+        assert!(
+            validate_params(
+                &schema,
+                &params(&[("auto_release", "false"), ("target_release", "3.4")])
+            )
+            .is_ok()
+        );
+        for on in [
+            params(&[("target_release", "3.4")]),
+            params(&[("auto_release", "true"), ("target_release", "3.4")]),
+        ] {
+            let errors = validate_params(&schema, &on).expect_err("refused");
+            assert_eq!(
+                errors
+                    .iter()
+                    .map(|e| (e.field.as_str(), e.message.as_str()))
+                    .collect::<Vec<_>>(),
+                [(
+                    "target_release",
+                    "set auto_release to false to supply target_release"
+                )]
             );
         }
     }

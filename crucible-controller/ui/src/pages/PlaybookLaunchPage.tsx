@@ -34,6 +34,7 @@ import { DispatchTargetField } from './DispatchTargetField';
 import { ProviderModelField } from './ProviderModelField';
 import { NO_AGENT_PICK, type AgentPick } from './agentPick';
 import {
+  boundValues,
   browserTimeZone,
   clampCeiling,
   initialValues,
@@ -200,7 +201,7 @@ export function PlaybookLaunchPage() {
   const checkField = (name: string) => {
     const spec = specs.find((s) => s.name === name);
     if (spec === undefined) return;
-    const message = validateParam(spec, values[name] ?? '', values);
+    const message = validateParam(spec, values[name] ?? '', boundValues(specs, values));
     setFieldErrors((previous) => {
       const next = new Map(previous);
       if (message === null) next.delete(name);
@@ -225,8 +226,9 @@ export function PlaybookLaunchPage() {
 
   const checkValues = (): boolean => {
     const clientErrors = new Map<string, string>();
+    const bound = boundValues(specs, values);
     for (const spec of specs) {
-      const message = validateParam(spec, values[spec.name] ?? '', values);
+      const message = validateParam(spec, values[spec.name] ?? '', bound);
       if (message !== null) clientErrors.set(spec.name, message);
     }
     setFieldErrors(clientErrors);
