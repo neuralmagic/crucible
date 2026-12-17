@@ -58,7 +58,7 @@ function placementFor(node: WorkflowGraphNode): string | null {
     const cap = typeof fanout.max_fanout === 'number' ? ` ≤${fanout.max_fanout}` : '';
     return `over ${fanout.over_task}.${fanout.over_field}${cap}`;
   }
-  if (typeof node.isolation === 'string') return `in ${node.isolation}`;
+  if (typeof node.isolation === 'string') return `in ${isolationLabel(node.isolation)}`;
   if (said(node.session)) return `⟳ ${node.session}`;
   return null;
 }
@@ -120,7 +120,10 @@ export function detailRows(node: WorkflowGraphNode): DetailRow[] {
     { label: 'required', value: node.required ? 'yes' : 'no — advisory' },
     { label: 'needs', value: node.needs },
     { label: 'join', value: node.join },
-    { label: 'isolation', value: said(node.isolation) ? node.isolation : 'shared workspace' },
+    {
+      label: 'isolation',
+      value: said(node.isolation) ? isolationLabel(node.isolation) : 'shared workspace',
+    },
   ];
   if (node.execution) {
     rows.push({ label: 'execution', value: node.execution.kind });
@@ -278,4 +281,9 @@ export function pillChip(drawn: NodeLinks | null): PillChip | null {
 export function pillChipChars(chip: PillChip | null): number {
   if (chip === null) return 0;
   return (chip.kind === 'link' ? chip.link.label.length : String(chip.count).length) + 3;
+}
+
+// A block with isolation `block` gives each of its executions one worktree for all its tasks.
+function isolationLabel(isolation: string): string {
+  return isolation === 'block' ? 'block worktree' : isolation;
 }

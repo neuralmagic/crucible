@@ -550,6 +550,7 @@ Takes one positional argument, `name`.
 | `keyed` | `list[producer.field]` | Object fields of unmapped dependencies, keyed by item, as on a task. |
 | `required` | `bool` | False makes the block advisory in its enclosing list. |
 | `isolated` | `bool` | Run every task in the block, at any depth, in a disposable worktree. |
+| `worktree` | `bool` | Run each execution of the block (each item's, when mapped) in one private worktree kept until it settles. Its tasks see one another's edits and commits, with the workspace's remotes; executions run apart and may overlap. Only declared files leave it. |
 | `join` | `"all" \| "passed" \| "settled"` | As on any task. |
 
 ### `loop()`

@@ -51,6 +51,8 @@ pub(crate) struct Frame<'p> {
     pub(crate) open: BTreeMap<TaskName, Vec<FrameId>>,
     pub(crate) phases: BTreeMap<TaskName, BlockMachine>,
     pub(crate) isolation: Option<Isolation>,
+    /// The block execution whose worktree this frame's tasks run in, by its path.
+    pub(crate) worktree: Option<String>,
     pub(crate) stopped: BTreeSet<TaskName>,
 }
 
@@ -103,6 +105,7 @@ impl<'p> Frame<'p> {
             open: BTreeMap::new(),
             phases: BTreeMap::new(),
             isolation: None,
+            worktree: None,
             stopped: BTreeSet::new(),
         }
     }
@@ -118,6 +121,7 @@ impl<'p> Frame<'p> {
         Cow::Owned(Task {
             name: self.path(&t.name),
             isolation: t.isolation.or(self.isolation),
+            block_worktree: self.worktree.clone(),
             ..t.clone()
         })
     }

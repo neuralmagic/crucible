@@ -17,7 +17,7 @@ use crate::plan::exec::run_ledger::RunLedger;
 use crate::plan::exec::types::{ExecCfg, Prepared, fails};
 use crate::plan::ir::block::Section;
 use crate::plan::ir::scope::ListId;
-use crate::plan::ir::{OUTCOME_INPUT, Stage, Task, TaskName, ValidPlan};
+use crate::plan::ir::{Isolation, OUTCOME_INPUT, Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::BlockEvent;
 use crate::plan::task_runner::Staged;
 
@@ -164,7 +164,10 @@ fn open<'p>(
         .unwrap_or_default();
     let results = body.results.selected(|name| !inner.contains(&name.node()));
     let block = settling.block.name.clone();
-    let isolation = settling.block.isolation.or(parent.isolation);
+    let isolation = match settling.block.isolation {
+        Some(Isolation::Block) => body.isolation,
+        own => own.or(parent.isolation),
+    };
     let mut frame = Frame {
         parent: Some(f),
         prefix: format!("{}/", parent.path(&settling.row.name)),
@@ -176,6 +179,7 @@ fn open<'p>(
         prev: parent.prev.clone(),
         prev_files: parent.prev_files.clone(),
         isolation,
+        worktree: body.worktree.clone(),
         ..Frame::root()
     };
     if let Some(prior) = cfg.prior {

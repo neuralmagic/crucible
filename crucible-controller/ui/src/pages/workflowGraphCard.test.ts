@@ -97,6 +97,7 @@ describe('the line under the name', () => {
 
   it('falls back to where a task runs, then to the session it is bound to, then to nothing', () => {
     expect(metaFor(task('a', { isolation: 'worktree' }))).toBe('in worktree');
+    expect(metaFor(task('a', { isolation: 'block' }))).toBe('in block worktree');
     expect(metaFor(task('a', { session: 'solver' }))).toBe('⟳ solver');
     expect(metaFor(task('a', { isolation: 'worktree', session: 'solver' }))).toBe('in worktree');
     expect(metaFor(task('a', { emits: ['spec'] }))).toBeNull();
@@ -147,6 +148,7 @@ describe('the panel rows', () => {
     ]);
     expect(valueOf(task('a'), 'isolation')).toBe('shared workspace');
     expect(valueOf(task('a', { isolation: 'worktree' }), 'isolation')).toBe('worktree');
+    expect(valueOf(task('a', { isolation: 'block' }), 'isolation')).toBe('block worktree');
     expect(valueOf(task('a', { required: false }), 'required')).toBe('no — advisory');
     expect(valueOf(task('a'), 'required')).toBe('yes');
   });

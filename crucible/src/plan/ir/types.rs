@@ -391,6 +391,11 @@ pub enum Isolation {
     /// A private clone of the workspace; the task's edits travel out as a captured diff
     /// in its output, never as workspace state.
     Worktree,
+    /// On a block: each execution of it (each item's, for a mapped block) runs all its tasks in
+    /// one private clone of the workspace, kept until that execution settles. Its tasks see one
+    /// another's edits as they would in the workspace, and different executions run apart, so
+    /// their tasks may run at the same time.
+    Block,
 }
 
 /// When the loop schedules a workflow task (`stage = "iteration" | "epilogue"`). Only the

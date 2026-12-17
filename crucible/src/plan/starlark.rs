@@ -2934,6 +2934,10 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "block",
+                "x = command(name = \"x\", run = \"true\")\nb = block(name = \"b\", tasks = [x], worktree = True{extra})\nworkflow(type = \"playbook\", tasks = [b])\n",
+            ),
+            (
+                "block",
                 "x = command(name = \"x\", run = \"true\", emits = {\"more\": \"boolean\"})\nb = block(name = \"b\", tasks = [x], exports = {\"more\": x.more}, loop = loop(again = x.more){extra})\nworkflow(type = \"playbook\", tasks = [b])\n",
             ),
             (
@@ -7000,6 +7004,23 @@ workflow(type = "playbook", tasks = [a])
 "#,
         );
         assert!(dup.contains("positional"), "{dup}");
+    }
+
+    #[test]
+    fn a_worktree_block_compiles_to_block_isolation_and_refuses_isolated_beside_it() {
+        let source = |extra: &str| {
+            format!(
+                "u = command(name = \"u\", run = \"true\", emits = {{\"items\": \"list\"}})\n\
+                 x = command(name = \"x\", run = \"true\")\n\
+                 b = block(name = \"b\", tasks = [x], over = u.items, depends_on = [u], \
+                 worktree = True{extra})\n\
+                 workflow(type = \"playbook\", tasks = [u, b])\n"
+            )
+        };
+        let compiled = compiled("worktree-block", &source(""));
+        assert_eq!(named(&compiled, "b").isolation, Some(Isolation::Block));
+        let error = refused("worktree-block-isolated", &source(", isolated = True"));
+        assert!(error.contains("sets both isolated and worktree"), "{error}");
     }
 
     #[test]

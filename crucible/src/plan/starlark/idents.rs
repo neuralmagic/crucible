@@ -221,6 +221,8 @@ pub(crate) fn block_arguments(error: &CompileError) -> Option<Vec<&'static str>>
             PlanError::StageInBlock { .. } => &["stage"],
             PlanError::HistoryInBlock { .. } => &["history"],
             PlanError::SessionInMap { .. } | PlanError::SessionAcrossLists { .. } => &["session"],
+            PlanError::IsolatedInBlockWorktree { .. } => &["isolated", "worktree"],
+            PlanError::BlockWorktreeInIsolated { .. } => &["worktree"],
             _ => return None,
         },
         CompileError::BlockListNotTasks { argument } => return Some(vec![*argument]),

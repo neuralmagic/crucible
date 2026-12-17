@@ -6,7 +6,7 @@ use crate::plan::ir::error::PlanError;
 use crate::plan::ir::limits::LOOP_INPUTS;
 use crate::plan::ir::over::Over;
 use crate::plan::ir::task::{Section, Task, TaskKind, aligned};
-use crate::plan::ir::types::{Decider, Stage, TaskName};
+use crate::plan::ir::types::{Decider, Isolation, Stage, TaskName};
 
 /// One list of tasks in a plan: the root list, or one of a block's three lists.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -243,6 +243,28 @@ impl<'c, 'a> Scope<'c, 'a> {
             .map(|level| level.block_path.clone())
     }
 
+    /// The innermost enclosing block whose executions each run in a worktree of their own.
+    pub fn enclosing_worktree(&self) -> Option<String> {
+        self.enclosing()
+            .find(|level| {
+                level
+                    .block
+                    .is_some_and(|b| b.isolation == Some(Isolation::Block))
+            })
+            .map(|level| level.block_path.clone())
+    }
+
+    /// The innermost enclosing block that runs every task in a disposable worktree.
+    pub fn enclosing_isolated(&self) -> Option<String> {
+        self.enclosing()
+            .find(|level| {
+                level
+                    .block
+                    .is_some_and(|b| b.isolation == Some(Isolation::Worktree))
+            })
+            .map(|level| level.block_path.clone())
+    }
+
     fn isolated(&self) -> bool {
         self.enclosing()
             .any(|level| level.block.is_some_and(|b| b.isolation.is_some()))
@@ -341,6 +363,25 @@ pub(crate) fn check_placement(t: &Task, scope: &Scope<'_, '_>) -> Result<(), Pla
         && let Some(block) = scope.enclosing_map()
     {
         return Err(PlanError::SessionInMap {
+            task: task(),
+            block,
+        });
+    }
+    if t.isolation == Some(Isolation::Block) && t.block().is_none() {
+        return Err(PlanError::BlockIsolationOnTask { task: task() });
+    }
+    if t.isolation.is_some()
+        && let Some(block) = scope.enclosing_worktree()
+    {
+        return Err(PlanError::IsolatedInBlockWorktree {
+            task: task(),
+            block,
+        });
+    }
+    if t.isolation == Some(Isolation::Block)
+        && let Some(block) = scope.enclosing_isolated()
+    {
+        return Err(PlanError::BlockWorktreeInIsolated {
             task: task(),
             block,
         });
@@ -708,6 +749,35 @@ pub(crate) mod tests {
             PlanError::SessionInMap {
                 task: "each/a".into(),
                 block: "each".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([with(
+                command("a", &[]),
+                json!({"isolation": "block"})
+            )])),
+            PlanError::BlockIsolationOnTask { task: "a".into() }
+        );
+        let worktree = |body: Value| with(block("rel", &[], body), json!({"isolation": "block"}));
+        assert_eq!(
+            refused(json!([worktree(json!([block(
+                "inner",
+                &[],
+                json!([with(command("a", &[]), json!({"isolation": "worktree"}))])
+            )]))])),
+            PlanError::IsolatedInBlockWorktree {
+                task: "rel/inner/a".into(),
+                block: "rel".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([with(
+                block("iso", &[], json!([worktree(json!([command("a", &[])]))])),
+                json!({"isolation": "worktree"})
+            )])),
+            PlanError::BlockWorktreeInIsolated {
+                task: "iso/rel".into(),
+                block: "iso".into()
             }
         );
         assert_eq!(

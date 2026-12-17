@@ -163,6 +163,7 @@ fn an_agent_task_naming_an_undeclared_sandbox_is_a_measured_failure() {
     let t = crate::plan::ir::Task {
         inputs: Default::default(),
         bounded_outputs: false,
+        block_worktree: None,
         name: "a".into(),
         task: TaskKind::Agent {
             prompt: "go".into(),
@@ -308,6 +309,7 @@ fn emitting(name: &str, files: &[&str]) -> crate::plan::ir::Task {
     crate::plan::ir::Task {
         inputs: Default::default(),
         bounded_outputs: false,
+        block_worktree: None,
         name: name.into(),
         task: TaskKind::Command {
             command: "true".into(),
@@ -4185,6 +4187,7 @@ fn spending_agent(name: &str) -> Task {
     Task {
         inputs: Default::default(),
         bounded_outputs: false,
+        block_worktree: None,
         name: name.into(),
         task: TaskKind::Agent {
             prompt: "assess".into(),
@@ -4338,4 +4341,72 @@ fn a_lanes_live_spend_is_the_turns_settled_cost() {
         Some(Refusal::CostCeiling),
         "a $2.00 binding-priced turn reporting $0.01 must count at $2.00"
     );
+}
+
+/// Each item of a mapped `worktree = True` block works in a clone of its own: a later task sees
+/// what an earlier one committed there under the workspace's identity, the clone fetches from the
+/// workspace's own remote, and neither the edits nor the clone outlive the run.
+#[test]
+fn a_worktree_block_gives_each_item_one_clone_for_all_its_tasks() {
+    let dir = playbook_pack(
+        "block-worktree",
+        r#"
+items = command(name = "items", run = "printf '{\"items\": [\"a\", \"b\"]}\n'", emits = ["items"])
+write = command(name = "write", run = "printf %s \"$CRUCIBLE_TASK\" > mine.txt && printf '{}\n'")
+check = command(
+    name = "check",
+    depends_on = [write],
+    run = "printf '{\"mine\": \"%s\", \"origin\": \"%s\", \"head\": \"%s\"}\n' \"$(cat mine.txt)\" \"$(git remote get-url origin)\" \"$(git log -1 --format=%s)\"",
+    emits = ["mine", "origin", "head"],
+)
+rel = block(name = "rel", tasks = [write, check], over = items.items, depends_on = [items], worktree = True)
+workflow(type = "playbook", tasks = [items, rel])
+"#,
+    );
+    let workspace = dir.join("workspace");
+    let manifest = std::fs::read_to_string(dir.join("crucible.toml")).unwrap();
+    std::fs::write(
+        dir.join("crucible.toml"),
+        manifest.replace(
+            "-m baseline\"",
+            "-m baseline && git -C workspace remote add origin https://example.invalid/up.git\"",
+        ),
+    )
+    .unwrap();
+
+    let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
+    manifest.resolve_workflow(&dir).unwrap();
+    let plan = manifest.workflow.as_ref().unwrap().playbook_plan().unwrap();
+    let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
+        .unwrap()
+        .0;
+    let mut rows = BTreeMap::new();
+    let out = execute(
+        &plan,
+        &Substrate::default(),
+        ExecCfg::default(),
+        &mut runner,
+        |task, result| {
+            rows.insert(task.name.0.clone(), result.clone());
+        },
+    );
+    assert!(out.valid, "{:?}", out.results);
+    for item in ["a", "b"] {
+        let check = &rows[&format!("rel[{item}]/check")];
+        assert_eq!(check.status, TaskStatus::Pass, "{:?}", check.note);
+        let output = check.output.as_ref().unwrap();
+        assert_eq!(output["mine"], format!("rel[{item}]/write"));
+        assert_eq!(output["origin"], "https://example.invalid/up.git");
+        assert_eq!(
+            output["head"],
+            crucible_vcs::git_memory::task_label(&format!("rel[{item}]/write"))
+        );
+    }
+    assert!(!workspace.join("mine.txt").exists());
+    assert!(!git_output(&workspace, &["log", "--format=%s"]).contains("rel["));
+    let left = std::fs::read_dir(dir.join("state/plan-blocks"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "a settled execution's worktree outlived the run");
+    let _ = std::fs::remove_dir_all(&dir);
 }

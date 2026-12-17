@@ -253,6 +253,10 @@ pub(crate) mod tests {
         deadlines: Vec<(String, Option<Deadline>)>,
         batches: Vec<Vec<String>>,
         isolated: Vec<String>,
+        /// The block execution worktree each dispatched task ran in.
+        worktrees: BTreeMap<String, String>,
+        /// The live block executions, as each `keep_worktrees` call reported them.
+        kept: Vec<BTreeSet<String>>,
     }
 
     impl ScriptRunner {
@@ -272,6 +276,8 @@ pub(crate) mod tests {
                 deadlines: Vec::new(),
                 batches: Vec::new(),
                 isolated: Vec::new(),
+                worktrees: BTreeMap::new(),
+                kept: Vec::new(),
             }
         }
         /// The run's captured files, under this runner's own state directory.
@@ -315,6 +321,12 @@ pub(crate) mod tests {
                 .collect()
         }
 
+        fn keep_worktrees(&mut self, live: &BTreeSet<String>) {
+            if self.kept.last() != Some(live) {
+                self.kept.push(live.clone());
+            }
+        }
+
         fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
             self.staged.insert(
                 task.name.0.clone(),
@@ -338,6 +350,9 @@ pub(crate) mod tests {
             self.dispatched.push((task.name.0.clone(), attempt));
             if task.isolation.is_some() {
                 self.isolated.push(task.name.0.clone());
+            }
+            if let Some(key) = &task.block_worktree {
+                self.worktrees.insert(task.name.0.clone(), key.clone());
             }
             self.deadlines.push((task.name.0.clone(), deadline));
             self.seen_inputs.insert(
@@ -386,6 +401,7 @@ pub(crate) mod tests {
         Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::Command {
                 command: "true".into(),
@@ -1282,6 +1298,7 @@ pub(crate) mod tests {
         tasks.push(Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 2,
@@ -1350,6 +1367,7 @@ pub(crate) mod tests {
         tasks.push(Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 1,
@@ -1565,6 +1583,7 @@ pub(crate) mod tests {
         let pick = Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 1,

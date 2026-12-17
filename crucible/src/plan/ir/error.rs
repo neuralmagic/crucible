@@ -704,6 +704,21 @@ pub enum PlanError {
     )]
     HumanRouteRepeated { task: String, block: String },
     #[error(
+        "task {task:?} has isolation \"block\", which only a block takes: it gives each of the \
+         block's executions one worktree for all its tasks"
+    )]
+    BlockIsolationOnTask { task: String },
+    #[error(
+        "task {task:?} is isolated inside block {block:?}, whose executions each already run in \
+         a worktree of their own; leave it unisolated"
+    )]
+    IsolatedInBlockWorktree { task: String, block: String },
+    #[error(
+        "block {task:?} requests a block worktree inside isolated block {block:?}, which already \
+         runs every task in a disposable worktree"
+    )]
+    BlockWorktreeInIsolated { task: String, block: String },
+    #[error(
         "task {task:?} resumes a session inside mapped block {block:?}; items run apart and \
          would interleave one transcript"
     )]

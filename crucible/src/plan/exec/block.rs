@@ -25,7 +25,7 @@ use crate::plan::exec::types::{
 use crate::plan::ir::block::{Block, Loop, Section};
 use crate::plan::ir::limits::PREV_INPUT;
 use crate::plan::ir::scope::ListId;
-use crate::plan::ir::{ItemKey, Stage, Task, TaskName, ValidPlan};
+use crate::plan::ir::{Isolation, ItemKey, Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::Staged;
 use crucible_contract::frames::LoopStop;
@@ -300,7 +300,21 @@ fn start<'p>(
         round: opening.round.or(parent.round),
         prev,
         prev_files,
-        isolation: t.isolation.or(parent.isolation),
+        isolation: match t.isolation {
+            Some(Isolation::Block) => None,
+            own => own.or(parent.isolation),
+        },
+        worktree: match t.isolation {
+            Some(Isolation::Block) => Some(
+                parent
+                    .path(&match &opening.item {
+                        Some(key) => TaskName::instance(&t.name, key),
+                        None => t.name.clone(),
+                    })
+                    .0,
+            ),
+            _ => parent.worktree.clone(),
+        },
         ..Frame::root()
     };
     if let Some(prior) = cfg.prior {

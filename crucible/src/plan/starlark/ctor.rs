@@ -11,7 +11,8 @@ use crate::crucible::Direction;
 use crate::knobs::{Harness, ReasoningEffort};
 use crate::plan::ir::execution::{ContainerImage, Execution};
 use crate::plan::ir::{
-    Decider, Emits, Join, MAX_REPAIR_CEILING, OutputField, Revise, Stage, Task, TaskKind, TaskName,
+    Decider, Emits, Isolation, Join, MAX_REPAIR_CEILING, OutputField, Revise, Stage, Task,
+    TaskKind, TaskName,
 };
 use crate::plan::starlark::authored::{authored_join, authored_stage};
 use crate::plan::starlark::block;
@@ -299,7 +300,15 @@ pub(crate) fn constructor(
         "call" => call::call_task(&mut named, state)?,
         "block" => {
             let (name, kind) = block::block_kind(&mut named)?;
-            dsl_task(&mut named, state, name, kind, None)?
+            let worktree = take_bool_default(&mut named, "worktree", false)?;
+            let mut task = dsl_task(&mut named, state, name, kind, None)?;
+            if worktree {
+                if task.isolation.is_some() {
+                    return Err(CompileError::BlockWorktreeAndIsolated { block: task.name.0 });
+                }
+                task.isolation = Some(Isolation::Block);
+            }
+            task
         }
         "watch" => call::watch_task(&mut named, state)?,
         "evaluate" => {
@@ -316,6 +325,7 @@ pub(crate) fn constructor(
         "report" => Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: take_declared_name(&mut named, "name")?,
             task: TaskKind::Report {
                 destination: take_report_destination(&mut named)?,
@@ -362,6 +372,7 @@ pub(crate) fn constructor(
             let mut task = Task {
                 inputs: Default::default(),
                 bounded_outputs: false,
+                block_worktree: None,
                 task: TaskKind::Route { questions, decider },
                 depends_on,
                 optional,
@@ -683,6 +694,7 @@ fn dsl_task(
         task: kind,
         inputs,
         bounded_outputs: false,
+        block_worktree: None,
         depends_on,
         optional,
         session,

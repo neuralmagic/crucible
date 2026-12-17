@@ -16,7 +16,7 @@ use crucible::manifest::variant::VariantName;
 use crucible::openshell::buildit::{self, RunSocket};
 use crucible::paths::Paths;
 use crucible::plan::attempt::Attempt;
-use crucible::plan::ir::{Isolation, Task, TaskKind, TaskName, ValidPlan};
+use crucible::plan::ir::{Task, TaskKind, TaskName, ValidPlan};
 use crucible::plan::refusal::{Refusal, task_refusals, workflow_refusals};
 use crucible::plan::rerun::ParentRef;
 use crucible::plan::run::{Ceilings, Engine, Launch, NoValidVerdict, Rerun, Source};
@@ -193,7 +193,7 @@ impl Dispatch for Commands {
             model_route: None,
             kueue_tunnel_proxy: None,
         };
-        if task.isolation == Some(Isolation::Worktree) {
+        if task.in_prepared_worktree() {
             shell.run_in_prepared_worktree(task, job.inputs, job.deadline, job.lane)
         } else {
             shell.run(task, job.attempt, job.inputs, job.lane)

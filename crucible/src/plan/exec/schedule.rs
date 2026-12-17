@@ -177,7 +177,10 @@ impl<'p, 'c> Schedule<'p, 'c> {
             if self.dispatch(&dispatch, runner, ledger)? {
                 self.conclude(&dispatch, ledger)?;
             }
+            runner.keep_worktrees(&live_worktrees(ledger, self.cfg.prior));
         }
+        let prior = ledger.interrupted.then_some(self.cfg.prior).flatten();
+        runner.keep_worktrees(&live_worktrees(ledger, prior));
         Ok(())
     }
 
@@ -326,7 +329,18 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
             return Ok(Walk::On);
         }
-        let isolated = ledger.frame(f)?.isolated(t);
+        let worktree = ledger.frame(f)?.worktree.as_ref();
+        let isolated = ledger.frame(f)?.isolated(t) || worktree.is_some();
+        if worktree.is_some() && !dispatch.is_empty() {
+            let mut shared = false;
+            for (g, _) in dispatch.iter() {
+                shared |= ledger.frame(*g)?.worktree.as_ref() == worktree;
+            }
+            if shared {
+                // One block execution's worktree runs one task at a time.
+                return Ok(Walk::On);
+            }
+        }
         if dispatch.is_empty() {
             dispatch.push((f, t));
             if t.over.is_some() {
@@ -619,4 +633,34 @@ impl<'p, 'c> Schedule<'p, 'c> {
         }
         Ok(())
     }
+}
+
+/// The block executions some open frame still runs in, plus any unsettled execution from an
+/// interrupted run that the walk has not reentered yet.
+fn live_worktrees(
+    ledger: &RunLedger<'_, '_>,
+    prior: Option<&crate::plan::exec::types::Prior>,
+) -> BTreeSet<String> {
+    let mut live: BTreeSet<String> = ledger
+        .active_frames()
+        .filter_map(|f| ledger.frame(f).ok()?.worktree.clone())
+        .collect();
+    if let Some(prior) = prior {
+        for frame in prior.frames.keys() {
+            let exec = match frame.0.rsplit_once("[round-") {
+                Some((base, rest))
+                    if rest.strip_suffix(']').is_some_and(|n| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                    }) =>
+                {
+                    TaskName(base.to_owned())
+                }
+                _ => frame.clone(),
+            };
+            if !ledger.rows.contains(&exec) && !prior.results.contains_key(&exec) {
+                live.insert(exec.0);
+            }
+        }
+    }
+    live
 }

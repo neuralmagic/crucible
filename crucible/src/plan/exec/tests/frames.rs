@@ -602,3 +602,137 @@ fn every_task_under_an_isolated_block_runs_isolated_and_batches_with_its_peers()
     );
     assert_eq!(dispatched(&r).last(), Some(&"tip"));
 }
+
+#[test]
+fn each_mapped_execution_of_a_worktree_block_runs_in_its_own_worktree() {
+    let plan = plan_of(
+        10.0,
+        json!([
+            with(
+                block(
+                    "rel",
+                    &[],
+                    json!([
+                        command("align", &[]),
+                        command("note", &[]),
+                        command("pick", &["align"]),
+                        with(command("rev", &["pick"]), json!({"over": ["x", "y"]})),
+                    ])
+                ),
+                json!({
+                    "isolation": "block",
+                    "over": ["a", "b"],
+                    "ensure": [command("tidy", &[])],
+                }),
+            ),
+            command("tip", &["rel"]),
+        ]),
+    );
+    let mut r = ScriptRunner::new();
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert!(ran.out.valid);
+    assert_eq!(
+        r.batches,
+        [
+            ["rel[a]/align", "rel[b]/align"],
+            ["rel[a]/note", "rel[b]/note"],
+            ["rel[a]/pick", "rel[b]/pick"],
+        ]
+    );
+    assert_eq!(
+        dispatched(&r)[6..],
+        [
+            "rel[a]/rev[x]",
+            "rel[a]/rev[y]",
+            "rel[a]/tidy",
+            "rel[b]/rev[x]",
+            "rel[b]/rev[y]",
+            "rel[b]/tidy",
+            "tip"
+        ]
+    );
+    for (task, key) in &r.worktrees {
+        assert!(task.starts_with(&format!("{key}/")), "{task} ran in {key}");
+    }
+    assert_eq!(r.worktrees.len(), 12);
+    assert!(r.isolated.is_empty());
+    assert_eq!(
+        r.kept,
+        [
+            ["rel[a]", "rel[b]"].map(String::from).into(),
+            ["rel[b]"].map(String::from).into(),
+            std::collections::BTreeSet::new()
+        ]
+    );
+}
+
+#[test]
+fn resuming_keeps_unreentered_worktree_blocks_alive() {
+    let plan = plan_of(
+        10.0,
+        json!([
+            with(
+                block(
+                    "first",
+                    &[],
+                    json!([
+                        command("a", &[]),
+                        with(command("m", &["a"]), json!({"over": ["x", "y"]})),
+                    ])
+                ),
+                json!({"isolation": "block"}),
+            ),
+            with(
+                block(
+                    "second",
+                    &[],
+                    json!([command("a", &[]), command("b", &["a"])])
+                ),
+                json!({"isolation": "block"}),
+            ),
+        ]),
+    );
+    let mut prior = crate::plan::exec::types::Prior::default();
+    prior
+        .frames
+        .insert(TaskName::from("first"), "2026-01-01T00:00:00Z".into());
+    prior
+        .frames
+        .insert(TaskName::from("second"), "2026-01-01T00:00:00Z".into());
+    let pass = crate::plan::exec::types::TaskResult {
+        status: TaskStatus::Pass,
+        attempts: 1,
+        cost_usd: 0.0,
+        output: Some(json!({})),
+        note: None,
+        fanout: None,
+        blocked: None,
+        transport: None,
+        repairs: Vec::new(),
+    };
+    prior
+        .results
+        .insert(TaskName::from("first/a"), pass.clone());
+    prior.results.insert(TaskName::from("second/a"), pass);
+    prior.order.push(TaskName::from("first/a"));
+    prior.order.push(TaskName::from("second/a"));
+    let mut r = ScriptRunner::new();
+    let ran = run(
+        &plan,
+        ExecCfg {
+            prior: Some(&prior),
+            ..ExecCfg::default()
+        },
+        &mut r,
+    );
+    assert!(ran.out.valid);
+    assert_eq!(dispatched(&r), ["first/m[x]", "first/m[y]", "second/b"]);
+    assert_eq!(
+        r.kept,
+        [
+            ["first", "second"].map(String::from).into(),
+            ["second"].map(String::from).into(),
+            std::collections::BTreeSet::new(),
+        ]
+    );
+}

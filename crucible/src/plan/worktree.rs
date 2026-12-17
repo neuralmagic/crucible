@@ -45,6 +45,61 @@ pub fn setup(workspace: &Path, dest: &Path, pending: &str) -> Result<()> {
     apply(dest, pending).context("carrying the workspace's uncommitted state into a task worktree")
 }
 
+/// The clone's name for the workspace it was cloned from, once [`mirror_workspace`] gives `origin`
+/// to the workspace's own.
+pub const WORKSPACE_REMOTE: &str = "workspace";
+
+/// Give `clone` the commit identity and remotes `workspace` has; a local clone copies neither.
+/// The `origin` a local clone points back at the workspace becomes [`WORKSPACE_REMOTE`], keeping
+/// the workspace's branches reachable. A clone of a workspace with no remotes keeps it as `origin`.
+pub fn mirror_workspace(workspace: &Path, clone: &Path) -> Result<()> {
+    let source = git2::Repository::open(workspace).context("opening the workspace")?;
+    let dest = git2::Repository::open(clone).context("opening the clone")?;
+    let identity = source
+        .config()
+        .context("reading the workspace's git config")?;
+    let mut local = dest.config().context("opening the clone's git config")?;
+    for key in ["user.name", "user.email"] {
+        if let Ok(value) = identity.get_string(key) {
+            local
+                .set_str(key, &value)
+                .with_context(|| format!("setting the clone's {key}"))?;
+        }
+    }
+    let remotes = source
+        .remotes()
+        .context("listing the workspace's remotes")?;
+    if remotes.is_empty() {
+        return Ok(());
+    }
+    dest.remote_rename("origin", WORKSPACE_REMOTE)
+        .context("renaming the clone's origin")?;
+    for name in remotes.iter() {
+        let Some(name) = name.context("a remote name is not UTF-8")? else {
+            continue;
+        };
+        if name == WORKSPACE_REMOTE {
+            continue;
+        }
+        let remote = source
+            .find_remote(name)
+            .with_context(|| format!("reading workspace remote {name:?}"))?;
+        let url = remote
+            .url()
+            .with_context(|| format!("reading url of workspace remote {name:?}"))?;
+        dest.remote(name, url)
+            .with_context(|| format!("adding remote {name:?} to the clone"))?;
+        if let Some(push) = remote
+            .pushurl()
+            .with_context(|| format!("reading pushurl of workspace remote {name:?}"))?
+        {
+            dest.remote_set_pushurl(name, Some(push))
+                .with_context(|| format!("setting pushurl of clone remote {name:?}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Capture what a task changed in its worktree (staged + unstaged), as a binary-safe patch
 /// that survives a later [`apply`] losslessly. Stages the tree as a side effect, which is
 /// what every snapshot does a moment later anyway.

@@ -1,6 +1,6 @@
 //! The interface the executor dispatches each task attempt through.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -47,6 +47,10 @@ pub trait TaskRunner {
     /// durable state records what a passing task did and drops what a failing one did; the
     /// default keeps nothing, which is what a stateless runner wants.
     fn settled(&mut self, _task: &Task, _passed: bool) {}
+
+    /// Called as the run proceeds with the block executions still open, so a runner that keeps a
+    /// worktree per execution can remove the ones that settled. The default keeps none.
+    fn keep_worktrees(&mut self, _live: &BTreeSet<String>) {}
 
     /// What the run may still spend, called before each dispatch. A runner that takes repair
     /// turns starts none once an attempt's own spend reaches it; the default takes none.

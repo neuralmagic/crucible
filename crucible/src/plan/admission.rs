@@ -550,6 +550,7 @@ mod tests {
         Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: kind,
             depends_on: Vec::new(),
