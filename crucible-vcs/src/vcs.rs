@@ -266,11 +266,85 @@ fn commit_patch(
     }
 }
 
-/// The commits from `base` (exclusive) to `HEAD`, oldest first, following first parents, each as
-/// its summary line and its change as a binary-safe patch.
-pub(crate) fn commits_since(ws: &Path, base: &str) -> Result<Vec<(String, Vec<u8>)>> {
+/// A commit on the walk to `base` whose parent object the workspace does not hold.
+#[derive(Debug, thiserror::Error)]
+#[error("the workspace does not hold the parent of commit {0}")]
+struct MissingParent(git2::Oid);
+
+/// How many ancestry fetches one walk may make before it gives up.
+const ANCESTRY_FETCHES: usize = 3;
+
+/// Fetch the ancestry a shallow or grafted workspace is missing, so the walk can reach `base`.
+/// A shallow clone is deepened; otherwise the missing parent is fetched by id from the first
+/// configured remote, which brings its ancestors with it.
+fn fetch_ancestry(ws: &Path, parent: git2::Oid) -> Result<()> {
+    let remotes = crate::cli::git(ws, ["remote"])
+        .read()
+        .context("listing the workspace's remotes")?;
+    let remote = remotes
+        .lines()
+        .map(str::trim)
+        .find(|remote| !remote.is_empty())
+        .context("the workspace has no remote to fetch its missing ancestry from")?;
     let repo = Repository::open(ws).context("open workspace repo")?;
-    let base = git2::Oid::from_str(base).with_context(|| format!("parse sha {base}"))?;
+    if repo.path().join("shallow").is_file() {
+        let deepened = crate::cli::git(
+            ws,
+            [
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--recurse-submodules=no",
+                "--unshallow",
+                remote,
+            ],
+        )
+        .read();
+        if deepened.is_ok() {
+            return Ok(());
+        }
+    }
+    let parent = parent.to_string();
+    crate::cli::git(
+        ws,
+        [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            remote,
+            &parent,
+        ],
+    )
+    .read()
+    .context("fetching the commit the workspace is missing")?;
+    Ok(())
+}
+
+/// The first parent recorded in `commit`'s object, read from the raw commit so a shallow
+/// workspace's graft does not hide it.
+fn raw_parent(ws: &Path, commit: git2::Oid) -> Result<Option<git2::Oid>> {
+    let raw = crate::cli::git(ws, ["cat-file", "-p", &commit.to_string()])
+        .read()
+        .context("reading the commit whose parent the workspace lacks")?;
+    let headers = raw
+        .split_once("\n\n")
+        .map_or(raw.as_str(), |(headers, _)| headers);
+    let Some(parent) = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("parent "))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(
+        git2::Oid::from_str(parent.trim()).context("parse the missing parent's sha")?,
+    ))
+}
+
+fn commits_since_once(ws: &Path, base: git2::Oid) -> Result<Vec<(String, Vec<u8>)>> {
+    let repo = Repository::open(ws).context("open workspace repo")?;
     let mut commit = repo
         .head()
         .context("HEAD")?
@@ -278,9 +352,18 @@ pub(crate) fn commits_since(ws: &Path, base: &str) -> Result<Vec<(String, Vec<u8
         .context("peel HEAD to commit")?;
     let mut out = Vec::new();
     while commit.id() != base {
-        let parent = commit
-            .parent(0)
-            .with_context(|| format!("{} does not descend from {base}", commit.id()))?;
+        let parent = match commit.parent(0) {
+            Ok(parent) => parent,
+            Err(e) => {
+                if e.code() == git2::ErrorCode::NotFound
+                    && let Some(parent) = raw_parent(ws, commit.id())?
+                {
+                    return Err(MissingParent(parent).into());
+                }
+                return Err(e)
+                    .with_context(|| format!("{} does not descend from {base}", commit.id()));
+            }
+        };
         let patch = commit_patch(ws, &repo, &parent, &commit)?;
         let summary =
             String::from_utf8_lossy(commit.summary_bytes().unwrap_or_default()).into_owned();
@@ -289,6 +372,28 @@ pub(crate) fn commits_since(ws: &Path, base: &str) -> Result<Vec<(String, Vec<u8
     }
     out.reverse();
     Ok(out)
+}
+
+/// The commits from `base` (exclusive) to `HEAD`, oldest first, following first parents, each as
+/// its summary line and its change as a binary-safe patch.
+pub(crate) fn commits_since(ws: &Path, base: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    let base = git2::Oid::from_str(base).with_context(|| format!("parse sha {base}"))?;
+    let mut fetched = 0;
+    loop {
+        match commits_since_once(ws, base) {
+            Ok(out) => return Ok(out),
+            Err(error) => {
+                if let Some(missing) = error.downcast_ref::<MissingParent>()
+                    && fetched < ANCESTRY_FETCHES
+                {
+                    fetch_ancestry(ws, missing.0)?;
+                    fetched += 1;
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
 }
 
 /// Apply `patch` to the working tree and index, then commit it as `msg`.
@@ -416,7 +521,7 @@ mod tests {
             .expect("commit");
     }
 
-    /// Run git in `dir` with a fixed identity and return its trimmed stdout.
+    /// Run git in `dir` with a fixed identity, no hooks, and return its trimmed stdout.
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -428,6 +533,8 @@ mod tests {
                 "user.email=test@test",
                 "-c",
                 "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/nonexistent",
             ])
             .args(args)
             .output()
@@ -499,6 +606,58 @@ mod tests {
         assert_eq!(
             fs::read(fresh.join("blob.bin")).expect("binary"),
             [9u8, 8, 7, 6, 5]
+        );
+    }
+
+    #[test]
+    fn a_shallow_workspace_fetches_the_ancestry_a_commit_walk_needs() {
+        let tmp = tempdir();
+        let origin = tmp.as_path().join("origin");
+        std::fs::create_dir_all(&origin).expect("origin dirs");
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        fs::write(origin.join("tracked.txt"), "v1\n").expect("text");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "base"]);
+        let base = git(&origin, &["rev-parse", "HEAD"]);
+        fs::write(origin.join("tracked.txt"), "v2\n").expect("text");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "task edit"]);
+
+        let src = format!("file://{}", origin.display());
+        let ws = tmp.as_path().join("workspace");
+        git(
+            tmp.as_path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--filter=blob:none",
+                &src,
+                ws.to_str().expect("utf-8"),
+            ],
+        );
+        assert!(
+            ws.join(".git/shallow").is_file(),
+            "the workspace starts shallow"
+        );
+
+        let commits = commits_since(&ws, &base).expect("the walk fetches the ancestry it lacks");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].0, "task edit");
+
+        let fresh = tmp.as_path().join("fresh");
+        git(
+            tmp.as_path(),
+            &["clone", "-q", &src, fresh.to_str().expect("utf-8")],
+        );
+        git(&fresh, &["checkout", "-q", &base]);
+        apply_patch(&fresh, &commits[0].1)
+            .expect("the fetched ancestry renders an applicable patch");
+        assert_eq!(
+            fs::read_to_string(fresh.join("tracked.txt")).expect("text"),
+            "v2\n"
         );
     }
 
