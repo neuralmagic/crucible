@@ -25,7 +25,6 @@ mod secret;
 mod selftest;
 mod tool_plugins;
 pub mod variant;
-mod wiring;
 mod world;
 
 use crate::plan::workflow::{WorkflowCfg, WorkflowType};
@@ -1757,10 +1756,6 @@ mod tests {
         assert!(m.is_task());
         assert!(m.direction().is_err(), "no [judge] -> no direction");
         assert!(m.require_judge().is_err());
-        let judge = m
-            .build_judge(PathBuf::from("unused"), vec![])
-            .expect("task judge needs no workspace");
-        assert_eq!(judge.objective(), "task", "no [judge] -> TaskJudge");
     }
 
     #[test]
@@ -1804,91 +1799,6 @@ mod tests {
             .validate()
             .expect_err("custom still needs a judge");
         assert!(err.to_string().contains("requires a [judge]"), "{err:#}");
-    }
-
-    /// A command outside the sandbox gets only what its table declares, so a declared name must
-    /// be one an environment can hold, and a declared variable the engine lacks refuses the run
-    /// rather than letting the command run without it.
-    #[test]
-    fn a_declared_host_variable_must_be_a_name_and_must_be_set() {
-        let judged = |env: &str| {
-            format!(
-                "edition = 2\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \"x\"\ngoal = \"g\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\nenv = {env}\n[world]\nrestore_cmd = \"r\"\nsnapshot_cmd = \"s\"\nenv = {env}\n"
-            )
-        };
-        let error = toml::from_str::<Manifest>(&judged("[\"KUBE-CONFIG\"]"))
-            .err()
-            .expect("a bad name parsed")
-            .to_string();
-        assert!(
-            error.contains("\"KUBE-CONFIG\" is not an environment variable name"),
-            "{error}"
-        );
-
-        let m: Manifest = toml::from_str(&judged("[\"CRUCIBLE_TEST_NEVER_SET\"]")).expect("parses");
-        let workspace = std::env::temp_dir();
-        let error = m
-            .build_judge(workspace.clone(), Vec::new())
-            .err()
-            .expect("a judge built without its declared variable")
-            .to_string();
-        assert_eq!(
-            error,
-            "[judge].env declares CRUCIBLE_TEST_NEVER_SET, which the engine's environment does \
-             not set"
-        );
-        let error = m
-            .build_world(workspace)
-            .err()
-            .expect("a world built without its declared variable")
-            .to_string();
-        assert!(
-            error.starts_with("[world].env declares CRUCIBLE_TEST_NEVER_SET"),
-            "{error}"
-        );
-    }
-
-    /// `NAME?` declares a variable the commands get only when the engine has it, so an unset
-    /// one builds the judge and the world; a required name beside it still refuses, alone.
-    #[test]
-    fn an_unset_optional_host_variable_does_not_refuse_and_a_required_one_still_does() {
-        let judged = |env: &str| {
-            format!(
-                "edition = 2\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \"x\"\ngoal = \"g\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\nenv = {env}\n[world]\nrestore_cmd = \"r\"\nsnapshot_cmd = \"s\"\nenv = {env}\n"
-            )
-        };
-        let workspace = std::env::temp_dir();
-        let m: Manifest =
-            toml::from_str(&judged("[\"CRUCIBLE_TEST_NEVER_SET?\"]")).expect("parses");
-        m.build_judge(workspace.clone(), Vec::new())
-            .expect("an unset optional variable does not refuse the judge");
-        m.build_world(workspace.clone())
-            .expect("an unset optional variable does not refuse the world");
-
-        let m: Manifest = toml::from_str(&judged(
-            "[\"CRUCIBLE_TEST_NEVER_SET?\", \"CRUCIBLE_TEST_ALSO_NEVER_SET\"]",
-        ))
-        .expect("parses");
-        let error = m
-            .build_judge(workspace.clone(), Vec::new())
-            .err()
-            .expect("a judge built without its required variable")
-            .to_string();
-        assert_eq!(
-            error,
-            "[judge].env declares CRUCIBLE_TEST_ALSO_NEVER_SET, which the engine's environment \
-             does not set"
-        );
-        let error = m
-            .build_world(workspace)
-            .err()
-            .expect("a world built without its required variable")
-            .to_string();
-        assert_eq!(
-            error,
-            "[world].env declares CRUCIBLE_TEST_ALSO_NEVER_SET, which the engine's environment \
-             does not set"
-        );
     }
 
     /// A malformed `env` entry fails the manifest's parse, naming the entry.
@@ -2801,10 +2711,6 @@ workflow(type = "playbook", tasks = [options, work])
             cr[1].workspace.display()
         );
 
-        // World + judge build (no fs touched; workspaces need not exist yet).
-        m.build_world(&dir).expect("build composite world");
-        m.build_judge(&dir).expect("build composite judge");
-
         // The issue overlays are the same shape with their own goal/prompt/gate, each must parse +
         // resolve + build.
         for (file, name) in [
@@ -2822,10 +2728,6 @@ workflow(type = "playbook", tasks = [options, work])
                 dir.join(o.agent.method_prompt.as_ref().unwrap()).exists(),
                 "{file} prompt"
             );
-            o.build_world(&dir)
-                .unwrap_or_else(|e| panic!("{file} build_world: {e:#}"));
-            o.build_judge(&dir)
-                .unwrap_or_else(|e| panic!("{file} build_judge: {e:#}"));
         }
     }
 
@@ -3321,7 +3223,6 @@ workflow(type = "playbook", tasks = [options, work])
         let f = m.agent.goal_file.as_ref().expect("goal_file");
         assert!(alpha_dir.join(f).exists(), "goal_file {f} exists");
         let ws = alpha_dir.join(&m.workspace.dir);
-        m.build_judge(ws.clone(), vec![]).expect("build_judge");
         // The frozen harness must be baked + resolve under the manifest dir.
         let injects = m.resolved_injects(&alpha_dir, &ws).unwrap();
         assert_eq!(injects.len(), 1, "the overlay injects exactly the harness");

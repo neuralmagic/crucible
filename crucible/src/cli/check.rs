@@ -4,7 +4,6 @@
 //! (docs/crucible-contract.md §3), and warn when the gate is reachable by the agent's own edits (frozen-
 //! judge wall, applied here as a lint rather than a block).
 
-use crate::cli::selftest::{self, SelftestReport};
 use crate::manifest::edition::{Edition, INHERITED_ENV_WARNING};
 use crate::manifest::variant::{self, VariantName};
 use crate::manifest::{self, AgentCfg, CompositeManifest, Manifest, WorldCfg};
@@ -13,32 +12,22 @@ use crate::plan::history::HistoryLimit;
 use crate::plan::ir::TaskKind;
 use crate::plan::workflow::WorkflowType;
 use anyhow::Result;
-use crucible::crucible::Direction;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 /// The result of a check: empty `findings` means the manifest is good to run. `warnings` never fail
 /// the check (exit 0) but are worth a human's attention (e.g. an editable gate).
-///
-/// `selftest` and `measure_stderr_tail` are structured evidence for the refine loop; the
-/// `crucible check` CLI only renders `findings`/`warnings`, so they're invisible there.
 #[derive(Default, Debug)]
 pub struct CheckOutcome {
     pub findings: Vec<String>,
     pub warnings: Vec<String>,
-    /// The self-test's structured verdict, present whenever the self-test actually ran (pass or
-    /// fail). `None` when there's no `[judge.selftest]` or an earlier finding short-circuited it.
-    pub selftest: Option<SelftestReport>,
-    /// The tail of `measure_cmd`'s stderr from the contract probe (bounded), so a `Contract`
-    /// failure can quote why the gate blew up.
-    pub measure_stderr_tail: Vec<String>,
     /// The resolved output bounds and capability disclosure, rendered for a human. Present on the
     /// parse-only path too, since computing it executes no pack content.
     pub exposure: Vec<String>,
 }
 
-/// How many trailing stderr lines the contract probe keeps for evidence.
-const MEASURE_STDERR_TAIL_LINES: usize = 50;
+const SCORED_LOOP_GONE: &str =
+    "scored [judge] and composite manifests no longer run; express the loop as a playbook";
 
 impl CheckOutcome {
     pub fn ok(&self) -> bool {
@@ -89,7 +78,7 @@ pub fn run(
         if let Some(variant) = variant {
             return Ok(CheckOutcome::fail(composite_variant(variant)));
         }
-        check_composite(manifest_path)
+        Ok(check_composite())
     } else {
         check_single(engine, manifest_path, variant)
     }
@@ -284,6 +273,9 @@ fn check_single(
         Ok(m) => m,
         Err(e) => return Ok(CheckOutcome::fail(format!("manifest parse failed: {e:#}"))),
     };
+    if m.judge.is_some() {
+        return Ok(CheckOutcome::fail(SCORED_LOOP_GONE));
+    }
     let manifest_dir = crate::manifest::manifest_dir(manifest_path);
     let workspace = manifest_dir.join(&m.workspace.dir);
 
@@ -348,47 +340,18 @@ fn check_single(
             return Ok(out);
         }
     }
-    let Some(judge) = m.judge.as_ref() else {
-        // Task lane: no gate to probe, lint, or self-test; require a goal instead.
-        out.warnings.push(
-            "task mode: no [judge] — every completed turn is kept and published unscored"
-                .to_string(),
-        );
-        let has_goal = m
-            .agent
-            .goal
-            .as_deref()
-            .is_some_and(|g| !g.trim().is_empty())
-            || m.agent.goal_file.is_some();
-        if !has_goal {
-            out.findings
-                .push("task manifest has no [agent].goal or goal_file".to_string());
-        }
-        if let Some(f) = unfenced_rig_toolbox_finding(&m.world, &m.agent) {
-            out.findings.push(f);
-        }
-        return Ok(out);
-    };
-    check_measure_once(judge, m.edition, &workspace, &mut out);
-    if let Some(w) = agent_editable_gate_warning(&judge.measure_cmd, &frozen, &workspace) {
-        out.warnings.push(w);
+    let has_goal = m
+        .agent
+        .goal
+        .as_deref()
+        .is_some_and(|g| !g.trim().is_empty())
+        || m.agent.goal_file.is_some();
+    if !has_goal {
+        out.findings
+            .push("task manifest has no [agent].goal or goal_file".to_string());
     }
     if let Some(f) = unfenced_rig_toolbox_finding(&m.world, &m.agent) {
         out.findings.push(f);
-    }
-    if out.ok() {
-        match &judge.selftest {
-            Some(cfg) => {
-                let result = (|| -> Result<SelftestReport> {
-                    let world = m.build_world(workspace.clone())?;
-                    let judge = m.build_judge(workspace.clone(), frozen.clone())?;
-                    let direction = m.direction()?;
-                    selftest::run(world.as_ref(), judge.as_ref(), &workspace, cfg, direction)
-                })();
-                fold_selftest_result(result, &mut out);
-            }
-            None => out.warnings.push(no_selftest_warning()),
-        }
     }
     Ok(out)
 }
@@ -427,8 +390,6 @@ fn sandbox_finding(e: &anyhow::Error) -> Option<String> {
     })
 }
 
-/// `[[workspace.inject]]` entries with `frozen = true`, resolved to absolute `(src, dst)`, the
-/// same set [`crate::command_judge::CommandJudge`] re-establishes before every scored measure.
 fn frozen_injects(
     m: &Manifest,
     manifest_dir: &Path,
@@ -441,129 +402,8 @@ fn frozen_injects(
         .collect())
 }
 
-fn no_selftest_warning() -> String {
-    "no [judge.selftest] declared — the gate hasn't been proven to discriminate a known-good \
-     from a known-bad config"
-        .to_string()
-}
-
-/// Fold a self-test run into `out`: a run error is a finding (like any other check failure); a
-/// completed run folds pass/fail + the two scores in via [`fold_selftest`].
-fn fold_selftest_result(result: Result<SelftestReport>, out: &mut CheckOutcome) {
-    match result {
-        Ok(report) => {
-            fold_selftest(&report, out);
-            out.selftest = Some(report);
-        }
-        Err(e) => out
-            .findings
-            .push(format!("gate self-test failed to run: {e:#}")),
-    }
-}
-
-fn fold_selftest(report: &SelftestReport, out: &mut CheckOutcome) {
-    let dir_word = match report.direction {
-        Direction::Lower => "lower wins",
-        Direction::Higher => "higher wins",
-    };
-    let summary = format!(
-        "gate self-test ({dir_word}, {} run(s)): good={:.4} bad={:.4}",
-        report.runs, report.good.mean_score, report.bad.mean_score
-    );
-    if report.passed {
-        out.warnings.push(format!("{summary} — discriminates"));
-    } else {
-        out.findings.push(format!(
-            "{summary} — does not discriminate (good must be strictly better than bad, and both readings valid)"
-        ));
-    }
-}
-
-fn check_composite(manifest_path: &Path) -> Result<CheckOutcome> {
-    let m = match CompositeManifest::load_frozen(manifest_path) {
-        Ok(m) => m,
-        Err(e) => {
-            return Ok(CheckOutcome::fail(format!(
-                "composite manifest parse failed: {e:#}"
-            )));
-        }
-    };
-    let manifest_dir = crate::manifest::manifest_dir(manifest_path);
-
-    let mut out = CheckOutcome {
-        exposure: crate::exposure::render(&crate::exposure::compute_composite(&m)),
-        ..CheckOutcome::default()
-    };
-    out.warnings.extend(composite_inherited_env_warning(&m));
-    out.warnings.extend(shadowed_deny_warnings(&m.agent));
-    if let Some(f) = &m.agent.goal_file {
-        check_file_exists("[agent].goal_file", &manifest_dir, f, &mut out);
-    }
-    if let Some(f) = &m.agent.method_prompt {
-        check_file_exists("[agent].method_prompt", &manifest_dir, f, &mut out);
-    }
-    let components = match m.resolve_components(&manifest_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            out.findings
-                .push(format!("resolving [[component]] entries failed: {e:#}"));
-            return Ok(out);
-        }
-    };
-    if !out.ok() {
-        return Ok(out);
-    }
-
-    for c in &components {
-        if !c.workspace.exists() {
-            let repo = &c.manifest.repo;
-            let Some(src) = repo.url.clone().or_else(|| repo.path.clone()) else {
-                out.findings
-                    .push(format!("component `{}` [repo] needs url or path", c.name));
-                continue;
-            };
-            if let Err(e) = crate::cli::workspace::clone_repo(
-                &src,
-                repo.git_ref.as_ref(),
-                repo.filter,
-                &c.workspace,
-            ) {
-                out.findings
-                    .push(format!("cloning component `{}` failed: {e:#}", c.name));
-                continue;
-            }
-        }
-        if let Err(e) = crucible_vcs::vcs::ensure_repo(&c.workspace) {
-            out.findings.push(format!(
-                "component `{}` workspace is not a usable git repo: {e:#}",
-                c.name
-            ));
-        }
-    }
-    if !out.ok() {
-        return Ok(out);
-    }
-
-    let base = m.base_dir(&manifest_dir);
-    check_measure_once(&m.judge, m.edition, &base, &mut out);
-    if let Some(f) = unfenced_rig_toolbox_finding(&m.world, &m.agent) {
-        out.findings.push(f);
-    }
-    if out.ok() {
-        match &m.judge.selftest {
-            Some(cfg) => {
-                let result = (|| -> Result<SelftestReport> {
-                    let world = m.build_world(&manifest_dir)?;
-                    let judge = m.build_judge(&manifest_dir)?;
-                    let direction = m.direction()?;
-                    selftest::run(world.as_ref(), judge.as_ref(), &base, cfg, direction)
-                })();
-                fold_selftest_result(result, &mut out);
-            }
-            None => out.warnings.push(no_selftest_warning()),
-        }
-    }
-    Ok(out)
+fn check_composite() -> CheckOutcome {
+    CheckOutcome::fail(SCORED_LOOP_GONE)
 }
 
 fn check_file_exists(label: &str, manifest_dir: &Path, rel: &str, out: &mut CheckOutcome) {
@@ -611,93 +451,6 @@ fn check_referenced_files(m: &Manifest, manifest_dir: &Path, out: &mut CheckOutc
                 p.display()
             ));
         }
-    }
-}
-
-/// The measure contract, checked directly (not via [`crate::command_judge::CommandJudge`]) so a
-/// nonzero exit and a missing/invalid contract line are reported as distinct findings instead of
-/// collapsing into one opaque `valid: false`.
-fn check_measure_once(
-    judge: &manifest::JudgeCfg,
-    edition: Edition,
-    workspace: &Path,
-    out: &mut CheckOutcome,
-) {
-    let measure_cmd = &judge.measure_cmd;
-    let env = match crucible::host_env::HostEnv::resolve(edition, "[judge]", &judge.env) {
-        Ok(env) => env,
-        Err(missing) => {
-            out.findings.push(missing.to_string());
-            return;
-        }
-    };
-    let mut command = std::process::Command::new("sh");
-    command.arg("-c").arg(measure_cmd).current_dir(workspace);
-    env.apply(&mut command);
-    let output = command.output();
-    let output = match output {
-        Ok(o) => o,
-        Err(e) => {
-            out.findings.push(format!(
-                "running measure_cmd `{measure_cmd}` failed to spawn: {e:#}"
-            ));
-            return;
-        }
-    };
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let tail: Vec<String> = stderr
-        .lines()
-        .rev()
-        .take(MEASURE_STDERR_TAIL_LINES)
-        .map(str::to_string)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if !tail.is_empty() {
-        out.measure_stderr_tail = tail;
-    }
-    if !output.status.success() {
-        out.findings.push(format!(
-            "measure_cmd `{measure_cmd}` exited nonzero: {}",
-            output.status
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Some(line) = stdout
-        .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with('{'))
-    else {
-        out.findings.push(format!(
-            "measure_cmd `{measure_cmd}` printed no JSON line (last stdout line must start with `{{`)"
-        ));
-        return;
-    };
-    let parsed: serde_json::Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
-            out.findings.push(format!(
-                "measure_cmd `{measure_cmd}` last line isn't valid JSON: {e} ({line})"
-            ));
-            return;
-        }
-    };
-    match parsed.get("valid") {
-        Some(serde_json::Value::Bool(valid)) => {
-            if *valid && !matches!(parsed.get("score"), Some(v) if v.is_number()) {
-                out.warnings.push(format!(
-                    "measure_cmd `{measure_cmd}` reports valid:true but `score` isn't a number \
-                     ({line}) — the engine treats a missing score as invalid"
-                ));
-            }
-        }
-        Some(_) => out.findings.push(format!(
-            "measure_cmd `{measure_cmd}` contract line's `valid` must be a bool ({line})"
-        )),
-        None => out.findings.push(format!(
-            "measure_cmd `{measure_cmd}` contract line is missing required field `valid` ({line})"
-        )),
     }
 }
 
@@ -754,31 +507,6 @@ fn pack_files_named(command: &str, manifest_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The frozen-judge lint: if `measure_cmd` names a file that lives inside the workspace and no
-/// `frozen = true` `[[workspace.inject]]` re-establishes it before every scored measure, the agent's
-/// own edits can reach and game the gate.
-fn agent_editable_gate_warning(
-    measure_cmd: &str,
-    frozen: &[(PathBuf, PathBuf)],
-    workspace: &Path,
-) -> Option<String> {
-    for tok in measure_cmd.split_whitespace() {
-        let candidate = workspace.join(tok);
-        if !candidate.is_file() {
-            continue;
-        }
-        let covered = frozen.iter().any(|(_, dst)| paths_match(dst, &candidate));
-        if !covered {
-            return Some(format!(
-                "[judge].measure_cmd references `{tok}`, a file inside the workspace with no \
-                 matching frozen [[workspace.inject]] — the agent can edit its own gate (see \
-                 docs/adr/ADR-0001.md)"
-            ));
-        }
-    }
-    None
-}
-
 /// A domain with `[world].snapshot_cmd`/`restore_cmd` has a live, externally-mutable deployment on top of
 /// the git tree, the evaluation surface the gate is scored against. A loop toolbox is a flat
 /// directory of skills copied in wholesale unless the manifest names which ones are setup-only (see
@@ -798,13 +526,6 @@ fn unfenced_rig_toolbox_finding(world: &WorldCfg, agent: &AgentCfg) -> Option<St
         );
     }
     None
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
 }
 
 #[cfg(test)]
@@ -836,38 +557,18 @@ mod tests {
         }
     }
 
-    /// A minimal counter-shaped domain: repo path=".", explicit setup_cmd copying just the
-    /// measure script in, so the workspace never needs a real git remote.
-    fn scaffold_domain(dir: &Path, measure_body: &str) {
-        scaffold(dir, measure_body, "", "");
-    }
-
-    /// [`scaffold_domain`] at edition 2 with `[judge].env = <env>`.
-    fn scaffold_domain_declaring(dir: &Path, measure_body: &str, env: &str) {
-        scaffold(dir, measure_body, "edition = 2", &format!("env = {env}"));
-    }
-
-    fn scaffold(dir: &Path, measure_body: &str, edition: &str, env: &str) {
-        write_exec(&dir.join("measure.sh"), measure_body);
-        let manifest = format!(
-            r#"
-            {edition}
+    fn scaffold_domain(dir: &Path) {
+        let manifest = r#"
             [repo]
             path = "."
             [workspace]
             dir = "workspace"
-            setup_cmd = "mkdir -p workspace && cp measure.sh workspace/ && git -C workspace init -q && git -C workspace add -A && git -C workspace -c user.email=t@t -c user.name=t commit -qm baseline"
+            setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=t@t -c user.name=t commit -q --allow-empty -m baseline"
             [agent]
             backend = "command"
             agent_cmd = "true"
             goal = "goal"
-            [judge]
-            measure_cmd = "./measure.sh"
-            direction = "higher"
-            objective = "score"
-            {env}
-            "#
-        );
+            "#;
         fs::write(dir.join(MANIFEST), manifest).expect("write manifest");
     }
 
@@ -875,8 +576,6 @@ mod tests {
 
     #[test]
     fn check_applies_frozen_injects_to_a_preexisting_workspace() {
-        // Regression (live-caught on llm-d-router#850): the measure probe ran raw, so a frozen
-        // inject added AFTER the workspace was first created never landed and the gate 127'd.
         let dir = tempdir("frozen-inject-late");
         write_exec(
             &dir.join("measure.sh"),
@@ -900,17 +599,13 @@ mod tests {
             backend = "command"
             agent_cmd = "true"
             goal = "goal"
-            [judge]
-            measure_cmd = "./measure.sh"
-            direction = "higher"
-            objective = "score"
             "#;
         fs::write(dir.join(MANIFEST), manifest).expect("write manifest");
 
         let out = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
         assert!(
             out.findings.is_empty(),
-            "probe must apply frozen injects first: {:?}",
+            "frozen injects apply to a pre-existing workspace: {:?}",
             out.findings
         );
         assert!(ws.join("measure.sh").exists(), "inject landed");
@@ -921,20 +616,9 @@ mod tests {
     #[test]
     fn check_passes_on_a_good_manifest() {
         let dir = tempdir("good");
-        scaffold_domain(
-            &dir,
-            "#!/bin/sh\necho '{\"valid\": true, \"score\": 1.0}'\n",
-        );
+        scaffold_domain(&dir);
         let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
         assert!(outcome.ok(), "findings: {:?}", outcome.findings);
-        assert!(
-            outcome
-                .warnings
-                .iter()
-                .any(|w| w.contains("no matching frozen")),
-            "measure.sh is an unprotected in-workspace gate: {:?}",
-            outcome.warnings
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -943,7 +627,7 @@ mod tests {
         // A measure_cmd that would fail the full check must not run: parse-only stops at parse +
         // referenced-file resolution.
         let dir = tempdir("parse-only-good");
-        scaffold_domain(&dir, "#!/bin/sh\nexit 1\n");
+        scaffold_domain(&dir);
         let outcome = run_parse_only(&dir.join(MANIFEST), None).expect("check runs");
         assert!(outcome.ok(), "findings: {:?}", outcome.findings);
         assert!(
@@ -1015,6 +699,25 @@ mod tests {
     }
 
     #[test]
+    fn a_scored_manifest_is_a_finding_pointing_at_playbooks() {
+        let dir = tempdir("scored");
+        fs::write(
+            dir.join(MANIFEST),
+            "[repo]\npath = \".\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\n[agent]\nbackend=\"command\"\nagent_cmd=\"x\"\ngoal=\"g\"\n",
+        )
+        .unwrap();
+        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
+        assert_eq!(outcome.findings, [SCORED_LOOP_GONE]);
+        assert!(!dir.join("workspace").exists(), "no workspace set up");
+        let _ = fs::remove_dir_all(&dir);
+
+        let composite = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/domains/gamma/crucible.toml");
+        let outcome = run(Engine::Full, &composite, None).expect("check runs");
+        assert_eq!(outcome.findings, [SCORED_LOOP_GONE]);
+    }
+
+    #[test]
     fn check_fails_on_bad_manifest_parse() {
         let dir = tempdir("bad-parse");
         fs::write(
@@ -1038,19 +741,6 @@ mod tests {
         .unwrap();
         let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
         assert!(outcome.ok(), "findings: {:?}", outcome.findings);
-        assert!(
-            outcome.warnings.iter().any(|w| w.contains("task mode")),
-            "the task-mode notice is loud: {:?}",
-            outcome.warnings
-        );
-        assert!(
-            !outcome
-                .warnings
-                .iter()
-                .any(|w| w.contains("[judge.selftest]")),
-            "no selftest nag on a task manifest: {:?}",
-            outcome.warnings
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1075,22 +765,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// An edition-1 pack's probe runs `measure_cmd` with the engine's environment, as its runs
-    /// do, and the check says once that the pack inherits it, in its warnings and in the
-    /// disclosure; an edition-2 pack gets neither.
+    fn playbook_manifest(dir: &Path, edition: &str) {
+        let manifest = format!(
+            r#"
+            {edition}
+            [repo]
+            path = "."
+            [workspace]
+            dir = "workspace"
+            setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=t@t -c user.name=t commit -q --allow-empty -m baseline"
+            [agent]
+            backend = "command"
+            agent_cmd = "true"
+            goal = "goal"
+            [workflow]
+            type = "playbook"
+            [[workflow.task]]
+            name = "t"
+            kind = "evaluate"
+            command = "true"
+            "#
+        );
+        fs::write(dir.join(MANIFEST), manifest).expect("write manifest");
+    }
+
     #[test]
     fn an_edition_one_pack_is_warned_that_its_host_commands_inherit_the_engines_environment() {
-        let measure = "#!/bin/sh\ntest \"$CRUCIBLE_TEST_CHECK_INHERITED\" = kept || exit 1\necho \
-                       '{\"valid\": true, \"score\": 1.0}'\n";
         let dir = tempdir("edition-one");
-        scaffold_domain(&dir, measure);
-        let outcome = {
-            let _guard = crucible::test_support::env_lock();
-            unsafe { std::env::set_var("CRUCIBLE_TEST_CHECK_INHERITED", "kept") };
-            let outcome = run(Engine::Full, &dir.join(MANIFEST), None);
-            unsafe { std::env::remove_var("CRUCIBLE_TEST_CHECK_INHERITED") };
-            outcome.expect("check runs")
-        };
+        playbook_manifest(&dir, "");
+        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
         assert!(outcome.ok(), "findings: {:?}", outcome.findings);
         let warned = |outcome: &CheckOutcome| {
             outcome
@@ -1100,7 +803,7 @@ mod tests {
                 .count()
         };
         assert_eq!(warned(&outcome), 1, "{:?}", outcome.warnings);
-        let disclosed = "  host-env    [judge] commands inherit the engine's whole environment";
+        let disclosed = "  host-env    [workflow] commands inherit the engine's whole environment";
         assert!(
             outcome.exposure.iter().any(|l| l == disclosed),
             "{:?}",
@@ -1111,67 +814,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let dir = tempdir("edition-two");
-        scaffold_domain_declaring(
-            &dir,
-            "#!/bin/sh\necho '{\"valid\": true, \"score\": 1.0}'\n",
-            "[]",
-        );
+        playbook_manifest(&dir, "edition = 2");
         let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
         assert!(outcome.ok(), "findings: {:?}", outcome.findings);
         assert_eq!(warned(&outcome), 0, "{:?}", outcome.warnings);
         assert!(
-            !outcome.exposure.iter().any(|l| l.contains("host-env")),
-            "{:?}",
-            outcome.exposure
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The probe runs `measure_cmd` under the run's environment: an optional variable the
-    /// engine lacks is left out and the probe passes, a required one refuses it by name.
-    #[test]
-    fn check_passes_without_an_optional_variable_and_refuses_without_a_required_one() {
-        let measure = "#!/bin/sh\ntest -z \"${CRUCIBLE_TEST_NEVER_SET+set}\" || exit 1\necho '{\"valid\": true, \"score\": 1.0}'\n";
-        let dir = tempdir("optional-env");
-        scaffold_domain_declaring(&dir, measure, "[\"CRUCIBLE_TEST_NEVER_SET?\"]");
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        assert!(outcome.ok(), "findings: {:?}", outcome.findings);
-        let disclosed = "  host-env    [judge] commands receive CRUCIBLE_TEST_NEVER_SET (optional) \
-                         besides PATH, HOME, LANG, TMPDIR, CRUCIBLE_RUN_NAME, \
-                         CRUCIBLE_RUN_DISPLAY_NAME, CRUCIBLE_UI_BASE_URL";
-        assert!(
-            outcome.exposure.iter().any(|l| l == disclosed),
-            "{:?}",
-            outcome.exposure
-        );
-        let _ = fs::remove_dir_all(&dir);
-
-        let dir = tempdir("required-env");
-        scaffold_domain_declaring(
-            &dir,
-            measure,
-            "[\"CRUCIBLE_TEST_NEVER_SET?\", \"CRUCIBLE_TEST_ALSO_NEVER_SET\"]",
-        );
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        let missing = "[judge].env declares CRUCIBLE_TEST_ALSO_NEVER_SET, which the engine's \
-                       environment does not set";
-        assert_eq!(outcome.findings, [missing]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn check_fails_when_measure_cmd_misbehaves() {
-        let dir = tempdir("bad-measure");
-        scaffold_domain(&dir, "#!/bin/sh\necho 'not json'\nexit 1\n");
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        assert!(!outcome.ok());
-        assert!(
-            outcome
-                .findings
+            !outcome
+                .exposure
                 .iter()
-                .any(|f| f.contains("exited nonzero"))
+                .any(|l| l.contains("inherit the engine's whole environment")),
+            "{:?}",
+            outcome.exposure
         );
-        assert!(outcome.findings.iter().any(|f| f.contains("no JSON line")));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1191,9 +845,6 @@ mod tests {
             backend = "command"
             agent_cmd = "true"
             goal_file = "does-not-exist.md"
-            [judge]
-            measure_cmd = "./measure.sh"
-            direction = "higher"
             "#,
         )
         .unwrap();
@@ -1204,129 +855,6 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.contains("goal_file") && f.contains("does not resolve"))
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn frozen_inject_silences_the_gate_warning() {
-        let dir = tempdir("frozen");
-        write_exec(
-            &dir.join("measure.sh"),
-            "#!/bin/sh\necho '{\"valid\": true, \"score\": 1.0}'\n",
-        );
-        let manifest = r#"
-            [repo]
-            path = "."
-            [workspace]
-            dir = "workspace"
-            setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=t@t -c user.name=t commit -qm baseline --allow-empty"
-            [[workspace.inject]]
-            src = "measure.sh"
-            dst = "measure.sh"
-            frozen = true
-            [agent]
-            backend = "command"
-            agent_cmd = "true"
-            goal = "g"
-            [judge]
-            measure_cmd = "./measure.sh"
-            direction = "higher"
-            "#;
-        fs::write(dir.join(MANIFEST), manifest).unwrap();
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        assert!(outcome.ok(), "findings: {:?}", outcome.findings);
-        assert!(
-            !outcome
-                .warnings
-                .iter()
-                .any(|w| w.contains("no matching frozen")),
-            "a frozen inject covering the gate file must silence the warning: {:?}",
-            outcome.warnings
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A domain whose score is `value.txt`'s content in the workspace, so `good_cmd`/`bad_cmd`
-    /// can stage a real discriminating (or non-discriminating) gate.
-    fn scaffold_value_domain(dir: &Path, good_value: &str, bad_value: &str) {
-        write_exec(
-            &dir.join("measure.sh"),
-            "#!/bin/sh\nv=$(cat value.txt)\necho \"{\\\"valid\\\": true, \\\"score\\\": $v}\"\n",
-        );
-        let manifest = format!(
-            r#"
-            [repo]
-            path = "."
-            [workspace]
-            dir = "workspace"
-            setup_cmd = "mkdir -p workspace && cp measure.sh workspace/ && echo 0 > workspace/value.txt && git -C workspace init -q && git -C workspace add -A && git -C workspace -c user.email=t@t -c user.name=t commit -qm baseline"
-            [agent]
-            backend = "command"
-            agent_cmd = "true"
-            goal = "g"
-            [judge]
-            measure_cmd = "./measure.sh"
-            direction = "higher"
-            objective = "score"
-            [judge.selftest]
-            good_cmd = "echo {good_value} > value.txt && git add value.txt && git -c user.email=t@t -c user.name=t commit -qm good"
-            bad_cmd = "echo {bad_value} > value.txt && git add value.txt && git -c user.email=t@t -c user.name=t commit -qm bad"
-            "#
-        );
-        fs::write(dir.join(MANIFEST), manifest).expect("write manifest");
-    }
-
-    #[test]
-    fn check_absent_selftest_warns_not_fails() {
-        let dir = tempdir("no-selftest");
-        scaffold_domain(
-            &dir,
-            "#!/bin/sh\necho '{\"valid\": true, \"score\": 1.0}'\n",
-        );
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        assert!(outcome.ok(), "no selftest is a warning, not a failure");
-        assert!(
-            outcome
-                .warnings
-                .iter()
-                .any(|w| w.contains("no [judge.selftest] declared")),
-            "{:?}",
-            outcome.warnings
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn check_runs_declared_selftest_and_passes_when_discriminating() {
-        let dir = tempdir("selftest-discriminates");
-        scaffold_value_domain(&dir, "100", "10");
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        assert!(outcome.ok(), "findings: {:?}", outcome.findings);
-        assert!(
-            outcome
-                .warnings
-                .iter()
-                .any(|w| w.contains("gate self-test") && w.contains("discriminates")),
-            "{:?}",
-            outcome.warnings
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn check_fails_when_declared_selftest_does_not_discriminate() {
-        let dir = tempdir("selftest-fails");
-        scaffold_value_domain(&dir, "10", "10");
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        assert!(!outcome.ok(), "equal good/bad must fail check");
-        assert!(
-            outcome
-                .findings
-                .iter()
-                .any(|f| f.contains("gate self-test") && f.contains("does not discriminate")),
-            "{:?}",
-            outcome.findings
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1353,10 +881,6 @@ mod tests {
             goal = "goal"
             toolbox_dir = "skills"
             {toolbox_exclude}
-            [judge]
-            measure_cmd = "./measure.sh"
-            direction = "higher"
-            objective = "score"
             [world]
             snapshot_cmd = "echo dG9r"
             restore_cmd = "true"
@@ -1404,7 +928,7 @@ mod tests {
     #[test]
     fn parse_only_prints_the_exposure_for_a_single_and_a_composite_manifest() {
         let dir = tempdir("parse-only-exposure");
-        scaffold_domain(&dir, "#!/bin/sh\nexit 1\n");
+        scaffold_domain(&dir);
         let outcome = run_parse_only(&dir.join(MANIFEST), None).expect("check runs");
         let text = outcome.exposure.join("\n");
         assert!(text.contains("output bounds:"), "{text}");

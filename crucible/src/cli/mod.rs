@@ -5,7 +5,6 @@ pub(crate) mod check;
 pub(crate) mod init;
 pub(crate) mod ps;
 pub(crate) mod run;
-pub(crate) mod selftest;
 pub(crate) mod setup;
 pub(crate) use crucible::workspace;
 

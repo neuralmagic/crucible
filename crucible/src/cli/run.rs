@@ -21,10 +21,7 @@ pub(crate) enum RunError {
     PlaybookNeedsBudget,
     #[error("--rex-port requires --mux rex, got --mux {mux}")]
     RexPortRequiresRexMux { mux: &'static str },
-    #[error(
-        "this crucible was built without the scored loop; rebuild with `--features autoresearch`, \
-         or run a playbook with `crucible plan run`"
-    )]
+    #[error("crucible runs playbooks; run one with `crucible plan run`")]
     ScoredLoopNotBuilt,
 }
 

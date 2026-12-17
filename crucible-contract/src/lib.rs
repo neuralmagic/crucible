@@ -35,7 +35,6 @@ pub mod outputs;
 pub mod pack_tree;
 pub mod path;
 pub mod queue;
-pub mod refine;
 pub mod report;
 pub mod sandbox;
 pub mod session;
@@ -66,10 +65,6 @@ pub use markers::{
 pub use outputs::{
     BoundSource, BoundViolation, ENV_OUTPUT_PARAMS, ENV_OUTPUTS, ENV_SESSION_LOG,
     OUTPUTS_WIRE_VERSION, OpenScope, OutputKind, ResolvedOutput, ResolvedOutputs, ResolvedTarget,
-};
-pub use refine::{
-    Attack, AttackKind, ControlEvidence, FailureEvidence, ReadingEvidence, RoundKind, RoundOutcome,
-    RoundRecord, SelftestEvidence, parse_rounds, render_rounds_json,
 };
 pub use report::{REPORT_FILE, ReportResult, RunReport, RunVerdict, TaskReport};
 pub use session::{
