@@ -7,6 +7,5 @@
 //! mode, not a degraded fallback.
 
 pub(crate) use crucible::evidence as evidence_client;
-pub(crate) mod flow_dd;
 pub(crate) mod sandbox_bind;
 pub(crate) mod session;

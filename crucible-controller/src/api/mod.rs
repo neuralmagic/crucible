@@ -70,7 +70,6 @@ pub(crate) mod tests;
         crate::runs::api::evidence::get_run_file,
         crate::runs::api::runs::list_run_artifacts,
         crate::runs::api::runs::get_artifact,
-        crate::runs::api::flow::get_run_flow_enriched,
         crate::runs::api::runs::live_run,
         crate::runs::api::runs::rex_tunnel_run,
         crate::runs::api::runs::attach_run,
@@ -493,7 +492,6 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(crate::runs::api::evidence::get_run_files))
         .routes(routes!(crate::runs::api::rerun::preview_rerun))
         .routes(routes!(crate::runs::api::runs::list_run_artifacts))
-        .routes(routes!(crate::runs::api::flow::get_run_flow_enriched))
         .routes(routes!(crate::runs::api::runs::live_run))
         .routes(routes!(crate::runs::api::runs::rex_tunnel_run))
         .routes(routes!(crate::runs::api::runs::attach_run))

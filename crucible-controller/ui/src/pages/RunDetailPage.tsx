@@ -4,12 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   $api,
   fetchArtifact,
-  fetchArtifactOrNull,
-  fetchFlowEnriched,
   fetchRunFile,
   fetchRunFileBlob,
 } from '../api/client';
-import { flowEnrichedMessage, validTraceId } from './flowEnriched';
 import { MarkdownView } from './MarkdownView';
 import { flowThemeStyle, injectFlowTheme } from './flowTheme';
 import { AgentProviderTag } from './ProviderIcon';
@@ -99,8 +96,6 @@ export function RunDetailPage() {
   const { pathname } = useLocation();
   const deepLinkedFile = parseRunFilePath(pathname)?.fileKey ?? null;
   const queryClient = useQueryClient();
-  // A playbook run has no flow report.
-  const isPlaybook = runId.startsWith('playbook_');
 
   const agentTools = useAgentTools() === true;
   const runDetail = $api.useQuery('get', '/api/runs/{run_id}', {
@@ -233,8 +228,6 @@ export function RunDetailPage() {
 
       <RunTaskGrid runId={runId} />
 
-      {!isPlaybook && !isLiveRun && <FlowSection runId={runId} />}
-
       <FilesPanel runId={runId} launchKey={launchKey} fileKey={deepLinkedFile} />
 
       <div className="grid grid-cols-2 max-wide:grid-cols-1">
@@ -242,156 +235,6 @@ export function RunDetailPage() {
         <ArtifactsPanel runId={runId} />
       </div>
     </>
-  );
-}
-
-// --- flow report -------------------------------------------------------------
-
-// No retries: each request shells `crucible fetch` server-side, and for runs published before
-// the flow report existed the answer never changes.
-function useFlowArtifact(runId: string, enabled: boolean) {
-  return useQuery({
-    queryKey: ['artifact', runId, 'flow.html'],
-    queryFn: () => fetchArtifactOrNull(runId, 'flow.html'),
-    staleTime: Infinity,
-    retry: false,
-    enabled,
-  });
-}
-
-// The engine publishes a self-contained flow.html (time-proportional swimlane of the run) next to
-// summary.json on keep. It renders in a sandboxed iframe: srcDoc + sandbox keep it opaque-origin,
-// so its inline scripts run without access to controller cookies or the API. Runs published before
-// the flow report existed have no flow.html; that is a normal state, not an error.
-function FlowSection({ runId }: { runId: string }) {
-  const flow = useFlowArtifact(runId, true);
-
-  // Span enrichment: the trace id is user-supplied (it isn't recorded at ingest yet), and both
-  // inputs are immutable, so a fetched render never goes stale.
-  const [traceDraft, setTraceDraft] = useState('');
-  const [traceId, setTraceId] = useState<string | null>(null);
-  const enriched = useQuery({
-    queryKey: ['flow-enriched', runId, traceId],
-    queryFn: () => fetchFlowEnriched(runId, traceId ?? ''),
-    staleTime: Infinity,
-    retry: false,
-    enabled: traceId !== null,
-  });
-  const theme = useAppTheme();
-  const brand = useAppBrand();
-
-  if (flow.isPending) {
-    return (
-      <Section>
-        <SectionHeader title="Flow" />
-        <SectionBody>
-          <Spinner label="Loading flow" />
-        </SectionBody>
-      </Section>
-    );
-  }
-  // A missing S3 object surfaces as 502, not 404: the proxy can't tell NoSuchKey from a transport
-  // error without parsing `crucible fetch` stderr (artifacts.rs declines to). Old runs are the
-  // common case, so any failure degrades to the same quiet message; the controller logs the
-  // fetch failure server-side.
-  if (flow.isError || flow.data === null) {
-    return (
-      <Section>
-        <SectionHeader title="Flow" />
-        <SectionBody>
-          <Mono tone="ink-3">No visual report for this run.</Mono>
-        </SectionBody>
-      </Section>
-    );
-  }
-  const enrichedData = traceId !== null ? enriched.data : undefined;
-  const enrichedHtml = enrichedData?.ok ? enrichedData.html : null;
-  const enrichedError =
-    enrichedData !== undefined && !enrichedData.ok
-      ? flowEnrichedMessage(enrichedData.status, enrichedData.error)
-      : enriched.isError
-        ? 'span fetch failed'
-        : null;
-  const openHref =
-    enrichedHtml !== null && traceId !== null
-      ? `/api/runs/${encodeURIComponent(runId)}/flow-enriched?trace_id=${encodeURIComponent(traceId)}`
-      : `/api/runs/${encodeURIComponent(runId)}/artifacts/flow.html`;
-  const submitTrace = () => {
-    const t = traceDraft.trim();
-    if (validTraceId(t)) setTraceId(t);
-  };
-  // Read the SPA's tokens now, after the toggle has repainted <html>.
-  const tokens = getComputedStyle(document.documentElement);
-  const themedHtml = injectFlowTheme(
-    enrichedHtml ?? flow.data,
-    flowThemeStyle(theme, (token) => tokens.getPropertyValue(token)),
-  );
-
-  return (
-    <Section>
-      <SectionHeader
-        title="Flow"
-        actions={
-          <a
-            className="font-mono text-label font-normal tracking-normal normal-case text-ink-3 hover:text-ink"
-            href={openHref}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            open in new tab
-          </a>
-        }
-      />
-      <SectionBody>
-        {/* Requires an engine with the flow subcommand and Datadog keys in the controller env. */}
-        <div className="mb-2 flex items-center gap-2">
-          <input
-            className="w-80 border border-rule-hard bg-paper px-2 py-1 font-mono text-data text-ink placeholder:text-ink-3"
-            aria-label="Datadog trace id"
-            placeholder="Datadog trace id"
-            value={traceDraft}
-            onChange={(ev) => {
-              setTraceDraft(ev.target.value);
-            }}
-            onKeyDown={(ev) => {
-              if (ev.key === 'Enter') submitTrace();
-            }}
-          />
-          <Button
-            variant="filled"
-            className="uppercase"
-            disabled={!validTraceId(traceDraft.trim())}
-            onClick={submitTrace}
-          >
-            Add timings
-          </Button>
-          {traceId !== null && (
-            <Button
-              className="uppercase"
-              onClick={() => {
-                setTraceId(null);
-                setTraceDraft('');
-              }}
-            >
-              Clear
-            </Button>
-          )}
-          {enrichedError !== null && <Mono tone="red">{enrichedError}</Mono>}
-        </div>
-        {/* First enrichment can take several seconds: session fetch + a paginated Datadog search. */}
-        {enriched.isFetching ? (
-          <Spinner label="Fetching spans" />
-        ) : (
-          <iframe
-            key={`${brand}-${theme}`}
-            className="h-[70vh] w-full border border-rule bg-surface"
-            title="run flow report"
-            sandbox="allow-scripts"
-            srcDoc={themedHtml}
-          />
-        )}
-      </SectionBody>
-    </Section>
   );
 }
 
@@ -899,7 +742,7 @@ function RunFileContent({
   return <RunFileText runId={runId} fileKey={fileKey} kind={textKind(path)} />;
 }
 
-/// A captured html page, rendered like flow.html: srcDoc in a sandboxed iframe, so its scripts
+/// A captured html page: srcDoc in a sandboxed iframe, so its scripts
 /// run at an opaque origin with no reach into the controller's cookies or API, and with the same
 /// theme bridge, so a page that styles itself with the --flow-* tokens follows the app's theme.
 function RunFileHtml({ runId, fileKey }: { runId: string; fileKey: string }) {

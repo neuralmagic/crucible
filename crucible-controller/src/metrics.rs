@@ -49,7 +49,6 @@ struct Inner {
 
     // --- report-site parity: artifact proxy + parquet exports ---------------------------------
     artifact_requests_total: IntCounterVec,
-    flow_enriched_total: IntCounterVec,
 
     // --- runtime config overrides (Lane O2) ---------------------------------------------------
     config_override_active: IntGaugeVec,
@@ -136,13 +135,6 @@ impl Metrics {
             ),
             &["outcome"],
         )?;
-        let flow_enriched_total = IntCounterVec::new(
-            Opts::new(
-                "crucible_flow_enriched_total",
-                "Span-enriched flow renders requested, by outcome (ok/cache_hit/render_error/…).",
-            ),
-            &["outcome"],
-        )?;
 
         let config_override_active = IntGaugeVec::new(
             Opts::new(
@@ -184,7 +176,6 @@ impl Metrics {
         registry.register(Box::new(live_streams.clone()))?;
         registry.register(Box::new(live_relay_errors_total.clone()))?;
         registry.register(Box::new(artifact_requests_total.clone()))?;
-        registry.register(Box::new(flow_enriched_total.clone()))?;
         registry.register(Box::new(config_override_active.clone()))?;
         registry.register(Box::new(config_reloads_total.clone()))?;
         registry.register(Box::new(daily_spend_usd.clone()))?;
@@ -202,7 +193,6 @@ impl Metrics {
             live_streams,
             live_relay_errors_total,
             artifact_requests_total,
-            flow_enriched_total,
             config_override_active,
             config_reloads_total,
             daily_spend_usd,
@@ -216,15 +206,6 @@ impl Metrics {
     pub(crate) fn record_artifact_request(&self, outcome: &str) {
         self.0
             .artifact_requests_total
-            .with_label_values(&[outcome])
-            .inc();
-    }
-
-    /// A span-enriched flow request finished with `outcome` (ok/cache_hit/bad_trace/no_evidence/
-    /// no_creds/unsupported/fetch_error/render_error/not_modified).
-    pub(crate) fn record_flow_enriched(&self, outcome: &str) {
-        self.0
-            .flow_enriched_total
             .with_label_values(&[outcome])
             .inc();
     }

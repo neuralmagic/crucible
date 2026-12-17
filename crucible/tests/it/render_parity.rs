@@ -2,7 +2,6 @@
 //! exactly the bytes the `crucible` command line prints. Each test drives both paths.
 
 use crucible::deploy::{PackDelivery, PlaybookLaunch, RenderOpts, RerunLaunch, render_yaml};
-use crucible::flow::{FlowFormat, FlowInput, render};
 use crucible::knobs::Harness;
 use crucible::plan::starlark::{compile_file_with, declared_params, parent_or_cwd};
 use std::collections::BTreeMap;
@@ -368,34 +367,6 @@ fn plan_compile_workflow_matches_compile_file_with() {
     let compiled = compile_file_with(&file, parent_or_cwd(&file), &params).expect("compiles");
     assert!(compiled.declares_params);
     assert_eq!(from_cli, compiled.canonical_json);
-}
-
-#[test]
-fn flow_matches_render() {
-    let session = crate_dir().join("testdata/flow/run7-session.jsonl");
-    let input = FlowInput {
-        session_log: std::fs::read_to_string(&session).expect("session log"),
-        spans_json: None,
-    };
-    let tmp = scratch("flow");
-    for (ext, format) in [
-        ("json", FlowFormat::Json),
-        ("dot", FlowFormat::Dot),
-        ("mmd", FlowFormat::Mermaid),
-        ("html", FlowFormat::Html),
-    ] {
-        let out = tmp.path().join(format!("flow.{ext}"));
-        cli(&[
-            "flow",
-            "--session",
-            session.to_str().unwrap(),
-            "--out",
-            out.to_str().unwrap(),
-        ]);
-        let from_cli = std::fs::read_to_string(&out).expect("the CLI wrote --out");
-        let from_lib = render(&input, format).expect("library render");
-        assert_eq!(from_cli, from_lib, "{ext}");
-    }
 }
 
 /// The controller unpacks every pack into a directory named `pack`, so a render that named the

@@ -11,7 +11,6 @@ pub mod duration;
 pub mod errors;
 pub mod evidence;
 pub mod exposure;
-pub mod flow;
 pub mod harness;
 pub mod host_env;
 pub mod inference;

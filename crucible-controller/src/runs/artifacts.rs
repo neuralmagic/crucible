@@ -1,6 +1,6 @@
 //! The lazy run-artifact proxy behind `GET /api/runs/{run_id}/artifacts/{*path}`, plus the manifest
 //! `GET /api/runs/{run_id}/artifacts` lists. A run's published artifacts (`session.jsonl`,
-//! `RESULTS.md`, `summary.json`, `flow.json`, `flow.html`, `diffs/<file>`, and any other safe
+//! `RESULTS.md`, `summary.json`, `diffs/<file>`, and any other safe
 //! relative path of up to 3 segments) live under the same
 //! prefix as its `runs.session_uri` pointer (a `db://run-session/…` store pointer for
 //! controller-persisted sessions, an `s3://…` URI, or a local path for adopted evidence);
@@ -42,8 +42,6 @@ pub enum Artifact {
     Session,
     Results,
     Summary,
-    FlowJson,
-    FlowHtml,
     Diff(String),
     General(String),
 }
@@ -58,8 +56,6 @@ impl Artifact {
             "session.jsonl" => Some(Artifact::Session),
             "RESULTS.md" => Some(Artifact::Results),
             "summary.json" => Some(Artifact::Summary),
-            "flow.json" => Some(Artifact::FlowJson),
-            "flow.html" => Some(Artifact::FlowHtml),
             other => {
                 if other == "diffs" {
                     return None;
@@ -91,8 +87,6 @@ impl Artifact {
             Artifact::Session => "session.jsonl".to_string(),
             Artifact::Results => "RESULTS.md".to_string(),
             Artifact::Summary => "summary.json".to_string(),
-            Artifact::FlowJson => "flow.json".to_string(),
-            Artifact::FlowHtml => "flow.html".to_string(),
             Artifact::Diff(seg) => format!("diffs/{seg}"),
             Artifact::General(rel) => rel.clone(),
         }
@@ -102,21 +96,18 @@ impl Artifact {
         match self {
             Artifact::Session => "application/x-ndjson",
             Artifact::Results => "text/markdown",
-            Artifact::Summary | Artifact::FlowJson => "application/json",
-            Artifact::FlowHtml => "text/html; charset=utf-8",
+            Artifact::Summary => "application/json",
             Artifact::Diff(_) => "text/plain",
             Artifact::General(rel) => content_type_for(rel),
         }
     }
 
-    /// CSP for the served bytes. `flow.html` is an engine-rendered page derived from agent session
-    /// text; `sandbox allow-scripts` makes the browser treat it as opaque-origin (its inline
-    /// interactivity runs, but it can't reach controller cookies or the API) whether it's opened
-    /// directly or framed by the SPA. General html gets the same treatment; svg too, since a
+    /// CSP for the served bytes. `sandbox allow-scripts` makes the browser treat html as
+    /// opaque-origin (its inline interactivity runs, but it can't reach controller cookies or the
+    /// API) whether it's opened directly or framed by the SPA; svg too, since a
     /// navigated `image/svg+xml` document also executes scripts.
     fn csp(&self) -> Option<&'static str> {
         match self {
-            Artifact::FlowHtml => Some("sandbox allow-scripts"),
             Artifact::General(rel) if matches!(extension_of(rel).as_str(), "html" | "svg") => {
                 Some("sandbox allow-scripts")
             }
@@ -175,13 +166,7 @@ pub struct ArtifactManifest {
 }
 
 /// The names the engine publishes on keep for every backend — listable without any backend call.
-const DERIVED_NAMES: [&str; 5] = [
-    "session.jsonl",
-    "RESULTS.md",
-    "summary.json",
-    "flow.json",
-    "flow.html",
-];
+const DERIVED_NAMES: [&str; 3] = ["session.jsonl", "RESULTS.md", "summary.json"];
 
 /// Build a run's artifact manifest. A local prefix is walked (so future artifacts like
 /// `codegen-out/…` show up as the engine publishes them); an `s3://` prefix gets only the derived
@@ -453,8 +438,7 @@ pub(crate) async fn serve_live_session(
     resp
 }
 
-/// Materialize a store-backed run session to a temp file (the flow render shells a subprocess over
-/// a path, and the proxy streams a file). Only `session.jsonl` exists under a `db://` prefix.
+/// Materialize a store-backed run session to a temp file (the proxy streams a file). Only `session.jsonl` exists under a `db://` prefix.
 async fn fetch_db_session(
     blobs: &crate::runs::blob_store::BlobStore,
     run_id: &str,
@@ -565,8 +549,10 @@ mod tests {
         assert_eq!(Artifact::parse("session.jsonl"), Some(Artifact::Session));
         assert_eq!(Artifact::parse("RESULTS.md"), Some(Artifact::Results));
         assert_eq!(Artifact::parse("summary.json"), Some(Artifact::Summary));
-        assert_eq!(Artifact::parse("flow.json"), Some(Artifact::FlowJson));
-        assert_eq!(Artifact::parse("flow.html"), Some(Artifact::FlowHtml));
+        assert_eq!(
+            Artifact::parse("flow.html"),
+            Some(Artifact::General("flow.html".into()))
+        );
         assert_eq!(
             Artifact::parse("diffs/iter-3.diff"),
             Some(Artifact::Diff("iter-3.diff".to_string()))
@@ -886,16 +872,7 @@ mod tests {
     async fn manifest_for_s3_prefix_is_the_derived_list_with_null_sizes() {
         let m = build_manifest("s3://bucket/runs/goal/rid/").await;
         let paths: Vec<&str> = m.entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "RESULTS.md",
-                "flow.html",
-                "flow.json",
-                "session.jsonl",
-                "summary.json",
-            ]
-        );
+        assert_eq!(paths, ["RESULTS.md", "session.jsonl", "summary.json"]);
         assert!(m.entries.iter().all(|e| e.size_bytes.is_none()));
     }
 

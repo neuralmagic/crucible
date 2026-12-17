@@ -3,9 +3,8 @@
 
 use crate::cli::check;
 use crate::cli::init;
-use crate::cli::{Cli, Cmd, FlowArgs};
+use crate::cli::{Cli, Cmd};
 use crate::deploy;
-use crate::flow;
 use crate::manifest;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -85,10 +84,6 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
     // backend) and print the pinned digest, or `--check` the github input mapping against the workflow.
     if let Some(Cmd::Build(args)) = cli.command {
         return crate::cli::build::run(args);
-    }
-    // Pure file-to-file fold: no engine runtime, no workspace.
-    if let Some(Cmd::Flow(args)) = &cli.command {
-        return flow_cmd(args);
     }
     if let Some(Cmd::Fetch { uri, out }) = &cli.command {
         // The engine runtime the S3 GetObject block_ons on (for `object_store::fetch_object`).
@@ -371,41 +366,6 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         let _ = cli.run;
         Err(RunError::ScoredLoopNotBuilt.into())
     }
-}
-
-/// `crucible flow`: gather the inputs (the session log, the span export from a file or Datadog),
-/// render, and write `--out`.
-fn flow_cmd(args: &FlowArgs) -> Result<()> {
-    let session_log = std::fs::read_to_string(&args.session)
-        .with_context(|| format!("reading {}", args.session.display()))?;
-    // clap rejects --spans + --dd-trace together, so at most one arm produces spans.
-    let spans_json = match (&args.spans, &args.dd_trace) {
-        (Some(p), _) => {
-            Some(std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)
-        }
-        (None, Some(trace_id)) => Some(crate::report::flow_dd::fetch_trace_spans(
-            trace_id,
-            &args.dd_window,
-        )?),
-        (None, None) => None,
-    };
-    let ext = args
-        .out
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
-    let format = flow::FlowFormat::from_extension(ext)?;
-    let rendered = flow::render(
-        &flow::FlowInput {
-            session_log,
-            spans_json,
-        },
-        format,
-    )?;
-    std::fs::write(&args.out, rendered)
-        .with_context(|| format!("writing {}", args.out.display()))?;
-    println!("[crucible flow] wrote {}", args.out.display());
-    Ok(())
 }
 
 /// Fold `--playbook`'s flags into the renderer's launch knobs. clap enforces the flag

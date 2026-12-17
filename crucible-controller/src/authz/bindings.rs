@@ -259,13 +259,6 @@ pub static BINDINGS: &[Binding] = &[
         V::Read,
         Route,
     ),
-    bind(
-        "GET",
-        "/api/runs/{run_id}/flow-enriched",
-        R::Run,
-        V::Read,
-        Route,
-    ),
     bind("GET", "/api/runs/{run_id}/live", R::Run, V::Read, Route),
     bind("GET", "/api/runs/{run_id}/rex", R::Run, V::Attach, Route),
     bind("GET", "/api/runs/{run_id}/attach", R::Run, V::Attach, Route),
