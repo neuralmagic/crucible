@@ -275,8 +275,10 @@ struct MissingParent(git2::Oid);
 const ANCESTRY_FETCHES: usize = 3;
 
 /// Fetch the ancestry a shallow or grafted workspace is missing, so the walk can reach `base`.
-/// A shallow clone is deepened; otherwise the missing parent is fetched by id from the first
-/// configured remote, which brings its ancestors with it.
+/// A shallow boundary is removed with `--unshallow`: libgit2 keeps treating a boundary commit as
+/// parentless even after its parent object arrives. Otherwise the parent is fetched by id with a
+/// negotiation-free fetch, which does not require the local history to be connected and brings
+/// the parent's ancestors with it.
 fn fetch_ancestry(ws: &Path, parent: git2::Oid) -> Result<()> {
     let remotes = crate::cli::git(ws, ["remote"])
         .read()
@@ -305,19 +307,21 @@ fn fetch_ancestry(ws: &Path, parent: git2::Oid) -> Result<()> {
             return Ok(());
         }
     }
-    let parent = parent.to_string();
     crate::cli::git(
         ws,
         [
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
             "fetch",
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
             "--recurse-submodules=no",
+            "--stdin",
             remote,
-            &parent,
         ],
     )
+    .stdin_bytes(parent.to_string().into_bytes())
     .read()
     .context("fetching the commit the workspace is missing")?;
     Ok(())
@@ -655,6 +659,69 @@ mod tests {
         git(&fresh, &["checkout", "-q", &base]);
         apply_patch(&fresh, &commits[0].1)
             .expect("the fetched ancestry renders an applicable patch");
+        assert_eq!(
+            fs::read_to_string(fresh.join("tracked.txt")).expect("text"),
+            "v2\n"
+        );
+    }
+
+    #[test]
+    fn a_workspace_missing_a_parent_fetches_it_by_id() {
+        let tmp = tempdir();
+        let origin = tmp.as_path().join("origin");
+        std::fs::create_dir_all(&origin).expect("origin dirs");
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        fs::write(origin.join("tracked.txt"), "v1\n").expect("text");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "base"]);
+        let base = git(&origin, &["rev-parse", "HEAD"]);
+        fs::write(origin.join("tracked.txt"), "v2\n").expect("text");
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "task edit"]);
+
+        let src = format!("file://{}", origin.display());
+        let ws = tmp.as_path().join("workspace");
+        assert!(
+            std::process::Command::new("cp")
+                .arg("-R")
+                .arg(&origin)
+                .arg(&ws)
+                .status()
+                .expect("cp runs")
+                .success(),
+            "the fixture copies the origin's loose objects"
+        );
+        git(&ws, &["remote", "add", "origin", &src]);
+        git(&ws, &["config", "remote.origin.promisor", "true"]);
+        git(
+            &ws,
+            &["config", "remote.origin.partialclonefilter", "blob:none"],
+        );
+        git(&ws, &["config", "core.repositoryformatversion", "1"]);
+        let object = ws.join(".git/objects").join(&base[..2]).join(&base[2..]);
+        assert!(object.is_file(), "the base commit is a loose object");
+        fs::remove_file(&object).expect("remove the base commit");
+        assert!(
+            !object.exists(),
+            "the workspace starts without the base commit"
+        );
+        assert!(!ws.join(".git/shallow").exists(), "not a shallow clone");
+
+        let commits = commits_since(&ws, &base).expect("the walk fetches the parent by id");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].0, "task edit");
+
+        let fresh = tmp.as_path().join("fresh");
+        git(
+            tmp.as_path(),
+            &["clone", "-q", &src, fresh.to_str().expect("utf-8")],
+        );
+        git(&fresh, &["checkout", "-q", &base]);
+        apply_patch(&fresh, &commits[0].1).expect("the fetched parent renders an applicable patch");
         assert_eq!(
             fs::read_to_string(fresh.join("tracked.txt")).expect("text"),
             "v2\n"
