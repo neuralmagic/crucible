@@ -18,6 +18,7 @@ pub mod engine;
 pub(crate) mod evidence_api;
 pub mod ingest;
 pub mod kube_telemetry;
+pub mod kueue_metrics;
 pub mod launch;
 pub mod local_run;
 pub mod model;

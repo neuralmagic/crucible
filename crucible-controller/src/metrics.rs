@@ -74,6 +74,7 @@ struct Inner {
     runs_cap: IntGauge,
     schedules: IntGaugeVec,
     schedule_overdue_seconds: Gauge,
+    federated_kueue: Mutex<String>,
 }
 
 /// Buckets sized minutes-to-hours: a loop run is a multi-minute-to-multi-hour affair.
@@ -317,6 +318,7 @@ impl Metrics {
             runs_cap,
             schedules,
             schedule_overdue_seconds,
+            federated_kueue: Mutex::new(String::new()),
         })))
     }
 
@@ -379,6 +381,14 @@ impl Metrics {
 
     pub fn set_policy_fallback(&self, fallback: bool) {
         self.0.policy_fallback.set(i64::from(fallback));
+    }
+
+    pub fn set_federated_kueue(&self, text: String) {
+        *self
+            .0
+            .federated_kueue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = text;
     }
 
     pub(crate) fn record_trigger_fires(&self, trigger: &str, outcome: &str, n: usize) {
@@ -513,7 +523,21 @@ impl Metrics {
         encoder
             .encode(&self.0.registry.gather(), &mut buf)
             .context("encoding the Prometheus text exposition")?;
-        String::from_utf8(buf).context("Prometheus text exposition was not UTF-8")
+        let mut text =
+            String::from_utf8(buf).context("Prometheus text exposition was not UTF-8")?;
+        let federated = self
+            .0
+            .federated_kueue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !federated.is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&federated);
+        }
+        Ok(text)
     }
 
     #[cfg(test)]
