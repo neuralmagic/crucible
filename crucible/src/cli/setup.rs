@@ -759,7 +759,7 @@ mod tests {
         let script = |sandbox: Option<&str>| {
             let mut turn = a.clone();
             if let Some(name) = sandbox {
-                crate::plan::harness::enter_sandbox(&mut turn, name).unwrap();
+                crate::plan::harness::prepare::enter_sandbox(&mut turn, name).unwrap();
             }
             SandboxEnv::from_manifest(turn.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .script(turn.harness().spec())

@@ -19,7 +19,7 @@ pub(crate) fn task_result_event(
         iter,
         task,
         r,
-        args.and_then(|args| crate::plan::harness::resolved_agent(args, task)),
+        args.and_then(|args| crate::plan::harness::prepare::resolved_agent(args, task)),
         trace_context(),
         secs,
     )
