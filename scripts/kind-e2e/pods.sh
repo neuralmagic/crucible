@@ -115,6 +115,10 @@ for run in "R-short $SHORT $SHORT_RUN" "R-long $LONG $LONG_RUN"; do
 done
 pass "[R] both runs were collected, not re-dispatched"
 
+stop_controller
+CONTROLLER_ENV=(CONTROLLER_MAX_CONCURRENT_PODS=1)
+start_controller
+
 # ---- scenario K ----------------------------------------------------------------------------
 log "[K] firing schedules whose cursor files were advanced"
 small_pack "$WORK/cursor" "test \"\$(cat cursor.json)\" = '{\"n\":7}'
@@ -341,6 +345,10 @@ gunzip -c "$WORK/JP-rerun.gz" | jq -se --arg p "$PARENT" \
 pass "[JP] the rerun pod read its parent's session, files and commits, reused first, and passed second"
 [ "$(run_artifacts "$RERUN")" = "run-commits run-engine-log run-files run-session" ] ||
     fail "[JP] the rerun owns: $(run_artifacts "$RERUN")"
+
+stop_controller
+unset CONTROLLER_API_TOKEN
+CONTROLLER_ENV=()
 
 # ---- scenario BC ----------------------------------------------------------------------------
 log "[BC] verifying buildit defer-on-cancel RBAC, cancel teardown, orphan sweep, and SIGTERM cleanup"
