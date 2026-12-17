@@ -5,17 +5,15 @@
 //! ([`crate::openshell::agent_servers`]).
 
 use anyhow::{Context, Result};
+use crucible::openshell::sidecar::Sidecar;
 use crucible_contract::git::{BOUNDS_FILE, Bounds, SHARED_DIR, TLS_BIND};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Debug, thiserror::Error)]
-#[error("crucible-git did not start listening on {probe} within {seconds}s")]
-struct BootTimeout {
-    probe: String,
-    seconds: u64,
-}
+const SIDECAR: Sidecar = Sidecar {
+    name: "crucible-git",
+    boot_timeout: Duration::from_secs(30),
+    poll: Duration::from_millis(200),
+};
 
 /// The sidecar on `port` for sandboxes and at [`TLS_BIND`] as GitHub for tasks.
 pub struct Git {
@@ -30,18 +28,8 @@ impl Git {
 
     /// Wait until both of the sidecar's listeners accept connections.
     pub fn wait_ready(&self) -> Result<()> {
-        let deadline = Instant::now() + BOOT_TIMEOUT;
-        while Instant::now() < deadline {
-            if self.listening() {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        Err(BootTimeout {
-            probe: format!("127.0.0.1:{} and {TLS_BIND}", self.port),
-            seconds: BOOT_TIMEOUT.as_secs(),
-        }
-        .into())
+        let probe = format!("127.0.0.1:{} and {TLS_BIND}", self.port);
+        Ok(SIDECAR.wait_listening(&probe, || self.listening())?)
     }
 }
 

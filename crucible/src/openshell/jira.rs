@@ -3,16 +3,14 @@
 //! hydration are any agent server's ([`crate::openshell::agent_servers`]).
 
 use anyhow::Result;
-use std::time::{Duration, Instant};
+use crucible::openshell::sidecar::Sidecar;
+use std::time::Duration;
 
-const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Debug, thiserror::Error)]
-#[error("crucible-jira did not start listening on {probe} within {seconds}s")]
-struct BootTimeout {
-    probe: String,
-    seconds: u64,
-}
+const SIDECAR: Sidecar = Sidecar {
+    name: "crucible-jira",
+    boot_timeout: Duration::from_secs(30),
+    poll: Duration::from_millis(200),
+};
 
 pub struct Jira {
     pub port: u16,
@@ -21,17 +19,6 @@ pub struct Jira {
 impl Jira {
     pub fn wait_ready(&self) -> Result<()> {
         let probe = format!("127.0.0.1:{}", self.port);
-        let deadline = Instant::now() + BOOT_TIMEOUT;
-        while Instant::now() < deadline {
-            if crucible::openshell::port_open(&probe) {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        Err(BootTimeout {
-            probe,
-            seconds: BOOT_TIMEOUT.as_secs(),
-        }
-        .into())
+        Ok(SIDECAR.wait_listening(&probe, || crucible::openshell::port_open(&probe))?)
     }
 }

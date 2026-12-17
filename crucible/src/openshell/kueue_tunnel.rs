@@ -6,10 +6,12 @@
 //! per-run bearer/basic token, and establishes mutual TLS using the loop pod's X.509-SVID while
 //! pinning the workload pod's SPIFFE ID to this run.
 
+use crate::openshell::sidecar::BootTimeout;
 use base64::Engine as _;
 use crucible_crypto::spiffe_mtls::{SpiffeId, SpiffeMtlsError, SvidStore, connect_mtls};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -26,6 +28,8 @@ const TUNNEL_TOKEN_DOMAIN: &[u8] = b"crucible-kueue-tunnel";
 const MAX_HEADER_BYTES: usize = 8192;
 const INNER_STATUS_OK: u8 = 0;
 const INNER_STATUS_FORBIDDEN: u8 = 1;
+
+const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handle to the running loop-pod Kueue tunnel proxy.
 #[derive(Debug, Clone)]
@@ -122,13 +126,6 @@ impl ProxyConfig {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("kueue SPIRE tunnel proxy did not start listening on {local} within {seconds}s")]
-struct TunnelBootTimeout {
-    local: String,
-    seconds: u64,
-}
-
 pub fn ensure_running() -> anyhow::Result<Option<RunningTunnel>> {
     let Some((cfg, socket_path, pod_name)) = ProxyConfig::from_env() else {
         return Ok(None);
@@ -181,10 +178,15 @@ pub fn ensure_running() -> anyhow::Result<Option<RunningTunnel>> {
                 serve_listener(listener, cfg, store).await;
             });
         })?;
-    match ready_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+    match ready_rx.recv_timeout(BOOT_TIMEOUT) {
         Ok(Ok(())) => Ok(Some(running)),
         Ok(Err(err)) => Err(err),
-        Err(_) => Err(TunnelBootTimeout { local, seconds: 30 }.into()),
+        Err(_) => Err(BootTimeout {
+            name: "kueue SPIRE tunnel proxy",
+            probe: local,
+            seconds: BOOT_TIMEOUT.as_secs(),
+        }
+        .into()),
     }
 }
 
