@@ -257,6 +257,10 @@ pub struct Task {
     pub inputs: crate::plan::ir::inputs::InputDelivery,
     #[serde(skip)]
     pub bounded_outputs: bool,
+    /// The worktree of the block execution this task runs in, keyed by that execution's path;
+    /// set by the executor, never authored.
+    #[serde(skip)]
+    pub block_worktree: Option<String>,
     /// Durable logical session; shared names must be dependency-ordered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -325,6 +329,13 @@ pub struct Task {
 }
 
 impl Task {
+    /// Whether the runner hands this task a worktree of its own rather than the shared
+    /// workspace: a private clone for this task, or its block execution's.
+    pub fn in_prepared_worktree(&self) -> bool {
+        self.isolation == Some(crate::plan::ir::Isolation::Worktree)
+            || self.block_worktree.is_some()
+    }
+
     pub fn block(&self) -> Option<&Block> {
         match &self.task {
             TaskKind::Block(block) => Some(block),

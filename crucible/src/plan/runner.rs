@@ -64,7 +64,7 @@ impl TaskRunner for ShellRunner {
         if let Err(error) = crate::plan::ir::execution::require_local(task, "the shell runner") {
             return Attempt::failed(0.0, error.to_string());
         }
-        if task.isolation.is_some() {
+        if task.isolation.is_some() || task.block_worktree.is_some() {
             // Fail loud: a runner that quietly ran an isolation-marked task in the shared
             // workdir would hand back a result the plan's author has no reason to trust.
             return Attempt::failed(
@@ -89,7 +89,7 @@ impl ShellRunner {
         deadline: Option<Deadline>,
         lane: Option<&Lane<'_>>,
     ) -> Attempt {
-        if task.isolation != Some(crate::plan::ir::Isolation::Worktree) {
+        if !task.in_prepared_worktree() {
             return Attempt::failed(
                 0.0,
                 format!("task {} was not declared for worktree isolation", task.name),
@@ -646,6 +646,7 @@ mod tests {
         Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::Evaluate {
                 command: cmd.into(),
@@ -678,6 +679,7 @@ mod tests {
         Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::Command {
                 command: cmd.into(),
@@ -1342,6 +1344,7 @@ mod tests {
         let evaluate = |name: &str, score: f64| Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::Evaluate {
                 command: format!("echo '{{\"score\": {score}}}'").into(),
@@ -1383,6 +1386,7 @@ mod tests {
         let evaluate = |name: &str, output: &str| Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::Evaluate {
                 command: format!("echo '{output}'").into(),
@@ -1431,6 +1435,7 @@ mod tests {
         let evaluate = |name: &str, output: &str| Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::Evaluate {
                 command: format!("echo '{output}'").into(),
@@ -1468,6 +1473,7 @@ mod tests {
         let task = Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "malformed".into(),
             task: TaskKind::Evaluate {
                 command: r#"echo '{"pass": "false"}'"#.into(),
@@ -1512,6 +1518,7 @@ mod tests {
         let t = Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "do it".into(),
@@ -1566,6 +1573,7 @@ mod tests {
         let t = Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "go".into(),
@@ -1680,6 +1688,7 @@ mod tests {
         let t = Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "improve the cache".into(),
@@ -1730,6 +1739,7 @@ mod tests {
         let t = Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "fix the build".into(),
@@ -1846,6 +1856,7 @@ mod tests {
         let agent = |name: &str| Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::Agent {
                 prompt: format!("approach {name}"),
@@ -1889,6 +1900,7 @@ mod tests {
         let pick = Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 1,

@@ -863,6 +863,7 @@ pub(crate) fn bare_task(name: &str, task: TaskKind) -> Task {
     Task {
         inputs: Default::default(),
         bounded_outputs: false,
+        block_worktree: None,
         name: TaskName(name.to_owned()),
         task,
         depends_on: Vec::new(),
@@ -1061,6 +1062,7 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
             "keyed",
             "required",
             "isolated",
+            "worktree",
             "join",
         ],
         "send_back" => &["tasks", "rounds"],

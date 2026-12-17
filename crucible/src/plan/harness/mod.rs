@@ -18,7 +18,7 @@ use crate::plan::harness::prepare::{
     RESULT_FILE, agent_knobs, agent_prompt, enter_sandbox, resolved_agent, task_tokens,
 };
 use crate::plan::harness::turn::{TurnCx, agent_turn, repaired};
-use crate::plan::ir::{Isolation, Task, TaskKind};
+use crate::plan::ir::{Task, TaskKind};
 use crate::plan::runner::ShellRunner;
 use crate::plan::task_runner::TaskRunner;
 use crate::plan::workspace_runner::{Dispatch, Job, WorkspaceRunner};
@@ -176,7 +176,7 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
                     .unwrap_or_default(),
                 model_route: Some(crate::plan::route::model_attempt_from_env),
             };
-            return if task.isolation == Some(Isolation::Worktree) {
+            return if task.in_prepared_worktree() {
                 shell.run_in_prepared_worktree(task, inputs, deadline, lane)
             } else {
                 shell.run(task, attempt, inputs, lane)

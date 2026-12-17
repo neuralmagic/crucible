@@ -119,6 +119,14 @@ pub(crate) fn functions() -> Vec<Function> {
                     "bool",
                     "Run every task in the block, at any depth, in a disposable worktree.",
                 ),
+                Kwarg::new(
+                    "worktree",
+                    "bool",
+                    "Run each execution of the block (each item's, when mapped) in one private \
+                     worktree kept until it settles. Its tasks see one another's edits and \
+                     commits, with the workspace's remotes; executions run apart and may overlap. \
+                     Only declared files leave it.",
+                ),
                 Kwarg::new("join", JOIN_TYPE, "As on any task."),
             ],
         },

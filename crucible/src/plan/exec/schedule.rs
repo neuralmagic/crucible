@@ -177,7 +177,9 @@ impl<'p, 'c> Schedule<'p, 'c> {
             if self.dispatch(&dispatch, runner, ledger)? {
                 self.conclude(&dispatch, ledger)?;
             }
+            runner.keep_worktrees(&live_worktrees(ledger));
         }
+        runner.keep_worktrees(&live_worktrees(ledger));
         Ok(())
     }
 
@@ -327,6 +329,17 @@ impl<'p, 'c> Schedule<'p, 'c> {
             return Ok(Walk::On);
         }
         let isolated = ledger.frame(f)?.isolated(t);
+        let worktree = ledger.frame(f)?.worktree.as_ref();
+        if worktree.is_some() && !dispatch.is_empty() {
+            let mut shared = false;
+            for (g, _) in dispatch.iter() {
+                shared |= ledger.frame(*g)?.worktree.as_ref() == worktree;
+            }
+            if shared {
+                // One block execution's worktree runs one task at a time.
+                return Ok(Walk::On);
+            }
+        }
         if dispatch.is_empty() {
             dispatch.push((f, t));
             if t.over.is_some() {
@@ -619,4 +632,12 @@ impl<'p, 'c> Schedule<'p, 'c> {
         }
         Ok(())
     }
+}
+
+/// The block executions some open frame still runs in.
+fn live_worktrees(ledger: &RunLedger<'_, '_>) -> BTreeSet<String> {
+    ledger
+        .active_frames()
+        .filter_map(|f| ledger.frame(f).ok()?.worktree.clone())
+        .collect()
 }

@@ -366,6 +366,10 @@ impl TaskRunner for WithCalls<'_, '_> {
         self.inner.budget_left(usd);
     }
 
+    fn keep_worktrees(&mut self, live: &std::collections::BTreeSet<String>) {
+        self.inner.keep_worktrees(live);
+    }
+
     fn run_many(
         &mut self,
         batch: &[BatchItem<'_>],
@@ -790,6 +794,7 @@ mod tests {
         Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "ship".into(),
             task: TaskKind::Call {
                 alias: CallAlias::parse("release").unwrap(),

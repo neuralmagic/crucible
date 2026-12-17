@@ -602,3 +602,54 @@ fn every_task_under_an_isolated_block_runs_isolated_and_batches_with_its_peers()
     );
     assert_eq!(dispatched(&r).last(), Some(&"tip"));
 }
+
+#[test]
+fn each_mapped_execution_of_a_worktree_block_runs_in_its_own_worktree() {
+    let plan = plan_of(
+        10.0,
+        json!([
+            with(
+                block(
+                    "rel",
+                    &[],
+                    json!([
+                        command("align", &[]),
+                        command("note", &[]),
+                        command("pick", &["align"]),
+                    ])
+                ),
+                json!({
+                    "isolation": "block",
+                    "over": ["a", "b"],
+                    "ensure": [command("tidy", &[])],
+                }),
+            ),
+            command("tip", &["rel"]),
+        ]),
+    );
+    let mut r = ScriptRunner::new();
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert!(ran.out.valid);
+    assert_eq!(
+        r.batches,
+        [
+            ["rel[a]/align", "rel[b]/align"],
+            ["rel[a]/note", "rel[b]/note"],
+            ["rel[a]/pick", "rel[b]/pick"],
+            ["rel[a]/tidy", "rel[b]/tidy"],
+        ]
+    );
+    for (task, key) in &r.worktrees {
+        assert!(task.starts_with(&format!("{key}/")), "{task} ran in {key}");
+    }
+    assert_eq!(r.worktrees.len(), 8);
+    assert!(r.isolated.is_empty());
+    assert_eq!(
+        r.kept,
+        [
+            ["rel[a]", "rel[b]"].map(String::from).into(),
+            std::collections::BTreeSet::new()
+        ]
+    );
+    assert_eq!(dispatched(&r).last(), Some(&"tip"));
+}

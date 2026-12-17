@@ -370,6 +370,11 @@ pub enum CompileError {
     ParamBadPattern { param: String, detail: String },
     #[error("parameter {param:?} declares both choices and choices_from; offer one list")]
     ParamChoicesConflict { param: String },
+    #[error(
+        "block {block:?} sets both isolated and worktree; worktree already runs each execution \
+         apart, in one worktree for all its tasks"
+    )]
+    BlockWorktreeAndIsolated { block: String },
     #[error("parameter {param:?} declares confirm_from, but {detail}")]
     ParamBadConfirmFrom { param: String, detail: &'static str },
     #[error("parameter {param:?} sets allow_other without choices or choices_from")]

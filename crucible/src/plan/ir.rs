@@ -519,6 +519,7 @@ mod tests {
         Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::Agent {
                 prompt: "p".into(),
@@ -1531,6 +1532,7 @@ mod tests {
         let t = Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 1,
@@ -1663,6 +1665,7 @@ mod tests {
         Task {
             inputs: Default::default(),
             bounded_outputs: false,
+            block_worktree: None,
             name: name.into(),
             task: TaskKind::TopK {
                 k: 1,

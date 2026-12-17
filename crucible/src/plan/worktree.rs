@@ -45,6 +45,40 @@ pub fn setup(workspace: &Path, dest: &Path, pending: &str) -> Result<()> {
     apply(dest, pending).context("carrying the workspace's uncommitted state into a task worktree")
 }
 
+/// The clone's name for the workspace it was cloned from, once [`mirror_remotes`] gives `origin`
+/// to the workspace's own.
+pub const WORKSPACE_REMOTE: &str = "workspace";
+
+/// Give `clone` the remotes `workspace` has, under the same names and URLs. The `origin` a local
+/// clone points back at the workspace becomes [`WORKSPACE_REMOTE`], keeping the workspace's
+/// branches reachable. A clone of a workspace with no remotes keeps it as `origin`.
+pub fn mirror_remotes(workspace: &Path, clone: &Path) -> Result<()> {
+    let source = git2::Repository::open(workspace).context("opening the workspace")?;
+    let remotes = source
+        .remotes()
+        .context("listing the workspace's remotes")?;
+    if remotes.is_empty() {
+        return Ok(());
+    }
+    let dest = git2::Repository::open(clone).context("opening the clone")?;
+    dest.remote_rename("origin", WORKSPACE_REMOTE)
+        .context("renaming the clone's origin")?;
+    for name in remotes.iter() {
+        let Some(name) = name.context("a remote name is not UTF-8")? else {
+            continue;
+        };
+        if name == WORKSPACE_REMOTE {
+            continue;
+        }
+        let remote = source.find_remote(name)?;
+        dest.remote(name, remote.url()?)?;
+        if let Some(push) = remote.pushurl()? {
+            dest.remote_set_pushurl(name, Some(push))?;
+        }
+    }
+    Ok(())
+}
+
 /// Capture what a task changed in its worktree (staged + unstaged), as a binary-safe patch
 /// that survives a later [`apply`] losslessly. Stages the tree as a side effect, which is
 /// what every snapshot does a moment later anyway.

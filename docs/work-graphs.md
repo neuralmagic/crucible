@@ -299,6 +299,20 @@ uncommitted state. This has two effects:
 A runner that cannot isolate rejects the task. It does not run the task in the shared
 workspace.
 
+A block can instead take `worktree = True` (`"isolation": "block"` in workflow JSON). Each
+execution of the block, which is each item's for a mapped block, gets one private clone that all
+its tasks share until it settles:
+
+- Its tasks see one another's edits, and commit and discard in it as they would in the
+  workspace. The clone has the workspace's remotes, so they fetch and push where the workspace
+  would.
+- Different executions run apart, so their ready tasks run **concurrently**. Within one
+  execution, tasks run one at a time.
+- Only declared files leave it. The clone is removed once the execution settles. The rounds of
+  a looping block are one execution and share it.
+
+A task inside such a block cannot itself be isolated or mapped.
+
 ### `join`
 
 `join = "all"` (default) needs every dependency to pass, except that a dependency marked
