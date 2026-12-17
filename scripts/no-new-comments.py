@@ -144,13 +144,13 @@ def check(pairs: List[Tuple[str, str, str]]) -> int:
 
 
 def staged() -> int:
-    paths = git("diff", "--cached", "--name-only", "--diff-filter=ACMRD", "--", "*.rs").split()
+    paths = git("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ACMRD", "--", "*.rs").split()
     return check([(p, blob(f"HEAD:{p}"), blob(f":{p}")) for p in paths])
 
 
 def against(base: str) -> int:
     merge_base = git("merge-base", base, "HEAD").strip()
-    paths = git("diff", "--name-only", "--diff-filter=ACMRD", merge_base, "--", "*.rs").split()
+    paths = git("diff", "--name-only", "--no-renames", "--diff-filter=ACMRD", merge_base, "--", "*.rs").split()
     return check(
         [
             (p, blob(f"{merge_base}:{p}"), Path(p).read_text() if Path(p).is_file() else "")
