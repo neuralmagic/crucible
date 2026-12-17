@@ -2,18 +2,16 @@
 //! its engine can settle and upload, and has its pod and gateway deleted on the cluster it ran on.
 //! A playbook run stays `running` until its pod is gone; the reconcile that sees it folds the
 //! settled session into the ledger and marks the run `cancelled`, so it is a finished parent for a
-//! rerun. A local run's engine is interrupted, and
-//! its supervisor folds whatever session it wrote. Every open call the launch's runs dispatched is
-//! cancelled with them.
+//! rerun. A local run's engine is interrupted, and its supervisor folds whatever session it wrote.
+//! Every open call the launch's runs dispatched is cancelled with them.
 
 use anyhow::Result;
 use std::time::Duration;
 
 use crate::client::Db;
 use crate::config::ControllerCfg;
-use crate::runs::model::RunningRun;
 use crate::runs::workpod::{
-    PodDispatcher, RUN_POD_TERMINATION_GRACE_SECS, TurnPhase, WorkPodRow, WorkPodState,
+    PodDispatcher, RUN_POD_TERMINATION_GRACE_SECS, TurnPhase, WorkPodState,
 };
 
 /// How long a cancelled playbook run may take to settle: its pod's termination grace, then room
@@ -117,17 +115,23 @@ pub async fn cancel_runs(
     Ok(cancelled)
 }
 
-/// Settle a run [`cancel_runs`] stopped: fold the session its engine uploaded into the ledger and
-/// mark it `cancelled`. Returns whether the run is still settling. A pod that goes away, or
-/// outlasts [`SETTLE_WAIT`], without a terminal session is cancelled without one.
-pub(crate) async fn settle_cancelled(
-    db: &Db,
-    cfg: &ControllerCfg,
-    key: &str,
-    run: &RunningRun,
-    row: &WorkPodRow,
-    note: &str,
-) -> Result<bool> {
+/// Settle the run of `key` that [`cancel_runs`] stopped, if there is one: fold the session its
+/// engine uploaded into the ledger and mark it `cancelled`. Returns whether it is still settling. A
+/// pod that goes away, or outlasts [`SETTLE_WAIT`], without a terminal session is cancelled
+/// without one.
+pub(crate) async fn settle_cancelled(db: &Db, cfg: &ControllerCfg, key: &str) -> Result<bool> {
+    let Some(run) = crate::runs::store::running_run_for_issue(db.pool(), key).await? else {
+        return Ok(false);
+    };
+    let Some(pod) = run.pod.as_deref() else {
+        return Ok(false);
+    };
+    let Some(row) = crate::runs::work_pods::get_work_pod(db.pool(), pod).await? else {
+        return Ok(false);
+    };
+    let Some(note) = row.cancellation() else {
+        return Ok(false);
+    };
     let dispatcher = cfg.runtime.dispatcher.clone();
     let Some(ns) =
         crate::runs::workpod::row_namespace(dispatcher.as_ref(), &row.cluster, &cfg.pod_namespace)

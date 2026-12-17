@@ -108,6 +108,9 @@ async fn reconcile_step(db: &Db, cfg: &ControllerCfg, key: &str) -> Result<()> {
         // pass's `issue` snapshot is stale now, so stop here — the next enqueue continues.
         return Ok(());
     }
+    if crate::runs::cancel::settle_cancelled(db, cfg, key).await? {
+        return Ok(());
+    }
     // The run-completion edge, whatever the status: a run pod outlives a park of its issue, and its
     // ingest, loss, or overrun must still close the run.
     match crate::runs::completion::ingest_completion(db, cfg, key).await {

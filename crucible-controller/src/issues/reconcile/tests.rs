@@ -8688,6 +8688,47 @@ async fn cancel_without_a_session(pool: PgPool, gone: bool) -> Result<()> {
     Ok(())
 }
 
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_restart_during_a_cancel_still_settles_the_run_as_cancelled(pool: PgPool) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool);
+    let key = "playbook:survey:0199c0de-7c2c-71a5-8000-34";
+    let pod = "crucible-run-amber-heron";
+    let run = "run-cancel-3";
+    seed_playbook_pod_run(
+        &db,
+        key,
+        run,
+        pod,
+        "pirate",
+        std::time::Duration::from_secs(5 * 60),
+    )
+    .await?;
+    let mut cfg = cfg_with(dir.path(), Profile::default());
+    cfg.runtime.dispatcher = std::sync::Arc::new(ClusterRunPodDispatcher::on(
+        "pirate",
+        crate::runs::workpod::TurnPhase::Failed,
+    ));
+    assert_eq!(
+        crate::runs::cancel::cancel_runs(&db, &cfg, key, Some("wren")).await?,
+        1
+    );
+    crate::runs::workpod::reconcile_on_startup(
+        &db,
+        cfg.runtime.dispatcher.as_ref(),
+        &cfg.pod_namespace,
+        20,
+    )
+    .await;
+    reconcile(&db, &cfg, key).await?;
+    assert_eq!(run_status(&db, run).await?, "cancelled");
+    assert_eq!(
+        work_pod(&db, pod).await?.state,
+        crate::runs::workpod::WorkPodState::Collected
+    );
+    Ok(())
+}
+
 /// The scenario wedge: a loop pod stuck in init, parked by hand, then deleted by hand. With its
 /// issue off `running`, nothing ever looked at the pod again. The resync records the loss on the
 /// run and its pod row without overriding the human park.
