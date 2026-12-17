@@ -2,29 +2,34 @@
 //! `docs/crucible-contract.md`) and builds the engine's World + Judge from it, so onboarding a
 //! repo is config, not Rust. Unknown keys are rejected (typo protection).
 
+pub mod agent;
 mod backend;
 mod capability;
 mod deploy;
 mod dispatch;
 pub mod edition;
+mod error;
+pub mod frozen;
 mod git_ref;
 pub mod launch;
 pub mod mcp;
 mod openshell;
 pub mod outputs;
-mod overrides;
+pub mod overrides;
 mod registry;
 mod relay;
 mod resources;
 mod secret;
 mod tool_plugins;
 pub mod variant;
+pub mod workspace;
 
 use crate::plan::workflow::WorkflowCfg;
 pub use backend::{AgentBackend, UnknownBackend};
 pub use capability::{CapabilitiesCfg, CredentialContext};
 pub use deploy::DeployCfg;
 pub use dispatch::{ClusterName, ClusterNameError, DispatchCfg};
+pub use error::ManifestError;
 pub use git_ref::{GitRef, GitRefError, RepoOverridesCfg};
 pub use mcp::{McpCfg, McpLog};
 pub use openshell::OpenshellCfg;
@@ -38,105 +43,17 @@ pub use resources::{Quantity, QuantityError, SandboxResources};
 pub use secret::{SecretDecl, SecretError, SecretKind};
 pub use tool_plugins::{DEFAULT_REPEAT_LIMIT, ToolPluginSpec, default_chain};
 
-use crate::knobs::{Harness, ReasoningEffort};
+use crate::manifest::agent::{
+    AgentCfg, validate_codex_api_key, validate_sandboxes, validate_task_sandboxes,
+};
 use crate::manifest::edition::Edition;
+use crate::manifest::frozen::{absolute, load_frozen_generic};
 use crate::manifest::variant::{VariantName, Variants};
+use crate::manifest::workspace::{Repo, Workspace, validate_artifacts, validate_carry_forward};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
-
-/// Manifest-level rejections that belong to no single sub-table.
-#[derive(Debug, thiserror::Error)]
-pub enum ManifestError {
-    #[error("inject destination {} is a directory", .path.display())]
-    InjectDestIsDir { path: PathBuf },
-    #[error("[[workspace.inject]] sources not found under {}:\n{}", .manifest_dir.display(), .missing.join("\n"))]
-    InjectSrcMissing {
-        manifest_dir: PathBuf,
-        missing: Vec<String>,
-    },
-    #[error(
-        "[workspace].inject entry {src:?} must stay under the manifest dir; inject from outside it with a table naming src and dst"
-    )]
-    InjectShorthandEscapes { src: String },
-    #[error("[workspace].inject entry {pattern:?} matches no file under {}", .manifest_dir.display())]
-    InjectPatternMatchesNothing {
-        pattern: String,
-        manifest_dir: PathBuf,
-    },
-    #[error("[workspace].inject entry {pattern:?} is not a valid glob: {reason}")]
-    InjectPatternInvalid { pattern: String, reason: String },
-    #[error("[repo] takes exactly one of url or path, not both")]
-    RepoNeedsOneSource,
-    #[error("[repo] needs url or path; only a playbook may omit it")]
-    RepoRequired,
-    #[error("[repo.overrides] needs a [repo] url or path to clone")]
-    RepoOverridesWithoutSource,
-    #[error("[repo.overrides] does nothing beside [workspace].setup_cmd, which replaces the clone")]
-    RepoOverridesWithSetup,
-    #[error(
-        "repo.ref cannot be launched while the manifest lives inside [workspace].dir {workspace:?}: \
-         the checked-out ref would supply its own manifest"
-    )]
-    RefWithManifestInWorkspace { workspace: String },
-    #[error("[agent.sandbox] name {name:?} must be 1..=64 characters of [a-z0-9_-]")]
-    SandboxName { name: String },
-    #[error("[agent.sandbox.{name}] needs a non-empty image")]
-    SandboxImage { name: String },
-    #[error(
-        "[agent.sandbox.{name}] names secret {secret:?}, which no [[secret]] declares with an env \
-         projection; a file secret reaches a sandbox only through a relay listed in `relays`"
-    )]
-    SandboxSecret { name: String, secret: String },
-    #[error("[agent.sandbox.{name}] names relay {dest:?}, which no [[agent.relay]] declares")]
-    SandboxRelay { name: String, dest: String },
-    #[error(
-        "[[secret]] {secret:?} projects to {env}, which the engine sets itself for the model; a \
-         pack with named sandboxes cannot withhold it, so use another name"
-    )]
-    SandboxReservedEnv { secret: String, env: String },
-    #[error("task {task:?} runs in sandbox {name:?}, which no [agent.sandbox.{name}] declares")]
-    UnknownSandbox { task: String, name: String },
-    #[error(
-        "[workflow].env needs `edition = 2` at the top of the manifest; an edition-1 pack's host \
-         commands inherit the engine's whole environment"
-    )]
-    EnvNeedsEdition,
-    #[error(
-        "a choices refresh takes no parameters, but {} supplied",
-        names.join(", ")
-    )]
-    RefreshWithParams { names: Vec<String> },
-    #[error("a choices refresh needs a compiled workflow source, and this manifest has none")]
-    RefreshWithoutSource,
-    #[error(
-        "[workspace].carry_forward entry `{entry}` must be a non-empty workspace-relative path with no `.` or `..` component"
-    )]
-    BadCarryForward { entry: String },
-    #[error("[workspace].carry_forward is not supported in a composite manifest")]
-    CompositeCarryForward,
-    #[error(
-        "[agent.overrides] is not supported in a composite manifest: a composite takes no launch values"
-    )]
-    CompositeOverrides,
-    #[error(
-        "[agent.codex].api_key `{name}` must be uppercase letters, digits, and underscore: it names one of the deployment's OpenAI keys, not an arbitrary host credential"
-    )]
-    BadCodexApiKey { name: String },
-    #[error(
-        "[[workspace.artifact]] embed/upload `{embed}` must be a bare file name (no path separators)"
-    )]
-    BadArtifactEmbed { embed: String },
-    #[error("[[workspace.artifact]] is not supported in a composite manifest")]
-    CompositeArtifact,
-    #[error(
-        "nothing can consume the supplied parameter(s) {}: this manifest carries its tasks \
-         inline or declares no [workflow], so there is no source to bind them against",
-        .names.join(", ")
-    )]
-    UnconsumableParams { names: Vec<String> },
-}
+use std::path::{Path, PathBuf};
 
 /// Refuse values no compilation will see. Binding happens only while a named source is compiled,
 /// so a run shape that never compiles has to say so rather than discard what a launcher supplied.
@@ -148,121 +65,6 @@ fn refuse_unconsumable(params: &std::collections::BTreeMap<String, String>) -> R
         names: params.keys().cloned().collect(),
     }
     .into())
-}
-
-/// Shared tail of `Manifest`/`CompositeManifest`'s `load_frozen`: given the initial working-tree
-/// parse (needed only to learn where the workspace is) and that workspace's path, decide whether
-/// a frozen (base-commit) source should override it, and reparse if so.
-///
-/// - Manifest lives outside the workspace (the default `domains/` packs): `None` from
-///   [`frozen_manifest_source`], working tree stands, no log noise (this is the unaffected case).
-/// - Manifest lives inside the workspace and it's already a git repo with a commit: reparse from
-///   that commit's blob, logging which SHA won.
-/// - Manifest lives inside the workspace but there's no commit yet (the very first run, nothing
-///   converged to pin to): hard-warn and fall back to the working tree for this run only.
-fn load_frozen_generic<T>(
-    manifest_path: &Path,
-    working_tree: T,
-    workspace: &Path,
-    reparse: impl FnOnce(&str) -> Result<T>,
-) -> Result<T> {
-    match frozen_manifest_source(manifest_path, workspace) {
-        None => Ok(working_tree),
-        Some(Ok((sha, text))) => {
-            eprintln!(
-                "[crucible] manifest {} lives inside the workspace repo — loading its content \
-                 from base commit {sha}, not the working tree",
-                manifest_path.display()
-            );
-            reparse(&text)
-        }
-        Some(Err(_)) => {
-            eprintln!(
-                "[crucible] WARNING: manifest {} lives inside the workspace-to-be ({}), but no \
-                 base commit exists yet to pin it to — this run trusts the working tree. Once \
-                 the workspace has a first commit, later runs freeze to it.",
-                manifest_path.display(),
-                workspace.display()
-            );
-            Ok(working_tree)
-        }
-    }
-}
-
-/// The exact manifest text [`Manifest::load_frozen`]/[`CompositeManifest::load_frozen`] actually
-/// parsed, the working tree, or the frozen base-commit blob when the manifest lives inside
-/// `workspace` and the workspace already has a HEAD. The identity digest hashes this content, not
-/// the reparsed struct, so it stays in step with whichever source `load_frozen` picked.
-pub fn frozen_manifest_text(manifest_path: &Path, workspace: &Path) -> Result<String> {
-    let working_tree = std::fs::read_to_string(manifest_path)
-        .with_context(|| format!("reading manifest {}", manifest_path.display()))?;
-    match frozen_manifest_source(manifest_path, workspace) {
-        None => Ok(working_tree),
-        Some(Ok((_, text))) => Ok(text),
-        Some(Err(_)) => Ok(working_tree),
-    }
-}
-
-/// `None` when `manifest_path` doesn't resolve inside `workspace` (the normal, unaffected case).
-/// `Some(Ok((sha, text)))` when it does and the workspace repo already has a HEAD to read the
-/// manifest's blob from. `Some(Err(_))` when it does but there's no commit yet, the caller
-/// treats that as "nothing to freeze against yet", not a hard failure.
-fn frozen_manifest_source(
-    manifest_path: &Path,
-    workspace: &Path,
-) -> Option<Result<(String, String)>> {
-    let manifest_abs = absolute(manifest_path);
-    let workspace_abs = absolute(workspace);
-    let rel = match manifest_abs.strip_prefix(&workspace_abs) {
-        Ok(rel) if manifest_abs != workspace_abs => rel.to_path_buf(),
-        _ => return None,
-    };
-    Some(git_show_head(&workspace_abs, &rel))
-}
-
-/// Resolve `p` against the current directory (if relative) and collapse `.`/`..` components,
-/// without requiring the path to exist (the workspace may not be cloned yet), so it's a plain
-/// component-wise normalization rather than [`std::fs::canonicalize`].
-fn absolute(p: &Path) -> PathBuf {
-    let joined = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(p)
-    };
-    let mut out = PathBuf::new();
-    for c in joined.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Read `rel`'s blob out of `repo_dir`'s HEAD commit via libgit2 (no `git show` subprocess).
-fn git_show_head(repo_dir: &Path, rel: &Path) -> Result<(String, String)> {
-    let repo = git2::Repository::open(repo_dir)
-        .with_context(|| format!("opening workspace repo at {}", repo_dir.display()))?;
-    let head = repo
-        .head()
-        .context("workspace repo has no HEAD yet")?
-        .peel_to_commit()
-        .context("peel HEAD to commit")?;
-    let tree = head.tree().context("HEAD tree")?;
-    let entry = tree
-        .get_path(rel)
-        .with_context(|| format!("{} not found at HEAD", rel.display()))?;
-    let obj = entry.to_object(&repo).context("resolve tree entry")?;
-    let blob = obj
-        .as_blob()
-        .context("manifest path in workspace repo is not a blob")?;
-    let text = std::str::from_utf8(blob.content())
-        .context("manifest blob is not utf8")?
-        .to_string();
-    Ok((head.id().to_string(), text))
 }
 
 #[derive(Deserialize)]
@@ -372,526 +174,6 @@ pub struct PublishCfg {
     pub pr_repo: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct Repo {
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default, rename = "ref")]
-    pub git_ref: Option<GitRef>,
-    /// A partial clone: every commit, with file contents fetched as they are needed.
-    #[serde(default)]
-    pub filter: Option<CloneFilter>,
-    /// The refs a launch may check out instead of `ref`.
-    #[serde(default)]
-    pub overrides: RepoOverridesCfg,
-}
-
-/// The `git clone --filter` a `[repo]` may ask for.
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloneFilter {
-    #[serde(rename = "blob:none")]
-    BlobNone,
-}
-
-impl CloneFilter {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CloneFilter::BlobNone => "blob:none",
-        }
-    }
-}
-
-impl Repo {
-    /// The clone source, `url` over `path`; `None` for a repo-less playbook.
-    pub fn source(&self) -> Option<&str> {
-        self.url.as_deref().or(self.path.as_deref())
-    }
-
-    fn validate(&self, playbook: bool, workspace: &Workspace) -> Result<(), ManifestError> {
-        match (&self.url, &self.path) {
-            (Some(_), Some(_)) => return Err(ManifestError::RepoNeedsOneSource),
-            (None, None) if !playbook => return Err(ManifestError::RepoRequired),
-            _ => {}
-        }
-        if self.overrides.is_empty() {
-            return Ok(());
-        }
-        if self.source().is_none() {
-            return Err(ManifestError::RepoOverridesWithoutSource);
-        }
-        if workspace.setup_cmd.is_some() {
-            return Err(ManifestError::RepoOverridesWithSetup);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Workspace {
-    #[serde(default = "default_workspace_dir")]
-    pub dir: String,
-    #[serde(default)]
-    pub setup_cmd: Option<String>,
-    /// Baked files copied into the workspace clone after setup, the generic frozen-judge primitive
-    /// (a T1 scoring harness, a seeded fixture). See [`InjectSpec`].
-    #[serde(default)]
-    pub inject: Vec<InjectSpec>,
-    /// Workspace-relative paths holding derived pipeline output (code traces, a codegen tree) that a
-    /// discard must NOT delete, so iteration N+1 doesn't re-derive what iteration N already paid
-    /// for. Each entry is added to `.git/info/exclude` and spared by the discard's clean, so carried
-    /// content is invisible to candidate identity: a turn that only regenerates it still reads as no
-    /// change. Absent (the default) = today's fresh-start behavior exactly; methodology-sensitive
-    /// campaigns simply omit the key.
-    ///
-    /// Constraints and known gaps:
-    /// - A path the repo TRACKS is not protected: git excludes only apply to untracked files, and
-    ///   the discard's `reset --hard` reverts tracked content regardless. Carry pipeline output the
-    ///   repo doesn't track.
-    /// - A path that doesn't exist yet is fine; the exclude is prospective.
-    /// - Wide-tournament worktrees are fresh checkouts with no untracked carried dirs, so the wide
-    ///   round doesn't benefit.
-    /// - Composite manifests reject the key: per-component carry-forward is a non-goal.
-    #[serde(default)]
-    pub carry_forward: Vec<String>,
-    /// Carried like `carry_forward`, and also published. See [`Artifact`].
-    #[serde(default)]
-    pub artifact: Vec<Artifact>,
-}
-
-impl Workspace {
-    /// Every carried path: `carry_forward` plus each declared artifact's path. This is the one
-    /// list the git memory excludes from candidate identity and spares on a discard's clean.
-    pub fn carried_paths(&self) -> Vec<String> {
-        let mut all = self.carry_forward.clone();
-        for a in &self.artifact {
-            if !all.contains(&a.path) {
-                all.push(a.path.clone());
-            }
-        }
-        all
-    }
-}
-
-impl Default for Workspace {
-    fn default() -> Self {
-        Self {
-            dir: default_workspace_dir(),
-            setup_cmd: None,
-            inject: Vec::new(),
-            carry_forward: Vec::new(),
-            artifact: Vec::new(),
-        }
-    }
-}
-
-/// Derived pipeline output worth publishing: the path is carried (never in a candidate commit
-/// or diff), and publish surfaces the newest file matching `embed`/`upload` so a reviewer sees
-/// the pipeline's report without it shipping in the PR diff.
-#[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct Artifact {
-    /// Workspace-relative file or directory, same rules as `carry_forward` entries.
-    pub path: String,
-    /// Bare file name: newest match under `path` is inlined in the PR body + uploaded.
-    #[serde(default)]
-    pub embed: Option<String>,
-    /// Bare file name: newest match is uploaded only (binaries a PR body can't inline).
-    #[serde(default)]
-    pub upload: Option<String>,
-    /// PR-body section heading for the embed. Default: the `path`.
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
-/// One file copied into the workspace clone. `src` is relative to the manifest dir (the baked
-/// artifact lives with the domain), `dst` to the workspace dir (into the agent's clone). A `frozen`
-/// inject is re-copied before EVERY scored measurement, so the agent can't edit the judge to game
-/// the gate; a non-frozen inject is a one-time fixture the agent may then modify. This is the
-/// generic alternative to hand-chaining an `install` into `setup_cmd`.
-#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Inject {
-    pub src: String,
-    pub dst: String,
-    #[serde(default = "default_true")]
-    pub frozen: bool,
-}
-
-/// One `[workspace].inject` entry as authored: a table, or a string that stands for a frozen
-/// table whose `dst` equals its `src`. A string naming a directory or carrying a glob
-/// metacharacter expands to every regular file it matches under the manifest dir.
-#[derive(Deserialize, Clone, Debug)]
-#[serde(untagged)]
-pub enum InjectSpec {
-    Path(String),
-    Entry(Inject),
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl Workspace {
-    /// Expand every `[workspace].inject` entry into concrete `(src, dst, frozen)` triples, in
-    /// declaration order with each pattern's matches sorted by path. Shorthand entries are confined
-    /// to the manifest dir; a table may point outside it.
-    pub fn injects(&self, manifest_dir: &Path) -> Result<Vec<Inject>, ManifestError> {
-        let mut out = Vec::new();
-        for spec in &self.inject {
-            match spec {
-                InjectSpec::Entry(inject) => out.push(inject.clone()),
-                InjectSpec::Path(src) => expand_shorthand(src, manifest_dir, &mut out)?,
-            }
-        }
-        Ok(out)
-    }
-}
-
-fn expand_shorthand(
-    src: &str,
-    manifest_dir: &Path,
-    out: &mut Vec<Inject>,
-) -> Result<(), ManifestError> {
-    let escapes = Path::new(src).is_absolute()
-        || Path::new(src)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)));
-    if escapes || src.is_empty() {
-        return Err(ManifestError::InjectShorthandEscapes {
-            src: src.to_string(),
-        });
-    }
-    let frozen = |rel: String| Inject {
-        src: rel.clone(),
-        dst: rel,
-        frozen: true,
-    };
-    let rel = src.trim_start_matches("./").trim_end_matches('/');
-    let is_glob = rel.contains(['*', '?', '[']);
-    if !is_glob && !manifest_dir.join(rel).is_dir() {
-        out.push(frozen(rel.to_string()));
-        return Ok(());
-    }
-    let pattern = if is_glob {
-        rel.to_string()
-    } else {
-        format!("{rel}/**/*")
-    };
-    let root =
-        std::path::absolute(manifest_dir).map_err(|e| ManifestError::InjectPatternInvalid {
-            pattern: src.to_string(),
-            reason: format!("resolving {}: {e}", manifest_dir.display()),
-        })?;
-    let full = format!(
-        "{}/{pattern}",
-        glob::Pattern::escape(&root.to_string_lossy())
-    );
-    let options = glob::MatchOptions {
-        require_literal_leading_dot: true,
-        ..glob::MatchOptions::default()
-    };
-    let paths =
-        glob::glob_with(&full, options).map_err(|e| ManifestError::InjectPatternInvalid {
-            pattern: src.to_string(),
-            reason: e.msg.to_string(),
-        })?;
-    let mut matched: Vec<String> = paths
-        .filter_map(Result::ok)
-        .filter(|p| p.is_file())
-        .filter_map(|p| {
-            p.strip_prefix(&root)
-                .ok()
-                .map(|r| r.to_string_lossy().into_owned())
-        })
-        .collect();
-    if matched.is_empty() {
-        return Err(ManifestError::InjectPatternMatchesNothing {
-            pattern: src.to_string(),
-            manifest_dir: manifest_dir.to_path_buf(),
-        });
-    }
-    matched.sort();
-    out.extend(matched.into_iter().map(frozen));
-    Ok(())
-}
-
-fn default_workspace_dir() -> String {
-    "workspace".to_string()
-}
-
-/// Copy one inject `src` -> `dst`, creating parent dirs. Used at setup (all injects) and before each
-/// scored measure (frozen injects), so the frozen judge the gate runs is always the baked one.
-pub fn apply_inject(src: &Path, dst: &Path) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating inject dir {}", parent.display()))?;
-    }
-    // Replace the entry: copying through an agent-created symlink could escape `dst`.
-    let dst_meta = std::fs::symlink_metadata(dst);
-    let same_file = matches!(
-        (std::fs::canonicalize(src), std::fs::canonicalize(dst)),
-        (Ok(src), Ok(dst)) if src == dst
-    );
-    if dst_meta
-        .as_ref()
-        .is_ok_and(|meta| !meta.file_type().is_symlink())
-        && same_file
-    {
-        return Ok(());
-    }
-    match dst_meta {
-        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
-            return Err(ManifestError::InjectDestIsDir {
-                path: dst.to_path_buf(),
-            }
-            .into());
-        }
-        Ok(_) => std::fs::remove_file(dst)
-            .with_context(|| format!("removing old inject destination {}", dst.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("inspecting inject destination {}", dst.display()));
-        }
-    }
-    std::fs::copy(src, dst)
-        .with_context(|| format!("inject {} -> {}", src.display(), dst.display()))?;
-    Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentCfg {
-    #[serde(default = "default_model")]
-    pub model: String,
-    /// The agent harness that runs each turn: `claude` (default), `codex`, `opencode`, or `pi`.
-    /// Per-domain so a harness swap is a manifest edit (and an ablation axis), not engine surgery;
-    /// the CLI `--harness` overrides it.
-    #[serde(default)]
-    pub harness: Harness,
-    /// Codex-harness tuning; ignored (and harmless) when `harness = "claude"`.
-    #[serde(default)]
-    pub codex: CodexCfg,
-    /// Reasoning-effort tier passed to Claude Code as `--effort <level>` (low|medium|high|xhigh|max).
-    /// Unset = the engine default (`medium`); a `--effort` CLI flag overrides both. Set this to opt a
-    /// known-hard domain up to `high`/`max`.
-    #[serde(default)]
-    pub reasoning_effort: Option<ReasoningEffort>,
-    /// Tools the agent must not call, passed to Claude Code as `--disallowed-tools`. Names match
-    /// Claude Code's own (`Bash`, `mcp__<server>__<tool>`).
-    ///
-    /// This exists because a prompt cannot enforce a prohibition. A domain whose measurement is
-    /// owned by the engine's rungs can hand the agent a broker that also exposes those rungs as
-    /// tools; telling it not to call them held for one iteration and not the next, and a turn that
-    /// measures itself spends GPU the engine never sees and runs a second convergence loop under
-    /// the one that counts iterations.
-    #[serde(default)]
-    pub disallowed_tools: Vec<String>,
-    #[serde(default)]
-    pub method_prompt: Option<String>,
-    #[serde(default)]
-    pub goal: Option<String>,
-    #[serde(default)]
-    pub goal_file: Option<String>,
-    /// Path (relative to the domain pack) of a diff handed to iteration 1 as declared seed
-    /// material. The content is hashed into the run identity and disclosed on the published PR;
-    /// the agent applies and validates it itself, it is never silently applied to the tree.
-    /// Absent = an unseeded run.
-    #[serde(default)]
-    pub seed_diff: Option<String>,
-    #[serde(default)]
-    pub toolbox_dir: Option<String>,
-    /// Skill directory names under `toolbox_dir` that must never reach the loop agent's
-    /// workspace, setup-only tools that can move the evaluation surface itself (deployment config,
-    /// workload/order capture), as opposed to tools that act on the candidate under test. This
-    /// lives in the frozen manifest, not the workspace, so the in-loop agent has no path to edit
-    /// it. `install_toolbox` refuses to copy any name listed here, and errors if a listed name
-    /// doesn't exist under `toolbox_dir` (a stale exclusion is a config bug, not a no-op).
-    #[serde(default)]
-    pub toolbox_exclude: Vec<String>,
-    #[serde(default)]
-    pub backend: AgentBackend,
-    #[serde(default)]
-    pub sandbox_image: Option<String>,
-    /// Capability predicates the sandbox image must provide, predicate -> semver range
-    /// (`"toolchain.go" = ">=1.25"`). Read by the controller's launch preflight against the
-    /// image's `io.crucible.capabilities.v1` document; the engine carries them unread.
-    #[serde(default)]
-    pub requires: BTreeMap<String, String>,
-    /// Predicates that rank compatible images in the controller's picker; never refuse a launch.
-    #[serde(default)]
-    pub prefers: BTreeMap<String, String>,
-    /// Launch on an image the controller's catalog does not know or that carries no capability
-    /// document, instead of being refused at preflight.
-    #[serde(default)]
-    pub allow_unverified_image: bool,
-    #[serde(default)]
-    pub agent_cmd: Option<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Files to materialize into the agent's sandbox before each turn (e.g. a cluster
-    /// kubeconfig), each rendered host-side and targeted-uploaded to its `dest`. See
-    /// `relay`.
-    #[serde(default)]
-    pub relay: Vec<RelayFile>,
-    /// OpenShell sandbox tuning (egress allowlist) for the `openshell` backend. Empty for
-    /// the `local` / `command` backends.
-    #[serde(default)]
-    pub openshell: OpenshellCfg,
-    /// GPUs, CPU and memory for the `openshell` backend's sandbox.
-    #[serde(default)]
-    pub resources: SandboxResources,
-    /// The `[mcp]` servers turns without a named sandbox reach. Empty reaches none.
-    #[serde(default)]
-    pub mcp: Vec<String>,
-    /// Named sandboxes, by `[agent.sandbox.<name>]`. An `agent(sandbox = "<name>")` task runs in
-    /// that sandbox instead of the defaults above.
-    #[serde(default)]
-    pub sandbox: BTreeMap<String, SandboxProfile>,
-    /// The `[[agent.tool_plugins]]` chain every turn's tool events run through, in order. Absent
-    /// runs [`default_chain`]; an empty list runs none.
-    #[serde(default)]
-    pub tool_plugins: Option<Vec<ToolPluginSpec>>,
-    /// The agent settings a launch may set on the workflow's agent tasks.
-    #[serde(default)]
-    pub overrides: AgentOverridesCfg,
-}
-
-/// The env vars the engine writes for the model's own credential on every turn.
-pub const MODEL_API_KEY_ENVS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
-
-/// One `[agent.sandbox.<name>]`: the image a task's sandbox starts from, the declared env secrets
-/// and `[[agent.relay]]` files passed in (every other one is withheld), and egress endpoints added
-/// to `[agent.openshell]`'s.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SandboxProfile {
-    pub image: String,
-    /// `[[secret]]` names. Empty passes no declared secret in.
-    #[serde(default)]
-    pub secrets: Vec<String>,
-    /// `[[agent.relay]]` destinations. Empty relays no file in.
-    #[serde(default)]
-    pub relays: Vec<String>,
-    /// The `[mcp]` servers the turn reaches. Empty reaches none.
-    #[serde(default)]
-    pub mcp: Vec<String>,
-    /// `host:port[:access...]` entries added to the pack's egress allowlist.
-    #[serde(default)]
-    pub endpoints: Vec<String>,
-}
-
-fn validate_sandboxes(agent: &AgentCfg, secrets: &[SecretDecl]) -> Result<(), ManifestError> {
-    if !agent.sandbox.is_empty()
-        && let Some((decl, env)) = secrets.iter().find_map(|decl| {
-            let env = decl.env.as_deref().map(str::trim)?;
-            MODEL_API_KEY_ENVS.contains(&env).then_some((decl, env))
-        })
-    {
-        return Err(ManifestError::SandboxReservedEnv {
-            secret: decl.name.clone(),
-            env: env.to_string(),
-        });
-    }
-    for (name, profile) in &agent.sandbox {
-        if !plain_name(name) {
-            return Err(ManifestError::SandboxName { name: name.clone() });
-        }
-        if profile.image.trim().is_empty() {
-            return Err(ManifestError::SandboxImage { name: name.clone() });
-        }
-        for secret in &profile.secrets {
-            let projected = secrets.iter().any(|decl| {
-                decl.name == *secret && decl.env.as_deref().is_some_and(|e| !e.trim().is_empty())
-            });
-            if !projected {
-                return Err(ManifestError::SandboxSecret {
-                    name: name.clone(),
-                    secret: secret.clone(),
-                });
-            }
-        }
-        for dest in &profile.relays {
-            if !agent.relay.iter().any(|relay| relay.dest == *dest) {
-                return Err(ManifestError::SandboxRelay {
-                    name: name.clone(),
-                    dest: dest.clone(),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 1 to 64 characters of `[a-z0-9_-]`.
-pub(crate) fn plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-fn validate_task_sandboxes(agent: &AgentCfg, workflow: &WorkflowCfg) -> Result<(), ManifestError> {
-    match undeclared_sandbox(&workflow.tasks, |name| agent.sandbox.contains_key(name)) {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
-}
-
-/// The first task naming a sandbox `declared` does not know.
-pub fn undeclared_sandbox(
-    tasks: &[crate::plan::ir::Task],
-    declared: impl Fn(&str) -> bool,
-) -> Option<ManifestError> {
-    tasks.iter().find_map(|task| match &task.task {
-        crate::plan::ir::TaskKind::Agent {
-            sandbox: Some(name),
-            ..
-        } if !declared(name) => Some(ManifestError::UnknownSandbox {
-            task: task.name.0.clone(),
-            name: name.clone(),
-        }),
-        _ => None,
-    })
-}
-
-fn default_model() -> String {
-    Harness::default().default_model().to_string()
-}
-
-/// `[agent.codex]`: codex-harness tuning. The shared `[agent].model` names a Claude model by
-/// default, so a codex domain sets its OpenAI model here rather than retuning every other arm.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodexCfg {
-    /// Model override for codex turns; unset = the resolved `[agent].model`.
-    #[serde(default)]
-    pub model: Option<String>,
-    /// Authentication selection. `auto` uses the selected API key when non-empty and otherwise
-    /// falls back to ChatGPT OAuth; the explicit modes never switch implicitly.
-    #[serde(default)]
-    pub auth: CodexAuthMode,
-    /// Which of the deployment's OpenAI keys to use, by name; unset = the unnamed default key.
-    #[serde(default)]
-    pub api_key: Option<String>,
-}
-
-/// Which of Codex's two OpenAI login methods a turn uses. `Auto` preserves the historical
-/// environment-sensitive behavior for existing manifests.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CodexAuthMode {
-    #[default]
-    Auto,
-    Api,
-    Chatgpt,
-}
-
 fn validate_common(c: &Manifest, workflow: &Option<WorkflowCfg>) -> Result<()> {
     validate_edition(c, workflow)?;
     validate_carry_forward(&c.workspace.carry_forward)?;
@@ -920,66 +202,6 @@ fn validate_common(c: &Manifest, workflow: &Option<WorkflowCfg>) -> Result<()> {
 fn validate_edition(c: &Manifest, workflow: &Option<WorkflowCfg>) -> Result<(), ManifestError> {
     if c.edition == Edition::One && workflow.as_ref().is_some_and(|w| !w.env.is_empty()) {
         return Err(ManifestError::EnvNeedsEdition);
-    }
-    Ok(())
-}
-
-/// `[workspace].carry_forward` entries name paths inside the workspace, so an absolute path or one
-/// climbing out via `..` would have the discard spare something outside the tree it owns. A `.`
-/// component is rejected rather than normalized: entries are compared literally against git's
-/// workspace-relative status paths and written verbatim as exclude patterns, and `./out` matches
-/// neither, so it would silently carry nothing.
-fn validate_carry_forward(entries: &[String]) -> Result<()> {
-    for entry in entries {
-        let trimmed = entry.trim_end_matches('/');
-        let bad = trimmed.is_empty()
-            || Path::new(entry).is_absolute()
-            || Path::new(entry)
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::CurDir));
-        if bad {
-            return Err(ManifestError::BadCarryForward {
-                entry: entry.clone(),
-            }
-            .into());
-        }
-    }
-    Ok(())
-}
-
-/// `[agent.codex].api_key` is a name the host resolves against the deployment's OpenAI keys
-/// ([`crate::openshell::run`]); the manifest never names the credential's carrier, so the check is
-/// on the name's character set rather than on an environment variable.
-fn validate_codex_api_key(name: Option<&str>) -> Result<()> {
-    let Some(name) = name else {
-        return Ok(());
-    };
-    let ok = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-    if !ok {
-        return Err(ManifestError::BadCodexApiKey {
-            name: name.to_string(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
-/// Paths obey the carry_forward rules; `embed`/`upload` are matched against file names, so a
-/// separator in them could never match.
-fn validate_artifacts(artifacts: &[Artifact]) -> Result<()> {
-    validate_carry_forward(&artifacts.iter().map(|a| a.path.clone()).collect::<Vec<_>>())?;
-    for a in artifacts {
-        for name in [&a.embed, &a.upload].into_iter().flatten() {
-            if name.is_empty() || name.contains('/') || name.contains('\\') {
-                return Err(ManifestError::BadArtifactEmbed {
-                    embed: name.clone(),
-                }
-                .into());
-            }
-        }
     }
     Ok(())
 }
@@ -1031,44 +253,6 @@ impl Manifest {
         }
         self.validate()?;
         Ok(self)
-    }
-
-    /// Load a manifest for a run, freezing its content at the workspace repo's HEAD when the
-    /// manifest lives inside the workspace (the BYO case: dropping `crucible.toml` into a repo
-    /// the agent then edits directly, `[workspace].dir` unset or `"."`). Without this, an
-    /// interrupted turn or a kept-but-uncommitted edit could leave the working-tree manifest
-    /// silently different from the last converged (committed) one, and the next `crucible`
-    /// invocation would trust it. See [`load_frozen_generic`] for the fallback rules.
-    ///
-    /// Structural note: `[workspace].dir` is itself a manifest field, so learning where the
-    /// workspace is requires an initial working-tree parse. That parse only ever decides
-    /// *whether* to prefer a frozen source; when one exists, its content, not the initial
-    /// parse, is what's returned.
-    pub fn load_frozen(manifest_path: &Path) -> Result<Self> {
-        Self::load_frozen_variant(manifest_path, None)
-    }
-
-    /// [`Self::load_frozen`] for `variant`, which also decides where the workspace is.
-    pub fn load_frozen_variant(
-        manifest_path: &Path,
-        variant: Option<&VariantName>,
-    ) -> Result<Self> {
-        let working_tree = Self::load_variant(manifest_path, variant)?;
-        let manifest_dir = manifest_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let workspace = manifest_dir.join(&working_tree.workspace.dir);
-        load_frozen_generic(manifest_path, working_tree, &workspace, |text| {
-            Self::parse_variant(
-                text,
-                variant,
-                &format!(
-                    "manifest {} at its workspace base commit",
-                    manifest_path.display()
-                ),
-            )
-        })
     }
 
     /// Cross-field checks the type system + `deny_unknown_fields` can't express. Run at load.
@@ -1207,39 +391,6 @@ impl Manifest {
     }
 }
 
-/// Every `[[workspace.inject]].src` must resolve under `manifest_dir` or among `staged`, the
-/// pack-relative files the run receives beside it, as a hard error rather than a `crucible check`
-/// finding. `deploy render` calls this: a dangling inject renders a perfectly valid-looking pack
-/// whose missing file only surfaces inside the sandbox, mid-turn, as whatever the agent was supposed
-/// to read not being there.
-pub fn ensure_injects_resolve(
-    m: &Manifest,
-    manifest_dir: &Path,
-    staged: &[&str],
-) -> Result<(), ManifestError> {
-    let is_staged = |src: &str| {
-        let src = src.trim_start_matches("./").trim_end_matches('/');
-        staged.iter().any(|path| {
-            path.strip_prefix(src)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
-    };
-    let missing: Vec<String> = m
-        .workspace
-        .injects(manifest_dir)?
-        .iter()
-        .filter(|inject| !manifest_dir.join(&inject.src).exists() && !is_staged(&inject.src))
-        .map(|inject| format!("  {} -> {}", inject.src, inject.dst))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    Err(ManifestError::InjectSrcMissing {
-        manifest_dir: manifest_dir.to_path_buf(),
-        missing,
-    })
-}
-
 /// The directory a manifest path anchors: its parent, or `.` for a bare file name.
 pub fn manifest_dir(manifest_path: &Path) -> PathBuf {
     manifest_path
@@ -1249,44 +400,51 @@ pub fn manifest_dir(manifest_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+impl Manifest {
+    /// Load a manifest for a run, freezing its content at the workspace repo's HEAD when the
+    /// manifest lives inside the workspace (the BYO case: dropping `crucible.toml` into a repo
+    /// the agent then edits directly, `[workspace].dir` unset or `"."`). Without this, an
+    /// interrupted turn or a kept-but-uncommitted edit could leave the working-tree manifest
+    /// silently different from the last converged (committed) one, and the next `crucible`
+    /// invocation would trust it. See [`load_frozen_generic`] for the fallback rules.
+    ///
+    /// Structural note: `[workspace].dir` is itself a manifest field, so learning where the
+    /// workspace is requires an initial working-tree parse. That parse only ever decides
+    /// *whether* to prefer a frozen source; when one exists, its content, not the initial
+    /// parse, is what's returned.
+    pub fn load_frozen(manifest_path: &Path) -> Result<Self> {
+        Self::load_frozen_variant(manifest_path, None)
+    }
+
+    /// [`Self::load_frozen`] for `variant`, which also decides where the workspace is.
+    pub fn load_frozen_variant(
+        manifest_path: &Path,
+        variant: Option<&VariantName>,
+    ) -> Result<Self> {
+        let working_tree = Self::load_variant(manifest_path, variant)?;
+        let manifest_dir = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let workspace = manifest_dir.join(&working_tree.workspace.dir);
+        load_frozen_generic(manifest_path, working_tree, &workspace, |text| {
+            Self::parse_variant(
+                text,
+                variant,
+                &format!(
+                    "manifest {} at its workspace base commit",
+                    manifest_path.display()
+                ),
+            )
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::knobs::ReasoningEffort;
+    use crate::manifest::agent::default_model;
     use crate::manifest::*;
-
-    /// `[agent].model` defaults to the DEFAULT harness's model, not to whatever `[agent].harness`
-    /// says: a codex domain names its model in `[agent.codex]` (or `[agent].model`), and the
-    /// unset default stays claude's so every existing manifest keeps its resolved model.
-    #[test]
-    fn an_unset_model_derives_from_the_default_harness() {
-        assert_eq!(default_model(), Harness::Claude.default_model());
-        let m: Manifest = toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "command"
-            agent_cmd = "./bump.nu"
-            goal = "g"
-            harness = "codex"
-        "#,
-        )
-        .unwrap();
-        assert_eq!(m.agent.harness, Harness::Codex);
-        assert_eq!(m.agent.model, Harness::Claude.default_model());
-        assert!(m.agent.codex.model.is_none());
-    }
-
-    #[test]
-    fn a_codex_api_key_naming_anything_but_a_key_is_rejected() {
-        assert!(validate_codex_api_key(None).is_ok());
-        assert!(validate_codex_api_key(Some("WORK")).is_ok());
-        assert!(validate_codex_api_key(Some("TEAM_2")).is_ok());
-        for bad in ["", "work", "WORK-2", "CODEX_CREDENTIALS=x", "AWS SECRET"] {
-            let err =
-                validate_codex_api_key(Some(bad)).expect_err("only a key name may be selected");
-            assert!(err.to_string().contains(bad), "{err}");
-        }
-    }
 
     #[test]
     fn parses_a_minimal_manifest() {
@@ -1664,141 +822,6 @@ workflow(type = "playbook", tasks = [options, work])
     }
 
     #[test]
-    fn parses_and_validates_workspace_carry_forward() {
-        let manifest = |carry: &str| {
-            format!(
-                r#"
-            [repo]
-            path = "."
-            [workspace]
-            carry_forward = {carry}
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-        "#
-            )
-        };
-        let dir = tempdir("carry-forward");
-        let path = dir.join("crucible.toml");
-
-        std::fs::write(
-            &path,
-            manifest(r#"["codegen-out/", "traces", "target/codegen"]"#),
-        )
-        .unwrap();
-        let m = Manifest::load(&path).expect("valid carry_forward loads");
-        assert_eq!(
-            m.workspace.carry_forward,
-            ["codegen-out/", "traces", "target/codegen"]
-        );
-
-        // An absolute path or a `..` escape would have the discard spare files outside the
-        // workspace; an empty entry would spare everything. `.` components are rejected too:
-        // entries are matched literally against git's relative paths, so `./out` would carry
-        // nothing at all.
-        for bad in [
-            r#"["/etc"]"#,
-            r#"["../secrets"]"#,
-            r#"["out/../.."]"#,
-            r#"["/"]"#,
-            r#"["./codegen-out"]"#,
-            r#"["."]"#,
-        ] {
-            std::fs::write(&path, manifest(bad)).unwrap();
-            let err = match Manifest::load(&path) {
-                Err(e) => e.to_string(),
-                Ok(_) => panic!("{bad} must be rejected"),
-            };
-            assert!(err.contains("carry_forward"), "{bad}: {err}");
-        }
-
-        // Absent key = today's fresh-start behavior.
-        std::fs::write(&path, manifest("[]").replace("carry_forward = []", "")).unwrap();
-        let no_key = match Manifest::load(&path) {
-            Ok(m) => m,
-            Err(e) => panic!("absent key must load: {e}"),
-        };
-        assert!(
-            no_key.workspace.carry_forward.is_empty(),
-            "absent key = fresh start"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parses_validates_and_carries_workspace_artifacts() {
-        let manifest = |artifact: &str| {
-            format!(
-                r#"
-            [repo]
-            path = "."
-            [workspace]
-            carry_forward = ["cross-trace/"]
-            {artifact}
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-        "#
-            )
-        };
-        let dir = tempdir("workspace-artifact");
-        let path = dir.join("crucible.toml");
-
-        std::fs::write(
-            &path,
-            manifest(
-                r#"[[workspace.artifact]]
-                path = "codegen-out/runtime"
-                embed = "summary.txt"
-                title = "Runtime investigation"
-                [[workspace.artifact]]
-                path = "cross-trace/"
-        "#,
-            ),
-        )
-        .unwrap();
-        let m = Manifest::load(&path).expect("valid artifact loads");
-        assert_eq!(m.workspace.artifact.len(), 2);
-        assert_eq!(
-            m.workspace.artifact[0].embed.as_deref(),
-            Some("summary.txt")
-        );
-        assert!(m.workspace.artifact[1].embed.is_none());
-        // Artifact paths join the carried set, deduped against carry_forward.
-        assert_eq!(
-            m.workspace.carried_paths(),
-            ["cross-trace/", "codegen-out/runtime"]
-        );
-
-        // Artifact paths obey the carry_forward path rules; embed must be a bare file name
-        // (it is matched against file names while walking, so a separator can never match).
-        for (bad, needle) in [
-            (
-                "[[workspace.artifact]]\npath = \"../secrets\"\n",
-                "carry_forward",
-            ),
-            (
-                "[[workspace.artifact]]\npath = \"out\"\nembed = \"a/b.txt\"\n",
-                "embed",
-            ),
-            (
-                "[[workspace.artifact]]\npath = \"out\"\nembed = \"\"\n",
-                "embed",
-            ),
-        ] {
-            std::fs::write(&path, manifest(bad)).unwrap();
-            let err = match Manifest::load(&path) {
-                Err(e) => e.to_string(),
-                Ok(_) => panic!("{bad} must be rejected"),
-            };
-            assert!(err.contains(needle), "{bad}: {err}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn parses_publish_pr_repo() {
         let base = r#"
             [repo]
@@ -1820,122 +843,6 @@ workflow(type = "playbook", tasks = [options, work])
         // A bare `[publish]` table with no `pr_repo` parses to `None` (S3 record still lands, no PR).
         let m: Manifest = toml::from_str(&format!("{base}\n[publish]\n")).unwrap();
         assert!(m.publish.expect("table present").pr_repo.is_none());
-    }
-
-    #[test]
-    fn reasoning_effort_parses_and_rejects_unknown() {
-        let toml_with = |eff: &str| {
-            format!(
-                r#"
-                [repo]
-                path = "."
-                [agent]
-                backend = "command"
-                agent_cmd = "a"
-                goal = "g"
-                reasoning_effort = "{eff}"
-            "#
-            )
-        };
-        let m: Manifest = toml::from_str(&toml_with("xhigh")).unwrap();
-        assert_eq!(m.agent.reasoning_effort, Some(ReasoningEffort::Xhigh));
-        // Closed set: a bogus tier is a parse error, not a silent default.
-        assert!(toml::from_str::<Manifest>(&toml_with("turbo")).is_err());
-    }
-
-    #[test]
-    fn reasoning_effort_defaults_to_none() {
-        let m: Manifest = toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-        "#,
-        )
-        .unwrap();
-        assert!(m.agent.reasoning_effort.is_none());
-    }
-
-    #[test]
-    fn parses_inject_and_resolves_paths() {
-        let m: Manifest = toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-            [workspace]
-            dir = "ws"
-            [[workspace.inject]]
-            src = "judges/h_test.go"
-            dst = "pkg/x/h_test.go"
-            [[workspace.inject]]
-            src = "fixtures/seed.json"
-            dst = "testdata/seed.json"
-            frozen = false
-        "#,
-        )
-        .unwrap();
-        let md = Path::new("/repo");
-        let ws = Path::new("/repo/ws");
-        let injects = m.workspace.injects(md).unwrap();
-        assert_eq!(injects.len(), 2);
-        assert!(injects[0].frozen, "frozen defaults to true");
-        assert!(!injects[1].frozen);
-        let resolved = m.resolved_injects(md, ws).unwrap();
-        assert_eq!(
-            resolved[0],
-            (
-                PathBuf::from("/repo/judges/h_test.go"),
-                PathBuf::from("/repo/ws/pkg/x/h_test.go"),
-                true,
-            )
-        );
-    }
-
-    #[test]
-    fn apply_inject_copies_and_creates_parents() {
-        let tmp = std::env::temp_dir().join(format!("inject-test-{}", std::process::id()));
-        let src = tmp.join("src.txt");
-        let dst = tmp.join("nested/deeper/dst.txt");
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(&src, b"frozen-judge").unwrap();
-        apply_inject(&src, &dst).unwrap();
-        assert_eq!(std::fs::read(&dst).unwrap(), b"frozen-judge");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn apply_inject_replaces_a_destination_symlink_without_following_it() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = std::env::temp_dir().join(format!("inject-symlink-test-{}", std::process::id()));
-        let src = tmp.join("src.txt");
-        let outside = tmp.join("outside.txt");
-        let dst = tmp.join("dst.txt");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(&src, b"frozen-judge").unwrap();
-        std::fs::write(&outside, b"do-not-touch").unwrap();
-        symlink(&outside, &dst).unwrap();
-
-        apply_inject(&src, &dst).unwrap();
-
-        assert!(
-            !std::fs::symlink_metadata(&dst)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(std::fs::read(&dst).unwrap(), b"frozen-judge");
-        assert_eq!(std::fs::read(&outside).unwrap(), b"do-not-touch");
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// The synthetic fixture packs under `tests/fixtures/domains/`, the core suite's stand-ins
@@ -2064,35 +971,6 @@ workflow(type = "playbook", tasks = [options, work])
         assert!(format!("{err:#}").contains("contains a dot"), "{err:#}");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn repo_overrides_need_a_clone_to_apply_to() {
-        let with = |repo: &str, workspace: &str| {
-            toml::from_str::<Manifest>(&format!(
-                "{repo}\n[repo.overrides]\nrefs = [\"feature/*\"]\n{workspace}\n\
-                 [agent]\nbackend = \"command\"\nagent_cmd = \"true\"\ngoal = \"g\"\n\
-                 [workflow]\ntype = \"playbook\"\nfile = \"graph.star\"\n"
-            ))
-            .expect("parses")
-            .validate()
-        };
-        with("[repo]\nurl = \"https://example.com/r.git\"", "").expect("a cloned repo");
-        let err = with("[repo]", "").expect_err("nothing to clone");
-        assert!(err.to_string().contains("url or path to clone"), "{err:#}");
-        let err = with(
-            "[repo]\nurl = \"https://example.com/r.git\"",
-            "[workspace]\nsetup_cmd = \"make\"",
-        )
-        .expect_err("setup_cmd replaces the clone");
-        assert!(err.to_string().contains("setup_cmd"), "{err:#}");
-        assert!(
-            toml::from_str::<Manifest>(
-                "[repo]\nurl = \"u\"\nref = \"HEAD~1\"\n[agent]\ngoal = \"g\"\n"
-            )
-            .is_err(),
-            "a written ref is held to the same grammar"
-        );
     }
 
     #[test]
@@ -2359,170 +1237,6 @@ workflow(type = "playbook", tasks = [options, work])
         assert!(m.validate().is_ok());
     }
 
-    fn sandbox_manifest(backend: &str, profile: &str, task_sandbox: &str) -> Manifest {
-        toml::from_str::<Manifest>(&format!(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "{backend}"
-            agent_cmd = "true"
-            goal = "g"
-            {profile}
-            [[secret]]
-            name = "jira"
-            kind = "opaque"
-            env = "JIRA_TOKEN"
-            [[secret]]
-            name = "registry"
-            kind = "registry_authfile"
-            path = "/etc/registry/auth.json"
-            [workflow]
-            type = "playbook"
-            [[workflow.task]]
-            name = "a"
-            kind = "agent"
-            prompt = "p"
-            {task_sandbox}
-        "#
-        ))
-        .expect("parses")
-    }
-
-    const GO_PROFILE: &str = r#"
-            [agent.sandbox.go]
-            image = "ghcr.io/acme/sandbox-go@sha256:bb"
-            secrets = ["jira"]
-            endpoints = ["proxy.golang.org:443:read-only"]
-    "#;
-
-    #[test]
-    fn a_task_runs_in_a_declared_sandbox() {
-        let m = sandbox_manifest("openshell", GO_PROFILE, r#"sandbox = "go""#);
-        m.validate().expect("valid");
-        let go = &m.agent.sandbox["go"];
-        assert_eq!(go.image, "ghcr.io/acme/sandbox-go@sha256:bb");
-        assert_eq!(go.secrets, ["jira"]);
-        assert!(go.relays.is_empty(), "nothing else unless listed");
-        assert_eq!(go.endpoints, ["proxy.golang.org:443:read-only"]);
-        let crate::plan::ir::TaskKind::Agent { sandbox, .. } =
-            &m.workflow.as_ref().unwrap().tasks[0].task
-        else {
-            panic!("an agent task");
-        };
-        assert_eq!(sandbox.as_deref(), Some("go"));
-    }
-
-    #[test]
-    fn a_sandbox_is_optional_for_every_task() {
-        sandbox_manifest("command", "", "")
-            .validate()
-            .expect("no sandbox, any backend");
-        sandbox_manifest("openshell", GO_PROFILE, "")
-            .validate()
-            .expect("a declared sandbox nobody uses is fine");
-    }
-
-    #[test]
-    fn a_malformed_sandbox_fails_validation() {
-        for (profile, expected) in [
-            (
-                "[agent.sandbox.Go]\nimage = \"i\"",
-                "must be 1..=64 characters of [a-z0-9_-]",
-            ),
-            (
-                "[agent.sandbox.go]\nimage = \" \"",
-                "needs a non-empty image",
-            ),
-            (
-                "[agent.sandbox.go]\nimage = \"i\"\nsecrets = [\"github\"]",
-                "names secret \"github\"",
-            ),
-            (
-                "[agent.sandbox.go]\nimage = \"i\"\nsecrets = [\"registry\"]",
-                "a file secret reaches a sandbox only through a relay",
-            ),
-            (
-                "[agent.sandbox.go]\nimage = \"i\"\nrelays = [\".kube/config\"]",
-                "names relay \".kube/config\", which no [[agent.relay]] declares",
-            ),
-        ] {
-            let err = sandbox_manifest("openshell", profile, "")
-                .validate()
-                .expect_err(profile);
-            assert!(err.to_string().contains(expected), "{profile}: {err:#}");
-        }
-    }
-
-    #[test]
-    fn a_pack_with_sandboxes_cannot_declare_a_model_key_as_a_secret() {
-        let with_key = |profile: &str| {
-            let text = format!(
-                r#"
-                [repo]
-                path = "."
-                [agent]
-                goal = "g"
-                {profile}
-                [[secret]]
-                name = "key"
-                kind = "opaque"
-                env = "ANTHROPIC_API_KEY"
-            "#
-            );
-            toml::from_str::<Manifest>(&text)
-                .expect("parses")
-                .validate()
-        };
-        with_key("").expect("no sandbox withholds anything");
-        let err = with_key("[agent.sandbox.bare]\nimage = \"i\"").expect_err("reserved");
-        assert!(
-            err.to_string()
-                .contains(r#"[[secret]] "key" projects to ANTHROPIC_API_KEY"#),
-            "{err:#}"
-        );
-    }
-
-    #[test]
-    fn a_sandbox_profile_refuses_unknown_keys() {
-        let err = toml::from_str::<Manifest>(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            goal = "g"
-            [agent.sandbox.go]
-            image = "i"
-            secret = ["jira"]
-        "#,
-        )
-        .err()
-        .expect("a typo in a secret list must not silently pass every secret");
-        assert!(
-            err.to_string().contains("unknown field `secret`"),
-            "{err:#}"
-        );
-    }
-
-    #[test]
-    fn a_task_naming_an_undeclared_sandbox_fails_validation() {
-        let err = sandbox_manifest("openshell", GO_PROFILE, r#"sandbox = "rust""#)
-            .validate()
-            .expect_err("undeclared");
-        assert!(
-            err.to_string()
-                .contains(r#"task "a" runs in sandbox "rust", which no [agent.sandbox.rust]"#),
-            "{err:#}"
-        );
-    }
-
-    #[test]
-    fn a_sandbox_validates_on_any_manifest_backend() {
-        sandbox_manifest("local", GO_PROFILE, r#"sandbox = "go""#)
-            .validate()
-            .expect("a loop pod runs openshell whatever the manifest says; the turn checks");
-    }
-
     #[test]
     fn a_manifest_with_no_secret_block_declares_none() {
         let m = toml::from_str::<Manifest>(
@@ -2569,61 +1283,7 @@ workflow(type = "playbook", tasks = [options, work])
         assert!(bad.is_err(), "deny_unknown_fields should reject typos");
     }
 
-    /// A dangling inject must stop `deploy render`, not ride along: the missing file would only
-    /// show up inside the sandbox, mid-turn, as content the agent was told to read but cannot.
-    #[test]
-    fn ensure_injects_resolve_rejects_a_dangling_src() {
-        let dir = tempdir("inject-dangling");
-        std::fs::write(dir.join("present.txt"), "x").expect("write");
-        let manifest_path = dir.join("crucible.toml");
-        std::fs::write(
-            &manifest_path,
-            r#"
-[repo]
-path = "."
-[agent]
-backend = "command"
-agent_cmd = "./bump.nu"
-goal = "raise it"
-[[workspace.inject]]
-src = "present.txt"
-dst = "present.txt"
-[[workspace.inject]]
-src = "traces/median_block.txt"
-dst = "traces/median_block.txt"
-"#,
-        )
-        .expect("write manifest");
-        let m = Manifest::load(&manifest_path).expect("manifest parses");
-
-        let err = ensure_injects_resolve(&m, &dir, &[]).expect_err("a missing src must fail");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("traces/median_block.txt"),
-            "the error must name the missing file: {msg}"
-        );
-        assert!(
-            !msg.contains("present.txt"),
-            "a resolvable src must not be reported: {msg}"
-        );
-
-        for near in ["traces/median_block.txt.bak", "traces/median", "trace"] {
-            ensure_injects_resolve(&m, &dir, &[near])
-                .expect_err("a staged file at another path does not resolve the src");
-        }
-        ensure_injects_resolve(&m, &dir, &["traces/median_block.txt"])
-            .expect("a staged file resolves its src");
-        ensure_injects_resolve(&m, &dir, &["traces/median_block.txt/inner"])
-            .expect("a staged file under a directory src resolves it");
-
-        std::fs::create_dir_all(dir.join("traces")).expect("mkdir");
-        std::fs::write(dir.join("traces/median_block.txt"), "y").expect("write");
-        ensure_injects_resolve(&m, &dir, &[]).expect("all srcs present now");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn tempdir(name: &str) -> PathBuf {
+    pub(crate) fn tempdir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "crucible-manifest-freeze-test-{name}-{}-{}",
             std::process::id(),
@@ -2636,272 +1296,7 @@ dst = "traces/median_block.txt"
         dir
     }
 
-    fn init_and_commit(dir: &Path, files: &[(&str, &str)]) {
-        let repo = git2::Repository::init(dir).expect("git init");
-        {
-            let mut cfg = repo.config().expect("config");
-            cfg.set_str("user.name", "t").expect("name");
-            cfg.set_str("user.email", "t@t").expect("email");
-        }
-        for (name, content) in files {
-            std::fs::write(dir.join(name), content).expect("write tracked file");
-        }
-        let mut index = repo.index().expect("index");
-        index
-            .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
-            .expect("add");
-        index.write().expect("write index");
-        let tree = repo
-            .find_tree(index.write_tree().expect("tree"))
-            .expect("find tree");
-        let sig = repo.signature().expect("sig");
-        repo.commit(Some("HEAD"), &sig, &sig, "baseline", &tree, &[])
-            .expect("commit");
-    }
-
-    const GOOD_MANIFEST: &str = r#"
-        [repo]
-        path = "."
-        [workspace]
-        dir = "."
-        [agent]
-        backend = "command"
-        agent_cmd = "true"
-        goal = "committed goal"
-    "#;
-
-    #[test]
-    fn load_frozen_prefers_base_commit_over_a_dirty_working_tree() {
-        // The BYO case: `[workspace].dir = "."` puts the manifest INSIDE the git repo it
-        // describes. An uncommitted edit sitting in the working tree (a leftover from an
-        // interrupted turn, or tampering) must not be trusted, load_frozen must read the
-        // manifest blob at HEAD instead.
-        let dir = tempdir("dirty");
-        init_and_commit(&dir, &[("crucible.toml", GOOD_MANIFEST)]);
-        std::fs::write(
-            dir.join("crucible.toml"),
-            GOOD_MANIFEST.replace("committed goal", "TAMPERED goal"),
-        )
-        .expect("dirty the working tree");
-
-        let m = Manifest::load_frozen(&dir.join("crucible.toml")).expect("load_frozen");
-        assert_eq!(
-            m.agent.goal.as_deref(),
-            Some("committed goal"),
-            "must read the committed blob, not the dirty working tree"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn load_frozen_falls_back_to_working_tree_before_any_commit_exists() {
-        // First run: the workspace repo doesn't exist yet, so there's nothing to freeze
-        // against. load_frozen must not fail, it hard-warns and trusts the working tree.
-        let dir = tempdir("fresh");
-        std::fs::write(dir.join("crucible.toml"), GOOD_MANIFEST).expect("write manifest");
-        let m = Manifest::load_frozen(&dir.join("crucible.toml")).expect("load_frozen");
-        assert_eq!(m.agent.goal.as_deref(), Some("committed goal"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn load_frozen_is_a_no_op_when_the_manifest_lives_outside_the_workspace() {
-        // The default shape (every `domains/` pack): the manifest sits next to the workspace
-        // dir, never inside it. load_frozen must behave exactly like plain load.
-        let dir = tempdir("outside");
-        let manifest = r#"
-            [repo]
-            path = "."
-            [workspace]
-            dir = "workspace"
-            [agent]
-            backend = "command"
-            agent_cmd = "true"
-            goal = "committed goal"
-        "#;
-        std::fs::write(dir.join("crucible.toml"), manifest).expect("write manifest");
-        let m = Manifest::load_frozen(&dir.join("crucible.toml")).expect("load_frozen");
-        assert_eq!(m.agent.goal.as_deref(), Some("committed goal"));
-        assert_eq!(m.workspace.dir, "workspace");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn playbook_manifest(extra: &str) -> Manifest {
-        toml::from_str(&format!(
-            r#"
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-            [workflow]
-            type = "playbook"
-            file = "workflow.star"
-            {extra}
-            "#
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn a_string_inject_stands_for_a_frozen_copy_to_the_same_path() {
-        let m = playbook_manifest(
-            r#"
-            [workspace]
-            inject = ["roundup.py", "./tools/apply.py"]
-            "#,
-        );
-        let injects = m.workspace.injects(Path::new("/nowhere")).unwrap();
-        assert_eq!(
-            injects,
-            vec![
-                Inject {
-                    src: "roundup.py".into(),
-                    dst: "roundup.py".into(),
-                    frozen: true
-                },
-                Inject {
-                    src: "tools/apply.py".into(),
-                    dst: "tools/apply.py".into(),
-                    frozen: true
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_glob_or_directory_inject_expands_to_its_sorted_files() {
-        let dir = tempdir("inject-glob");
-        std::fs::write(dir.join("b.py"), "").unwrap();
-        std::fs::write(dir.join("a.py"), "").unwrap();
-        std::fs::write(dir.join("notes.md"), "").unwrap();
-        std::fs::create_dir_all(dir.join("inbox/deep")).unwrap();
-        std::fs::write(dir.join("inbox/deep/2.md"), "").unwrap();
-        std::fs::write(dir.join("inbox/1.md"), "").unwrap();
-        std::fs::write(dir.join("inbox/.hidden"), "").unwrap();
-        let m = playbook_manifest(
-            r#"
-            [workspace]
-            inject = ["*.py", "inbox/", { src = "notes.md", dst = "doc/notes.md", frozen = false }]
-            "#,
-        );
-        let injects = m.workspace.injects(&dir).unwrap();
-        let cwd = std::env::current_dir().unwrap();
-        let ups = cwd.components().count() - cwd.components().count().min(1);
-        let mut relative = PathBuf::new();
-        for _ in 0..ups {
-            relative.push("..");
-        }
-        relative.push(dir.strip_prefix("/").unwrap_or(&dir));
-        assert_eq!(m.workspace.injects(&relative).unwrap(), injects);
-        let paths: Vec<(&str, &str, bool)> = injects
-            .iter()
-            .map(|i| (i.src.as_str(), i.dst.as_str(), i.frozen))
-            .collect();
-        assert_eq!(
-            paths,
-            vec![
-                ("a.py", "a.py", true),
-                ("b.py", "b.py", true),
-                ("inbox/1.md", "inbox/1.md", true),
-                ("inbox/deep/2.md", "inbox/deep/2.md", true),
-                ("notes.md", "doc/notes.md", false),
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_pattern_inject_matching_nothing_is_rejected_by_name() {
-        let dir = tempdir("inject-glob-empty");
-        let m = playbook_manifest(
-            r#"
-            [workspace]
-            inject = ["*.rs"]
-            "#,
-        );
-        let err = m.workspace.injects(&dir).unwrap_err();
-        assert!(
-            matches!(&err, ManifestError::InjectPatternMatchesNothing { pattern, .. } if pattern == "*.rs"),
-            "{err}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_shorthand_inject_may_not_leave_the_manifest_dir_but_a_table_may() {
-        for bad in ["../sibling.py", "/etc/hosts", "tools/../../x", ""] {
-            let m = playbook_manifest(&format!("[workspace]\ninject = [{bad:?}]"));
-            let err = m.workspace.injects(Path::new("/nowhere")).unwrap_err();
-            assert!(
-                matches!(&err, ManifestError::InjectShorthandEscapes { src } if src == bad),
-                "{bad}: {err}"
-            );
-        }
-        let m = playbook_manifest(
-            r#"
-            [workspace]
-            inject = [{ src = "../../shared/bench.rs", dst = "benches/bench.rs" }]
-            "#,
-        );
-        let injects = m.workspace.injects(Path::new("/nowhere")).unwrap();
-        assert_eq!(injects[0].src, "../../shared/bench.rs");
-    }
-
-    #[test]
-    fn a_playbook_may_omit_repo_but_a_scored_manifest_may_not() {
-        playbook_manifest("")
-            .validate()
-            .expect("repo-less playbook");
-
-        let scored: Manifest = toml::from_str(
-            r#"
-            [agent]
-            backend = "command"
-            agent_cmd = "a"
-            goal = "g"
-            "#,
-        )
-        .unwrap();
-        let err = scored.validate().unwrap_err();
-        assert!(
-            matches!(
-                err.downcast_ref::<ManifestError>(),
-                Some(ManifestError::RepoRequired)
-            ),
-            "{err:#}"
-        );
-
-        let both = playbook_manifest(
-            r#"
-            [repo]
-            url = "https://example.invalid/x.git"
-            path = "."
-            "#,
-        );
-        let err = both.validate().unwrap_err();
-        assert!(
-            matches!(
-                err.downcast_ref::<ManifestError>(),
-                Some(ManifestError::RepoNeedsOneSource)
-            ),
-            "{err:#}"
-        );
-    }
-
-    #[test]
-    fn a_repo_filter_is_blob_none_or_refused() {
-        let repo =
-            |filter: &str| toml::from_str::<Repo>(&format!("url = \"x\"\nfilter = {filter:?}"));
-        assert_eq!(
-            repo("blob:none").expect("parses").filter,
-            Some(CloneFilter::BlobNone)
-        );
-        for other in ["tree:0", "--upload-pack=x", ""] {
-            assert!(repo(other).is_err(), "{other:?}");
-        }
-    }
-
-    const VARIANTS: &str = r#"
+    pub(crate) const VARIANTS: &str = r#"
         [repo]
         path = "."
         [agent]
@@ -2914,7 +1309,7 @@ dst = "traces/median_block.txt"
         goal = "g"
     "#;
 
-    fn offline() -> VariantName {
+    pub(crate) fn offline() -> VariantName {
         VariantName::parse("offline").unwrap()
     }
 
@@ -2978,46 +1373,5 @@ dst = "traces/median_block.txt"
             "{error}"
         );
         assert!(error.contains("line 3"), "{error}");
-    }
-
-    #[test]
-    fn a_frozen_load_reads_the_selected_variant() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("crucible.toml");
-        std::fs::write(&path, VARIANTS).unwrap();
-        let m = Manifest::load_frozen_variant(&path, Some(&offline())).unwrap();
-        assert_eq!(m.agent.backend, AgentBackend::Command);
-        assert_eq!(m.variant, Some(offline()));
-        assert_eq!(Manifest::load_frozen(&path).unwrap().variant, None);
-    }
-}
-
-#[cfg(test)]
-mod agent_requires_tests {
-    use crate::manifest::AgentCfg;
-
-    #[test]
-    fn requires_prefers_and_the_override_parse_and_default_empty() {
-        let agent: AgentCfg = toml::from_str(
-            r#"
-            backend = "openshell"
-            sandbox_image = "ghcr.io/acme/sandbox-go-cc:latest"
-            allow_unverified_image = true
-
-            [requires]
-            "toolchain.go" = ">=1.25"
-
-            [prefers]
-            "toolchain.go" = ">=1.26"
-            "#,
-        )
-        .expect("parses");
-        assert_eq!(agent.requires["toolchain.go"], ">=1.25");
-        assert_eq!(agent.prefers["toolchain.go"], ">=1.26");
-        assert!(agent.allow_unverified_image);
-
-        let bare: AgentCfg = toml::from_str("backend = \"local\"\n").expect("parses");
-        assert!(bare.requires.is_empty() && bare.prefers.is_empty());
-        assert!(!bare.allow_unverified_image);
     }
 }

@@ -30,10 +30,10 @@ fn codex_api_key_env(selected: Option<&str>) -> String {
 /// is manifest-validated ([`crate::manifest::Manifest::load`]) and resolved by
 /// [`codex_api_key_env`].
 fn selected_codex_api_key(
-    cfg: &crate::manifest::CodexCfg,
+    cfg: &crate::manifest::agent::CodexCfg,
     inference: &crate::agent::inference::InferenceEnv,
 ) -> Result<Option<String>> {
-    use crate::manifest::CodexAuthMode;
+    use crate::manifest::agent::CodexAuthMode;
 
     if let (Some(_), Some(key)) = (&inference.selection, &inference.openai_key) {
         if cfg.api_key.is_some() || cfg.auth == CodexAuthMode::Chatgpt {
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn an_injected_codex_key_replaces_the_manifests_in_every_auth_mode() {
-        use crate::manifest::{CodexAuthMode, CodexCfg};
+        use crate::manifest::agent::{CodexAuthMode, CodexCfg};
         let injected = crate::agent::inference::InferenceEnv {
             openai_key: Some("sk-bound".into()),
             selection: Some(crate::agent::inference::AgentSelection {
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn an_ambient_openai_key_does_not_replace_the_manifests_codex_choice() {
-        use crate::manifest::{CodexAuthMode, CodexCfg};
+        use crate::manifest::agent::{CodexAuthMode, CodexCfg};
         let ambient = crate::agent::inference::InferenceEnv {
             openai_key: Some("sk-ambient".into()),
             ..Default::default()
@@ -505,8 +505,8 @@ mod tests {
         assert_eq!(codex_api_key_env(None), DEFAULT_CODEX_API_KEY_ENV);
         unsafe { std::env::set_var(&key_env, "sk-work") };
 
-        let mut cfg = crate::manifest::CodexCfg {
-            auth: crate::manifest::CodexAuthMode::Api,
+        let mut cfg = crate::manifest::agent::CodexCfg {
+            auth: crate::manifest::agent::CodexAuthMode::Api,
             api_key: Some(KEY.to_string()),
             ..Default::default()
         };
@@ -517,7 +517,7 @@ mod tests {
             Some("sk-work")
         );
 
-        cfg.auth = crate::manifest::CodexAuthMode::Auto;
+        cfg.auth = crate::manifest::agent::CodexAuthMode::Auto;
         assert_eq!(
             selected_codex_api_key(&cfg, &Default::default())
                 .unwrap()
@@ -525,14 +525,14 @@ mod tests {
             Some("sk-work")
         );
 
-        cfg.auth = crate::manifest::CodexAuthMode::Chatgpt;
+        cfg.auth = crate::manifest::agent::CodexAuthMode::Chatgpt;
         assert_eq!(
             selected_codex_api_key(&cfg, &Default::default()).unwrap(),
             None
         );
         unsafe { std::env::remove_var(&key_env) };
 
-        cfg.auth = crate::manifest::CodexAuthMode::Auto;
+        cfg.auth = crate::manifest::agent::CodexAuthMode::Auto;
         assert_eq!(
             selected_codex_api_key(&cfg, &Default::default()).unwrap(),
             None
@@ -545,8 +545,8 @@ mod tests {
         const KEY: &str = "CRUCIBLE_TEST_MISSING";
         let key_env = codex_api_key_env(Some(KEY));
         unsafe { std::env::remove_var(&key_env) };
-        let cfg = crate::manifest::CodexCfg {
-            auth: crate::manifest::CodexAuthMode::Api,
+        let cfg = crate::manifest::agent::CodexCfg {
+            auth: crate::manifest::agent::CodexAuthMode::Api,
             api_key: Some(KEY.to_string()),
             ..Default::default()
         };
@@ -578,7 +578,7 @@ mod tests {
     fn agent<'a>(
         harness: Harness,
         model: &'a str,
-        codex: &'a crate::manifest::CodexCfg,
+        codex: &'a crate::manifest::agent::CodexCfg,
     ) -> crate::args::TurnAgent<'a> {
         crate::args::TurnAgent {
             harness,
@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn no_harness_family_writes_a_key_into_the_env_script() {
-        let codex = crate::manifest::CodexCfg::default();
+        let codex = crate::manifest::agent::CodexCfg::default();
         let inference = inference(
             Some(ANTHROPIC_KEY),
             Some("https://claude.corp/v1"),
@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn each_auth_resolves_the_key_its_harness_sends_and_where_it_sends_it() {
         use provider::InferenceKeyVar::{Anthropic, OpenAi};
-        let codex = crate::manifest::CodexCfg::default();
+        let codex = crate::manifest::agent::CodexCfg::default();
         let codex_key = SandboxAuth::Codex(provider::CodexAuth::ApiKey(CODEX_KEY.into()));
         let chatgpt = SandboxAuth::Codex(provider::CodexAuth::ChatGpt(provider::CodexToken {
             access_token: "at".into(),
@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn no_seeded_file_carries_a_real_key_for_any_harness() {
-        let codex = crate::manifest::CodexCfg::default();
+        let codex = crate::manifest::agent::CodexCfg::default();
         let inference = inference(
             Some(ANTHROPIC_KEY),
             Some("https://claude.corp/v1"),

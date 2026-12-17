@@ -4,9 +4,10 @@
 //! (docs/crucible-contract.md §3), and warn when the gate is reachable by the agent's own edits (frozen-
 //! judge wall, applied here as a lint rather than a block).
 
+use crate::manifest::agent::AgentCfg;
 use crate::manifest::edition::INHERITED_ENV_WARNING;
 use crate::manifest::variant::{self, VariantName};
-use crate::manifest::{self, AgentCfg, Manifest};
+use crate::manifest::{self, Manifest};
 use crate::openshell;
 use crate::plan::history::HistoryLimit;
 use crate::plan::ir::TaskKind;
@@ -274,7 +275,7 @@ fn check_single(
             return Ok(out);
         }
         for (src, dst, _frozen) in m.resolved_injects(&manifest_dir, &workspace)? {
-            if let Err(e) = manifest::apply_inject(&src, &dst) {
+            if let Err(e) = manifest::workspace::apply_inject(&src, &dst) {
                 out.findings
                     .push(format!("applying [workspace].inject failed: {e:#}"));
                 return Ok(out);
@@ -291,7 +292,7 @@ fn check_single(
     // probe must apply them too, a pre-existing workspace may predate an inject added since.
     let frozen = frozen_injects(&m, &manifest_dir, &workspace)?;
     for (src, dst) in &frozen {
-        if let Err(e) = manifest::apply_inject(src, dst) {
+        if let Err(e) = manifest::workspace::apply_inject(src, dst) {
             out.findings
                 .push(format!("applying frozen [workspace].inject failed: {e:#}"));
             return Ok(out);

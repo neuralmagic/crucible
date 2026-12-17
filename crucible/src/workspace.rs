@@ -124,7 +124,7 @@ pub fn manifest_setup(
 pub fn clone_repo(
     src: &str,
     git_ref: Option<&GitRef>,
-    filter: Option<crate::manifest::CloneFilter>,
+    filter: Option<crate::manifest::workspace::CloneFilter>,
     dest: &Path,
 ) -> Result<(), WorkspaceError> {
     let filter_arg = filter.map(|f| format!("--filter={}", f.as_str()));
@@ -406,7 +406,7 @@ pub fn refs_containing(dest: &Path, commit: &GitRef) -> Result<Vec<String>, Work
 /// Copy every non-excluded skill under `p.skills` into the workspace's `skills_dir` (the
 /// harness's discovery path, see [`crate::knobs::Harness::skills_dir`]).
 /// `exclude` names setup-only skills (deployment config, workload capture) that the loop agent must
-/// never see, see [`manifest::AgentCfg::toolbox_exclude`]. A name in `exclude` that doesn't
+/// never see, see [`manifest::agent::AgentCfg::toolbox_exclude`]. A name in `exclude` that doesn't
 /// exist under the toolbox dir is a manifest bug (the exclusion is silently doing nothing), so
 /// it's an error rather than a warning.
 pub fn install_toolbox(
@@ -525,7 +525,7 @@ mod tests {
         clone_repo(
             &src,
             Some(&at("feature/x")),
-            Some(crate::manifest::CloneFilter::BlobNone),
+            Some(crate::manifest::workspace::CloneFilter::BlobNone),
             &dest,
         )
         .expect("clones");
@@ -570,7 +570,7 @@ mod tests {
             clone_repo(
                 &src,
                 None,
-                Some(crate::manifest::CloneFilter::BlobNone),
+                Some(crate::manifest::workspace::CloneFilter::BlobNone),
                 &dest,
             )
             .expect("clones");
@@ -655,7 +655,7 @@ mod tests {
             git(&origin.path, &["config", key, "true"]);
         }
         let src = format!("file://{}", origin.path.display());
-        let filter = Some(crate::manifest::CloneFilter::BlobNone);
+        let filter = Some(crate::manifest::workspace::CloneFilter::BlobNone);
 
         let wide = origin.path.with_extension("wide");
         clone_repo(&src, Some(&at("many")), filter, &wide).expect("clones");

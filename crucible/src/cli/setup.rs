@@ -4,7 +4,7 @@
 use crate::agent::sandbox_env::{EnvSource, SandboxEnv, agent_visible, process_env};
 use crate::args::Args;
 use crate::manifest;
-use crate::manifest::launch::Setting;
+use crate::manifest::overrides::Setting;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -58,7 +58,7 @@ pub(crate) fn run_bounds(
 pub(crate) fn select_agent(
     flag_harness: Option<crate::knobs::Harness>,
     flag_model: Option<&str>,
-    agent: &manifest::AgentCfg,
+    agent: &manifest::agent::AgentCfg,
     inference: &crate::agent::inference::InferenceEnv,
 ) -> (crate::knobs::Harness, String) {
     let preferred = flag_harness.unwrap_or(agent.harness);
@@ -84,7 +84,7 @@ pub(crate) fn select_agent(
 /// binding's price, on `args`.
 pub(crate) fn pin_agent(
     args: &mut Args,
-    agent: &manifest::AgentCfg,
+    agent: &manifest::agent::AgentCfg,
 ) -> Result<crate::knobs::Harness> {
     let inference = crate::agent::inference::InferenceEnv::from_process_env()?;
     let (harness, model) = select_agent(args.harness, args.model.as_deref(), agent, &inference);
@@ -125,7 +125,7 @@ pub(crate) struct ResourcesWithoutSandbox {
 
 pub(crate) fn apply_agent_cfg(
     args: &mut Args,
-    agent: &manifest::AgentCfg,
+    agent: &manifest::agent::AgentCfg,
     secrets: &[manifest::SecretDecl],
     frozen: &FrozenProjection,
 ) -> Result<()> {
@@ -606,12 +606,15 @@ mod tests {
         apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.harness(), crate::knobs::Harness::Codex);
         assert_eq!(a.codex.model.as_deref(), Some("gpt-5.6-sol"));
-        assert_eq!(a.codex.auth, manifest::CodexAuthMode::Api);
+        assert_eq!(a.codex.auth, manifest::agent::CodexAuthMode::Api);
         assert_eq!(a.codex.api_key.as_deref(), Some("WORK"));
 
         let default: manifest::Manifest =
             toml::from_str(&manifest_toml("harness = \"codex\"")).unwrap();
-        assert_eq!(default.agent.codex.auth, manifest::CodexAuthMode::Auto);
+        assert_eq!(
+            default.agent.codex.auth,
+            manifest::agent::CodexAuthMode::Auto
+        );
 
         let err = toml::from_str::<manifest::Manifest>(&format!(
             "{}\n[agent.codex]\nmodle = \"typo\"\n",

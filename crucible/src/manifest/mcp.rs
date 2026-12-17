@@ -1,7 +1,7 @@
 //! `[mcp.<key>]`: the MCP servers a pack starts on the loop pod. A turn reaches only the servers
 //! its scope names: `[agent].mcp` without a named sandbox, `[agent.sandbox.<name>].mcp` inside one.
 
-use crate::manifest::AgentCfg;
+use crate::manifest::agent::AgentCfg;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -93,7 +93,7 @@ pub fn validate(table: &BTreeMap<String, McpCfg>, agent: &AgentCfg) -> Result<()
         return Err(McpError::TooMany);
     }
     for (key, cfg) in table {
-        if !crate::manifest::plain_name(key) {
+        if !crate::manifest::agent::plain_name(key) {
             return Err(McpError::BadKey { key: key.clone() });
         }
         if cfg.bin.trim().is_empty() {

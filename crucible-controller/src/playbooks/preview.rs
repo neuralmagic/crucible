@@ -183,12 +183,14 @@ pub fn preview_pack(
         }
     };
 
-    if let Some(err) = crucible::manifest::undeclared_sandbox(&compiled.workflow.tasks, |name| {
-        preview
-            .agent
-            .as_ref()
-            .is_some_and(|agent| agent.sandboxes.contains_key(name))
-    }) {
+    if let Some(err) =
+        crucible::manifest::agent::undeclared_sandbox(&compiled.workflow.tasks, |name| {
+            preview
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.sandboxes.contains_key(name))
+        })
+    {
         preview.diagnostics.push(err.to_string());
     }
     match graph_from_compiled(compiled.canonical_json.as_bytes()) {

@@ -47,7 +47,7 @@ fn sandboxed_args() -> Args {
     args.sandboxes = [
         (
             "go".to_string(),
-            crate::manifest::SandboxProfile {
+            crate::manifest::agent::SandboxProfile {
                 image: " ghcr.io/acme/sandbox-go@sha256:bb ".into(),
                 secrets: vec!["registry".into()],
                 relays: vec![".kube/config".into()],
@@ -60,7 +60,7 @@ fn sandboxed_args() -> Args {
         ),
         (
             "bare".to_string(),
-            crate::manifest::SandboxProfile {
+            crate::manifest::agent::SandboxProfile {
                 image: "ghcr.io/acme/bare@sha256:cc".into(),
                 ..Default::default()
             },

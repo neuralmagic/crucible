@@ -53,7 +53,7 @@ pub fn render_yaml(manifest_path: &Path, profile_path: &Path, opts: &RenderOpts)
         .flat_map(|pack| pack.inputs.keys())
         .map(|path| path.as_str())
         .collect();
-    manifest::ensure_injects_resolve(&manifest, manifest_dir, &staged)?;
+    manifest::workspace::ensure_injects_resolve(&manifest.workspace, manifest_dir, &staged)?;
     let name = match &opts.pack {
         Some(pack) => pack.run_name.as_str(),
         None => manifest_dir
