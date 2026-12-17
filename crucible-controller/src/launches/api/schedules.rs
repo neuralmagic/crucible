@@ -1,18 +1,18 @@
 use crate::dto::dto;
-use crate::response::{
-    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, conflict, invalid_fields, not_found,
-};
+use crate::response::{ApiError, ApiResult, ErrorBody, FieldError, Json, ValidationErrorBody};
 
 use crate::api::state::*;
 
+use crate::launches::api::{Owner, Placement, missing};
 use crate::launches::model::TestCursor;
 use crate::launches::schedules::{FireNow, Schedule, TestFireError};
 
 use crate::clock::stamp;
 use crate::launches::schedules::cron::CronSpec;
 
+use crate::model::Trigger;
 use crate::playbooks::api::admission::{
-    Admissible, AuthorizedLaunch, DraftHead, LaunchPack, LaunchRequest, admit, decide_launch,
+    Admissible, AuthorizedLaunch, DraftHead, LaunchPack, LaunchRequest, admit,
 };
 
 use axum::extract::{Path, State};
@@ -180,6 +180,54 @@ pub(crate) struct ScheduleBody {
     cursor: Option<CursorDto>,
 }
 
+impl ScheduleBody {
+    fn placement(&self) -> Placement<'_> {
+        Placement {
+            dispatch_target: self.dispatch_target.as_deref(),
+            provider: self.provider.as_deref(),
+            model: self.model.as_deref(),
+        }
+    }
+
+    fn standing<'a>(
+        &self,
+        authorized: &'a AuthorizedLaunch<LaunchPack>,
+        saver: &'a crate::playbooks::api::saver::Saver,
+    ) -> crate::launches::standing::NewStanding<'a> {
+        crate::launches::api::new_standing(authorized, saver, self.enabled, self.advance_dedupe)
+    }
+}
+
+async fn recurring_policy_read(state: &ApiState) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    match state.config.as_ref() {
+        Some(store) => Some(store.recurring_policy_read().await),
+        None => None,
+    }
+}
+
+fn draft_heads_allowed(state: &ApiState) -> bool {
+    state
+        .config
+        .as_ref()
+        .is_some_and(|store| store.effective().allow_draft_head_schedules)
+}
+
+async fn authorize_image(
+    state: &ApiState,
+    authorized: &AuthorizedLaunch<LaunchPack>,
+    saver: &crate::playbooks::api::saver::Saver,
+) -> ApiResult<()> {
+    let target = authorized.pack.target();
+    crate::playbooks::api::registry::authorize_image(
+        state,
+        target.agent(),
+        saver.provider.as_deref(),
+        target.repo(),
+    )
+    .await?;
+    Ok(())
+}
+
 fn utc() -> String {
     "UTC".to_string()
 }
@@ -218,20 +266,17 @@ pub struct SchedulePreviewDto {
 
 /// Validate a schedule body: the cron half here, the launch half through the same [`admit`] the
 /// form POST and the one-shots use.
-#[allow(clippy::result_large_err)]
 async fn authorize_schedule(
     state: &ApiState,
     caller: &crate::authz::Caller,
     body: &ScheduleBody,
-) -> Result<
-    (
-        AuthorizedLaunch<LaunchPack>,
-        CronSpec,
-        Option<crate::launches::model::CursorSpec>,
-    ),
-    Response,
-> {
-    let spec = CronSpec::parse(&body.cron_expr, &body.tz).map_err(|e| invalid_fields(vec![e]))?;
+) -> ApiResult<(
+    AuthorizedLaunch<LaunchPack>,
+    CronSpec,
+    Option<crate::launches::model::CursorSpec>,
+)> {
+    let spec = CronSpec::parse(&body.cron_expr, &body.tz)
+        .map_err(|e| ApiError::invalid_fields(vec![e]))?;
     let cursor = body
         .cursor
         .as_ref()
@@ -244,7 +289,7 @@ async fn authorize_schedule(
         })
         .transpose()
         .map_err(|(field, message)| {
-            invalid_fields(vec![crate::response::FieldError {
+            ApiError::invalid_fields(vec![FieldError {
                 field: field.to_string(),
                 message,
             }])
@@ -261,7 +306,7 @@ async fn authorize_schedule(
         ),
         "draft_head" => LaunchPack::Draft(draft_head(state, &body.playbook).await?),
         _ => {
-            return Err(invalid_fields(vec![crate::response::FieldError {
+            return Err(ApiError::invalid_fields(vec![FieldError {
                 field: "target_kind".to_string(),
                 message: "must be adopted or draft_head".to_string(),
             }]));
@@ -281,32 +326,28 @@ async fn authorize_schedule(
 }
 
 /// The draft head a `draft_head` schedule of `id` targets, when policy allows one.
-#[allow(clippy::result_large_err)]
-async fn draft_head(state: &ApiState, id: &str) -> Result<DraftHead, Response> {
-    let allowed = state
-        .config
-        .as_ref()
-        .is_some_and(|store| store.effective().allow_draft_head_schedules);
-    if !allowed {
-        return Err(invalid_fields(vec![crate::response::FieldError {
+async fn draft_head(state: &ApiState, id: &str) -> ApiResult<DraftHead> {
+    if !draft_heads_allowed(state) {
+        return Err(ApiError::invalid_fields(vec![FieldError {
             field: "target_kind".to_string(),
             message: "draft-head schedules are disabled by administrator policy".to_string(),
         }]));
     }
-    let draft = match crate::playbooks::drafts::get(state.db.pool(), id).await {
-        Ok(Some(d)) if d.retired_at.is_none() => d,
-        Ok(Some(_)) => return Err(conflict("the draft retired after graduation")),
-        Ok(None) => return Err(not_found(format!("no draft {id:?}"))),
-        Err(e) => return Err(ApiError::from(e).into_response()),
+    let draft = match crate::playbooks::drafts::get(state.db.pool(), id).await? {
+        Some(d) if d.retired_at.is_none() => d,
+        Some(_) => {
+            return Err(ApiError::Conflict(
+                "the draft retired after graduation".to_string(),
+            ));
+        }
+        None => return Err(ApiError::NotFound(format!("no draft {id:?}"))),
     };
-    let latest = match crate::playbooks::drafts::latest(state.db.pool(), id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return Err(not_found(format!("no draft {id:?}"))),
-        Err(e) => return Err(ApiError::from(e).into_response()),
-    };
+    let latest = crate::playbooks::drafts::latest(state.db.pool(), id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("no draft {id:?}")))?;
     let version = latest.version;
     DraftHead::compiled(draft, latest).ok_or_else(|| {
-        invalid_fields(vec![crate::response::FieldError {
+        ApiError::invalid_fields(vec![FieldError {
             field: "playbook".to_string(),
             message: format!("draft version {version} did not compile"),
         }])
@@ -332,120 +373,52 @@ pub(crate) async fn create_schedule(
     groups: crate::identity::auth::Groups,
     caller: crate::authz::Caller,
     Json(body): Json<ScheduleBody>,
-) -> Response {
-    let _policy_operation = match state.config.as_ref() {
-        Some(store) => Some(store.recurring_policy_read().await),
-        None => None,
-    };
-    let (authorized, spec, cursor) = match authorize_schedule(&state, &caller, &body).await {
-        Ok(ok) => ok,
-        Err(refusal) => return refusal,
-    };
+) -> ApiResult<Response> {
+    let _policy_operation = recurring_policy_read(&state).await;
+    let (authorized, spec, cursor) = authorize_schedule(&state, &caller, &body).await?;
     // The target is resolved against the saver, for the same reason the groups are snapshotted: a
     // firing has no session, so this save is the only authorization its dispatch will ever have.
-    let saver = match crate::playbooks::api::saver::resolve_saver(
+    let saver = crate::launches::api::saver(
         &state,
         &caller,
         &groups,
-        crate::playbooks::api::saver::Ownership::Snapshot {
+        Owner::New {
             asked: body.owner.as_deref(),
         },
-        crate::playbooks::api::saver::SaverRequest {
-            agent: authorized.pack.target().agent().cloned(),
-            dispatch_target: body.dispatch_target.as_deref(),
-            provider: body.provider.as_deref(),
-            model: body.model.as_deref(),
-        },
+        &authorized,
+        body.placement(),
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(refusal) => return refusal.into_response(),
-    };
-    if let Err(refusal) = crate::playbooks::api::registry::authorize_image(
-        &state,
-        authorized.pack.target().agent(),
-        saver.provider.as_deref(),
-        authorized.pack.target().repo(),
-    )
-    .await
-    {
-        return refusal;
-    }
-    if let Err(denied) = crate::authz::owner::decide_create(
-        &state,
-        &caller,
-        crate::authz::action::ResourceType::StandingLaunch,
-        &crate::authz::model::Principal::stored(saver.owner_principal.as_deref()),
-    )
-    .await
-    {
-        return denied.into_response();
-    }
-    if let Err(denied) = decide_launch(&state, &caller, authorized.pack.target()).await {
-        return denied;
-    }
-    let actor = saver.actor.as_deref();
+    .await?;
+    authorize_image(&state, &authorized, &saver).await?;
     let stored = state
         .schedules
         .create(
             &crate::launches::schedules::NewSchedule {
-                standing: crate::launches::standing::NewStanding {
-                    playbook: authorized.pack.target().id(),
-                    target: authorized.pack.target().standing(),
-                    eligible_draft_version: authorized.pack.target().draft_version(),
-                    params: &authorized.params,
-                    schema_digest: authorized.pack.target().schema_digest(),
-                    bounds: &authorized.bounds,
-                    advance_dedupe: body.advance_dedupe,
-                    enabled: body.enabled,
-                    created_by: actor,
-                    owner_principal: saver.owner_principal.as_deref(),
-                    owner_groups: Some(&saver.groups),
-                    dispatch_target: Some(&saver.dispatch_target),
-                    agent_provider: saver.provider.as_deref(),
-                    agent_model: saver.model.as_deref(),
-                },
+                standing: body.standing(&authorized, &saver),
                 cursor: cursor.as_ref(),
                 spec: &spec,
             },
             jiff::Timestamp::now(),
         )
-        .await;
-    let stored = match stored {
-        Ok(s) => s,
-        Err(e) => return crate::launches::api::save_failed(e),
-    };
-
-    let audit_key = format!("schedule:{}", stored.id);
-    let audit_reason = format!(
+        .await
+        .map_err(crate::launches::api::save_failed)?;
+    let reason = format!(
         "playbook {} scheduled on {:?} ({}) as {}",
         stored.playbook,
         stored.cron_expr,
         stored.tz,
         stored.adopted_label()
     );
-    if let Err(e) = state
-        .audit_required(
-            crate::event_log::Event::now(
-                &audit_key,
-                "new",
-                if stored.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                Some(&audit_reason),
-                None,
-            )
-            .by(actor),
-        )
-        .await
-    {
-        return ApiError::from(e).into_response();
-    }
-
-    (StatusCode::CREATED, Json(ScheduleDto::from(stored))).into_response()
+    crate::launches::api::audit(
+        &state,
+        Trigger::Schedule,
+        &stored.id,
+        ("new", crate::launches::api::enabled_label(stored.enabled)),
+        &reason,
+        saver.actor.as_deref(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(ScheduleDto::from(stored))).into_response())
 }
 
 /// `GET /api/schedules` — every schedule, enabled and soonest-due first.
@@ -477,11 +450,13 @@ pub(crate) async fn list_schedules(
 pub(crate) async fn get_schedule(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-) -> ApiResult<Response> {
-    match state.schedules.get(&id).await? {
-        Some(row) => Ok(Json(ScheduleDto::from(row)).into_response()),
-        None => Ok(not_found(format!("no schedule {id:?}"))),
-    }
+) -> ApiResult<Json<ScheduleDto>> {
+    let row = state
+        .schedules
+        .get(&id)
+        .await?
+        .ok_or_else(|| missing(Trigger::Schedule, &id))?;
+    Ok(Json(ScheduleDto::from(row)))
 }
 
 /// Replace a schedule: the values, the ceilings, the expression, and whether it is enabled. The
@@ -506,123 +481,59 @@ pub(crate) async fn update_schedule(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     Json(body): Json<ScheduleBody>,
-) -> Response {
-    let _policy_operation = match state.config.as_ref() {
-        Some(store) => Some(store.recurring_policy_read().await),
-        None => None,
-    };
-    if body.target_kind == "draft_head"
-        && body.enabled
-        && !state
-            .config
-            .as_ref()
-            .is_some_and(|store| store.effective().allow_draft_head_schedules)
-        && matches!(
-            state.schedules.get(&id).await,
-            Ok(Some(crate::launches::schedules::Schedule { target_kind, .. })) if target_kind == "draft_head"
-        )
-    {
-        return conflict("cannot enable a draft-head schedule while adopted-only policy is active");
-    }
-    let snapshot = match crate::launches::api::authorize_standing(
+) -> ApiResult<Json<ScheduleDto>> {
+    let _policy_operation = recurring_policy_read(&state).await;
+    let snapshot = crate::launches::api::authorize_standing(
         &state,
         &caller,
+        Trigger::Schedule,
         &id,
         crate::authz::action::Verb::Update,
-        &format!("no schedule {id:?}"),
     )
-    .await
+    .await?;
+    let prior = state.schedules.get(&id).await?;
+    if body.target_kind == "draft_head"
+        && body.enabled
+        && !draft_heads_allowed(&state)
+        && prior
+            .as_ref()
+            .is_some_and(|p| p.target_kind == "draft_head")
     {
-        Ok(snapshot) => snapshot,
-        Err(refusal) => return refusal,
-    };
-    let prior = match state.schedules.get(&id).await {
-        Ok(row) => row,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let (authorized, spec, cursor) = match authorize_schedule(&state, &caller, &body).await {
-        Ok(ok) => ok,
-        Err(refusal) => return refusal,
-    };
+        return Err(ApiError::Conflict(
+            "cannot enable a draft-head schedule while adopted-only policy is active".to_string(),
+        ));
+    }
+    let (authorized, spec, cursor) = authorize_schedule(&state, &caller, &body).await?;
     // The target is resolved against the saver, for the same reason the groups are snapshotted: a
     // firing has no session, so this save is the only authorization its dispatch will ever have.
-    let saver = match crate::playbooks::api::saver::resolve_saver(
+    let saver = crate::launches::api::saver(
         &state,
         &caller,
         &groups,
-        crate::playbooks::api::saver::Ownership::Keep {
-            principal: snapshot.principal.as_deref(),
-            groups: snapshot.groups.as_ref(),
+        Owner::Kept {
+            snapshot: &snapshot,
+            prior: prior.as_ref().map(Schedule::terms),
         },
-        crate::playbooks::api::saver::SaverRequest {
-            agent: authorized.pack.target().agent().cloned(),
-            dispatch_target: body.dispatch_target.as_deref(),
-            provider: body.provider.as_deref(),
-            model: body.model.as_deref(),
-        },
+        &authorized,
+        body.placement(),
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(refusal) => return refusal.into_response(),
-    };
-    if let Err(refusal) = crate::playbooks::api::registry::authorize_image(
-        &state,
-        authorized.pack.target().agent(),
-        saver.provider.as_deref(),
-        authorized.pack.target().repo(),
-    )
-    .await
-    {
-        return refusal;
-    }
-    let firing_changed = prior.as_ref().is_none_or(|p| {
-        p.playbook != authorized.pack.target().id()
-            || p.params != authorized.params
-            || p.dispatch_target.as_deref() != Some(saver.dispatch_target.as_str())
-            || p.agent_provider != saver.provider
-            || p.agent_model != saver.model
-    });
-    if firing_changed
-        && let Err(denied) = decide_launch(&state, &caller, authorized.pack.target()).await
-    {
-        return denied;
-    }
-    let actor = saver.actor.as_deref();
+    .await?;
+    authorize_image(&state, &authorized, &saver).await?;
     let stored = state
         .schedules
         .update(
             &id,
             &crate::launches::schedules::NewSchedule {
-                standing: crate::launches::standing::NewStanding {
-                    playbook: authorized.pack.target().id(),
-                    target: authorized.pack.target().standing(),
-                    eligible_draft_version: authorized.pack.target().draft_version(),
-                    params: &authorized.params,
-                    schema_digest: authorized.pack.target().schema_digest(),
-                    bounds: &authorized.bounds,
-                    advance_dedupe: body.advance_dedupe,
-                    enabled: body.enabled,
-                    created_by: actor,
-                    owner_principal: saver.owner_principal.as_deref(),
-                    owner_groups: Some(&saver.groups),
-                    dispatch_target: Some(&saver.dispatch_target),
-                    agent_provider: saver.provider.as_deref(),
-                    agent_model: saver.model.as_deref(),
-                },
+                standing: body.standing(&authorized, &saver),
                 cursor: cursor.as_ref(),
                 spec: &spec,
             },
             jiff::Timestamp::now(),
         )
-        .await;
-    let stored = match stored {
-        Ok(Some(s)) => s,
-        Ok(None) => return not_found(format!("no schedule {id:?}")),
-        Err(e) => return crate::launches::api::save_failed(e),
-    };
-    let audit_key = format!("schedule:{id}");
-    let audit_reason = format!(
+        .await
+        .map_err(crate::launches::api::save_failed)?
+        .ok_or_else(|| missing(Trigger::Schedule, &id))?;
+    let reason = format!(
         "playbook {} rescheduled on {:?} ({}) from {} to {}",
         stored.playbook,
         stored.cron_expr,
@@ -632,27 +543,19 @@ pub(crate) async fn update_schedule(
             .map_or_else(|| "draft head".to_string(), Schedule::adopted_label),
         stored.adopted_label()
     );
-    if let Err(e) = state
-        .audit_required(
-            crate::event_log::Event::now(
-                &audit_key,
-                "edited",
-                if stored.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                Some(&audit_reason),
-                None,
-            )
-            .by(actor),
-        )
-        .await
-    {
-        return ApiError::from(e).into_response();
-    }
-
-    Json(ScheduleDto::from(stored)).into_response()
+    crate::launches::api::audit(
+        &state,
+        Trigger::Schedule,
+        &id,
+        (
+            "edited",
+            crate::launches::api::enabled_label(stored.enabled),
+        ),
+        &reason,
+        saver.actor.as_deref(),
+    )
+    .await?;
+    Ok(Json(ScheduleDto::from(stored)))
 }
 
 /// Delete a schedule so it stops firing. The launches it already fired are ordinary runs and stay.
@@ -671,37 +574,8 @@ pub(crate) async fn delete_schedule(
     identity: crate::identity::session::Identity,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
-) -> Response {
-    if let Err(refusal) = crate::launches::api::authorize_standing(
-        &state,
-        &caller,
-        &id,
-        crate::authz::action::Verb::Delete,
-        &format!("no schedule {id:?}"),
-    )
-    .await
-    {
-        return refusal;
-    }
-    match state.schedules.delete(&id).await {
-        Ok(true) => {}
-        Ok(false) => return not_found(format!("no schedule {id:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
-    }
-    state
-        .audit(
-            crate::event_log::Event::now(
-                &format!("schedule:{id}"),
-                "enabled",
-                "deleted",
-                Some("schedule deleted"),
-                None,
-            )
-            .by(identity.as_deref()),
-            "delete_schedule",
-        )
-        .await;
-    StatusCode::NO_CONTENT.into_response()
+) -> ApiResult<StatusCode> {
+    crate::launches::api::delete(&state, &caller, &identity, Trigger::Schedule, &id).await
 }
 
 /// Fire a schedule now instead of at its next window. The schedule is made due and the launch
@@ -722,44 +596,43 @@ pub(crate) async fn fire_schedule(
     identity: crate::identity::session::Identity,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
-) -> Response {
-    let missing = format!("no schedule {id:?}");
-    if let Err(refusal) = crate::launches::api::authorize_standing(
+) -> ApiResult<Response> {
+    crate::launches::api::authorize_standing(
         &state,
         &caller,
+        Trigger::Schedule,
         &id,
         crate::authz::action::Verb::Launch,
-        &missing,
     )
-    .await
+    .await?;
+    match state
+        .schedules
+        .fire_now(&id, jiff::Timestamp::now())
+        .await?
     {
-        return refusal;
-    }
-    match state.schedules.fire_now(&id, jiff::Timestamp::now()).await {
-        Ok(FireNow::Due) => {}
-        Ok(FireNow::Missing) => return not_found(missing),
-        Ok(FireNow::Disabled) => {
-            return conflict(format!(
+        FireNow::Due => {}
+        FireNow::Missing => return Err(missing(Trigger::Schedule, &id)),
+        FireNow::Disabled => {
+            return Err(ApiError::Conflict(format!(
                 "schedule {id:?} is disabled; enable it to fire it, or test-fire it"
-            ));
+            )));
         }
-        Ok(FireNow::InFlight(key)) => {
-            return conflict(format!(
+        FireNow::InFlight(key) => {
+            return Err(ApiError::Conflict(format!(
                 "schedule {id:?} still has launch {key} in flight, which may advance its cursor; \
                  fire it once that finishes, or test-fire it"
-            ));
+            )));
         }
-        Err(e) => return ApiError::from(e).into_response(),
     }
-    let schedule = match state.schedules.get(&id).await {
-        Ok(Some(schedule)) => schedule,
-        Ok(None) => return not_found(missing),
-        Err(e) => return ApiError::from(e).into_response(),
-    };
+    let schedule = state
+        .schedules
+        .get(&id)
+        .await?
+        .ok_or_else(|| missing(Trigger::Schedule, &id))?;
     state
         .audit(
             crate::event_log::Event::now(
-                &format!("schedule:{id}"),
+                &Trigger::Schedule.event_key(&id),
                 "waiting",
                 "due",
                 Some("fired now, ahead of its window"),
@@ -770,7 +643,7 @@ pub(crate) async fn fire_schedule(
         )
         .await;
     state.reconcile_now.notify_one();
-    (StatusCode::ACCEPTED, Json(ScheduleDto::from(schedule))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(ScheduleDto::from(schedule))).into_response())
 }
 
 /// A test firing's request.
@@ -812,38 +685,28 @@ pub(crate) async fn test_fire_schedule(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     Json(body): Json<TestFireBody>,
-) -> Response {
-    let _policy_operation = match state.config.as_ref() {
-        Some(store) => Some(store.recurring_policy_read().await),
-        None => None,
-    };
-    let missing = format!("no schedule {id:?}");
-    if let Err(refusal) = crate::launches::api::authorize_standing(
+) -> ApiResult<Response> {
+    let _policy_operation = recurring_policy_read(&state).await;
+    crate::launches::api::authorize_standing(
         &state,
         &caller,
+        Trigger::Schedule,
         &id,
         crate::authz::action::Verb::Launch,
-        &missing,
     )
-    .await
-    {
-        return refusal;
-    }
-    let schedule = match state.schedules.get(&id).await {
-        Ok(Some(schedule)) => schedule,
-        Ok(None) => return not_found(missing),
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    if schedule.target_kind == "draft_head"
-        && !state
-            .config
-            .as_ref()
-            .is_some_and(|store| store.effective().allow_draft_head_schedules)
-    {
-        return conflict("draft-head schedules are disabled by administrator policy");
+    .await?;
+    let schedule = state
+        .schedules
+        .get(&id)
+        .await?
+        .ok_or_else(|| missing(Trigger::Schedule, &id))?;
+    if schedule.target_kind == "draft_head" && !draft_heads_allowed(&state) {
+        return Err(ApiError::Conflict(
+            "draft-head schedules are disabled by administrator policy".to_string(),
+        ));
     }
     let refused = |message: String| {
-        invalid_fields(vec![crate::response::FieldError {
+        ApiError::invalid_fields(vec![FieldError {
             field: "cursor".to_string(),
             message,
         }])
@@ -860,22 +723,22 @@ pub(crate) async fn test_fire_schedule(
         .await;
     let key = match fired {
         Ok(key) => key,
-        Err(TestFireError::Missing(_)) => return not_found(missing),
+        Err(TestFireError::Missing(_)) => return Err(missing(Trigger::Schedule, &id)),
         Err(e @ (TestFireError::NoCursor(_) | TestFireError::TooLarge { .. })) => {
-            return refused(e.to_string());
+            return Err(refused(e.to_string()));
         }
         Err(TestFireError::Refused(e)) => {
-            return match e.cause {
+            return Err(match e.cause {
                 crate::launches::standing::FailureCause::Overlay => refused(e.message),
-                crate::launches::standing::FailureCause::Firing => conflict(e.message),
-            };
+                crate::launches::standing::FailureCause::Firing => ApiError::Conflict(e.message),
+            });
         }
-        Err(TestFireError::Store(e)) => return ApiError::from(e).into_response(),
+        Err(TestFireError::Store(e)) => return Err(e.into()),
     };
     state
         .queue
         .enqueue_urgent(crate::daemon::queue::IssueKey(key.clone()));
-    (
+    Ok((
         StatusCode::CREATED,
         Json(TestFireAck {
             key,
@@ -883,7 +746,7 @@ pub(crate) async fn test_fire_schedule(
             cursor: body.cursor,
         }),
     )
-        .into_response()
+        .into_response())
 }
 
 /// What an expression fires at next, computed server-side. The launch form's schedule toggle
@@ -898,21 +761,20 @@ pub(crate) async fn test_fire_schedule(
         (status = 422, description = "The expression or the zone was refused", body = ValidationErrorBody)
     )
 )]
-pub(crate) async fn preview_schedule(Json(body): Json<SchedulePreviewBody>) -> Response {
-    let spec = match CronSpec::parse(&body.cron_expr, &body.tz) {
-        Ok(spec) => spec,
-        Err(field) => return invalid_fields(vec![field]),
-    };
+pub(crate) async fn preview_schedule(
+    Json(body): Json<SchedulePreviewBody>,
+) -> ApiResult<Json<SchedulePreviewDto>> {
+    let spec = CronSpec::parse(&body.cron_expr, &body.tz)
+        .map_err(|field| ApiError::invalid_fields(vec![field]))?;
     let count = body.count.unwrap_or(PREVIEW_DEFAULT).min(PREVIEW_MAX);
     let firings = spec
         .next_firings(jiff::Timestamp::now(), count)
         .into_iter()
         .map(stamp)
         .collect();
-    Json(SchedulePreviewDto {
+    Ok(Json(SchedulePreviewDto {
         cron_expr: spec.expr().to_string(),
         tz: spec.tz_name().to_string(),
         firings,
-    })
-    .into_response()
+    }))
 }

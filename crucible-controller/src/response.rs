@@ -225,17 +225,6 @@ pub(crate) fn invalid_fields(fields: Vec<FieldError>) -> Response {
     ApiError::invalid_fields(fields).into_response()
 }
 
-/// A 422 with its own headline. The field list carries the detail either way; the headline names
-/// which of the two refusals this is, since a deployment that cannot dispatch a backend has
-/// nothing to do with the parameters the launcher supplied.
-pub(crate) fn refused(error: &str, fields: Vec<FieldError>) -> Response {
-    ApiError::Invalid {
-        error: error.to_string(),
-        fields,
-    }
-    .into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use axum::http::{StatusCode, header};

@@ -9464,6 +9464,73 @@ async fn a_watch_round_trips_through_its_crud_surface(pool: PgPool) -> Result<()
     Ok(())
 }
 
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_standing_route_never_reaches_another_kinds_row(pool: PgPool) -> Result<()> {
+    let (db, dir) = db_with(pool);
+    let app = app_with_admins_and_jira(
+        db.clone(),
+        vec!["wren".to_string()],
+        Some(jira_at("http://127.0.0.1:1")),
+    );
+    register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
+    let (status, watch) = send_json(
+        &app,
+        HttpRequest::post("/api/watches"),
+        watch_body("project = ACME"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{watch}");
+    let watch_id = watch["id"].as_str().expect("id").to_string();
+    let (status, schedule) = send_json(
+        &app,
+        HttpRequest::post("/api/schedules"),
+        schedule_body("0 6 * * *", "UTC"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{schedule}");
+    let schedule_id = schedule["id"].as_str().expect("id").to_string();
+
+    let (status, body) = send_json(
+        &app,
+        HttpRequest::put(format!("/api/schedules/{watch_id}")),
+        schedule_body("0 0 * * *", "UTC"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = send_json(
+        &app,
+        HttpRequest::post(format!("/api/watches/{schedule_id}/enabled")),
+        serde_json::json!({"enabled": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    for path in [
+        format!("/api/schedules/{watch_id}"),
+        format!("/api/watches/{schedule_id}"),
+        format!("/api/webhooks/{schedule_id}"),
+        format!("/api/one-shots/{watch_id}"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                HttpRequest::delete(&path)
+                    .header("x-auth-request-user", "wren")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "DELETE {path}");
+    }
+
+    let (status, kept) = get_json_value(&app, &format!("/api/watches/{watch_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept, watch, "the watch is untouched");
+    let (status, kept) = get_json_value(&app, &format!("/api/schedules/{schedule_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["enabled"], true);
+    assert_eq!(kept["cron_expr"], "0 6 * * *");
+    Ok(())
+}
+
 /// A watch is validated like an immediate launch plus its trigger: an unconfigured tracker, a
 /// query the tracker refuses, a key param the pack does not declare, a key param also fixed in
 /// params, and a bad bound all come back addressed to their field.

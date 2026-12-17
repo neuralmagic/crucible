@@ -179,16 +179,15 @@ async fn plan(
 }
 
 /// The blueprint `id`, decided for `verb`. A playbook that is not a blueprint is not found.
-#[allow(clippy::result_large_err)]
 async fn readable_blueprint(
     state: &ApiState,
     caller: &crate::authz::Caller,
     id: &str,
     verb: Verb,
-) -> Result<PlaybookRow, Response> {
+) -> ApiResult<PlaybookRow> {
     let row = crate::playbooks::api::registry::readable_playbook(state, caller, id, verb).await?;
     if !row.blueprint {
-        return Err(not_found(format!("no blueprint {id:?}")));
+        return Err(ApiError::NotFound(format!("no blueprint {id:?}")));
     }
     Ok(row)
 }
@@ -219,17 +218,9 @@ pub(crate) async fn mark_blueprint(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let mut row = match crate::playbooks::api::registry::readable_playbook(
-        &state,
-        &caller,
-        &id,
-        Verb::Update,
-    )
-    .await
-    {
-        Ok(row) => row,
-        Err(refused) => return Ok(refused),
-    };
+    let mut row =
+        crate::playbooks::api::registry::readable_playbook(&state, &caller, &id, Verb::Update)
+            .await?;
     let mut named = Vec::new();
     let mut unnamed = 0;
     for (binding, secret) in
@@ -298,17 +289,9 @@ pub(crate) async fn unmark_blueprint(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let mut row = match crate::playbooks::api::registry::readable_playbook(
-        &state,
-        &caller,
-        &id,
-        Verb::Update,
-    )
-    .await
-    {
-        Ok(row) => row,
-        Err(refused) => return Ok(refused),
-    };
+    let mut row =
+        crate::playbooks::api::registry::readable_playbook(&state, &caller, &id, Verb::Update)
+            .await?;
     crate::playbooks::registry::set_blueprint(state.db.pool(), &id, false).await?;
     row.blueprint = false;
     row.public = false;
@@ -477,10 +460,7 @@ pub(crate) async fn use_blueprint(
     if let Some(msg) = require_non_empty(&[("id", &body.id)]) {
         return Ok(unprocessable(msg));
     }
-    let blueprint = match readable_blueprint(&state, &caller, &id, Verb::Read).await {
-        Ok(row) => row,
-        Err(refused) => return Ok(refused),
-    };
+    let blueprint = readable_blueprint(&state, &caller, &id, Verb::Read).await?;
     if let Some(expected) = body.expected_rev.as_deref()
         && expected != blueprint.rev
     {

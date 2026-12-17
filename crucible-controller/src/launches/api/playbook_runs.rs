@@ -1,7 +1,5 @@
 use crate::dto::dto;
-use crate::response::{
-    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, invalid_fields, not_found,
-};
+use crate::response::{ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, not_found};
 
 use crate::api::state::*;
 
@@ -11,7 +9,11 @@ use crate::launches::one_shots::{CancelOutcome, NewOneShot, OneShot};
 
 use crate::model::{LaunchOrigin, Status};
 
-use crate::playbooks::api::admission::{Admissible, LaunchRequest, admit, decide_launch};
+use crate::launches::api::{Owner, Placement, missing};
+
+use crate::model::Trigger;
+
+use crate::playbooks::api::admission::{LaunchRequest, admit};
 
 use crate::wire_enum::parse_opt;
 
@@ -584,34 +586,27 @@ pub(crate) async fn create_one_shot(
     groups: crate::identity::auth::Groups,
     caller: crate::authz::Caller,
     Json(body): Json<CreateOneShotBody>,
-) -> Response {
-    let fire_at = match crate::launches::one_shots::normalize_fire_at(&body.fire_at) {
-        Ok(t) => t,
-        Err(message) => {
-            return invalid_fields(vec![crate::response::FieldError {
-                field: "fire_at".to_string(),
-                message,
-            }]);
-        }
-    };
-    if fire_at <= crate::clock::now_rfc3339() {
-        return invalid_fields(vec![crate::response::FieldError {
+) -> ApiResult<Response> {
+    let refuse = |message: String| {
+        ApiError::invalid_fields(vec![crate::response::FieldError {
             field: "fire_at".to_string(),
-            message: format!("fire_at {fire_at} is in the past; launch it now instead"),
-        }]);
+            message,
+        }])
+    };
+    let fire_at = crate::launches::one_shots::normalize_fire_at(&body.fire_at).map_err(refuse)?;
+    if fire_at <= crate::clock::now_rfc3339() {
+        return Err(refuse(format!(
+            "fire_at {fire_at} is in the past; launch it now instead"
+        )));
     }
-    let pack = match crate::playbooks::api::registry::readable_playbook(
+    let pack = crate::playbooks::api::registry::readable_playbook(
         &state,
         &caller,
         &body.playbook,
         crate::authz::action::Verb::Read,
     )
-    .await
-    {
-        Ok(pack) => pack,
-        Err(refusal) => return refusal,
-    };
-    let authorized = match admit(
+    .await?;
+    let authorized = admit(
         &state,
         pack,
         LaunchRequest {
@@ -620,89 +615,45 @@ pub(crate) async fn create_one_shot(
             schema_digest: body.schema_digest.as_deref(),
         },
     )
-    .await
-    {
-        Ok(a) => a,
-        Err(refusal) => return refusal,
-    };
-
-    let dedupe_schedule = match crate::playbooks::api::registry::dedupe_target(
+    .await?;
+    let dedupe_schedule = crate::playbooks::api::registry::dedupe_target(
         &state,
         &authorized.pack.id,
         body.dedupe_schedule.as_deref(),
     )
-    .await
-    {
-        Ok(target) => target,
-        Err(refusal) => return refusal,
-    };
-
+    .await?;
     // A one-shot fires with no session, so this save owns it to the saver and snapshots their
     // groups, exactly as a schedule save does.
-    let saver = match crate::playbooks::api::saver::resolve_saver(
+    let saver = crate::launches::api::saver(
         &state,
         &caller,
         &groups,
-        crate::playbooks::api::saver::Ownership::Snapshot {
+        Owner::New {
             asked: body.owner.as_deref(),
         },
-        crate::playbooks::api::saver::SaverRequest {
-            agent: authorized.pack.agent.clone(),
+        &authorized,
+        Placement {
             dispatch_target: body.dispatch_target.as_deref(),
             provider: body.provider.as_deref(),
             model: body.model.as_deref(),
         },
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(refusal) => return refusal.into_response(),
-    };
-    if let Err(denied) = crate::authz::owner::decide_create(
-        &state,
-        &caller,
-        crate::authz::action::ResourceType::StandingLaunch,
-        &crate::authz::model::Principal::stored(saver.owner_principal.as_deref()),
-    )
-    .await
-    {
-        return denied.into_response();
-    }
-    if let Err(denied) = decide_launch(&state, &caller, authorized.pack.target()).await {
-        return denied;
-    }
-    let actor = saver.actor.as_deref();
+    .await?;
     let stored = crate::launches::one_shots::create(
         state.db.pool(),
         &NewOneShot {
-            standing: crate::launches::standing::NewStanding {
-                playbook: &authorized.pack.id,
-                target: crate::launches::standing::StandingTarget::Adopted(
-                    authorized.pack.revision(),
-                ),
-                eligible_draft_version: None,
-                params: &authorized.params,
-                schema_digest: &authorized.pack.schema_digest,
-                bounds: &authorized.bounds,
-                advance_dedupe: body.advance_dedupe,
-                enabled: true,
-                created_by: actor,
-                owner_principal: saver.owner_principal.as_deref(),
-                owner_groups: Some(&saver.groups),
-                dispatch_target: Some(&saver.dispatch_target),
-                agent_provider: saver.provider.as_deref(),
-                agent_model: saver.model.as_deref(),
-            },
+            standing: crate::launches::api::new_standing(
+                &authorized,
+                &saver,
+                true,
+                body.advance_dedupe,
+            ),
             dedupe_schedule: dedupe_schedule.as_deref(),
             fire_at: &fire_at,
         },
     )
-    .await;
-    let stored = match stored {
-        Ok(s) => s,
-        Err(e) => return crate::launches::api::save_failed(e),
-    };
-
+    .await
+    .map_err(crate::launches::api::save_failed)?;
     state
         .audit(
             crate::event_log::Event::now(
@@ -712,12 +663,11 @@ pub(crate) async fn create_one_shot(
                 Some(&format!("one-shot {} deferred to {fire_at}", stored.id)),
                 None,
             )
-            .by(actor),
+            .by(saver.actor.as_deref()),
             "create_one_shot",
         )
         .await;
-
-    (StatusCode::CREATED, Json(OneShotDto::from(stored))).into_response()
+    Ok((StatusCode::CREATED, Json(OneShotDto::from(stored))).into_response())
 }
 
 /// `GET /api/one-shots` — pending one-shots first (soonest due first), then the fired and canceled
@@ -776,39 +726,28 @@ pub(crate) async fn cancel_one_shot(
     identity: crate::identity::session::Identity,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
-) -> Response {
-    if let Err(refusal) = crate::launches::api::authorize_standing(
+) -> ApiResult<Json<OneShotDto>> {
+    crate::launches::api::authorize_standing(
         &state,
         &caller,
+        Trigger::Deferred,
         &id,
         crate::authz::action::Verb::Delete,
-        &format!("no one-shot {id:?}"),
     )
-    .await
-    {
-        return refusal;
-    }
-    match crate::launches::one_shots::cancel(state.db.pool(), &id).await {
-        Ok(CancelOutcome::Canceled) => {}
-        Ok(CancelOutcome::NotPending(status)) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(ErrorBody::new(format!(
-                    "one-shot {id} is {}, not pending",
-                    status.as_str()
-                ))),
-            )
-                .into_response();
+    .await?;
+    match crate::launches::one_shots::cancel(state.db.pool(), &id).await? {
+        CancelOutcome::Canceled => {}
+        CancelOutcome::NotPending(status) => {
+            return Err(ApiError::Conflict(format!(
+                "one-shot {id} is {}, not pending",
+                status.as_str()
+            )));
         }
-        Ok(CancelOutcome::Unknown) => return not_found(format!("no one-shot {id:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
+        CancelOutcome::Unknown => return Err(missing(Trigger::Deferred, &id)),
     }
-    let canceled = match crate::launches::one_shots::get(state.db.pool(), &id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => return not_found(format!("no one-shot {id:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-
+    let canceled = crate::launches::one_shots::get(state.db.pool(), &id)
+        .await?
+        .ok_or_else(|| missing(Trigger::Deferred, &id))?;
     state
         .audit(
             crate::event_log::Event::now(
@@ -822,8 +761,7 @@ pub(crate) async fn cancel_one_shot(
             "cancel_one_shot",
         )
         .await;
-
-    Json(OneShotDto::from(canceled)).into_response()
+    Ok(Json(OneShotDto::from(canceled)))
 }
 
 #[cfg(test)]

@@ -80,17 +80,13 @@ async fn save(
 ) -> ApiResult<Response> {
     let (id, owner, query, kind) = match target {
         Target::Registered(id) => {
-            let row = match crate::playbooks::api::registry::readable_playbook(
+            let row = crate::playbooks::api::registry::readable_playbook(
                 state,
                 caller,
                 &id,
                 Verb::Update,
             )
-            .await
-            {
-                Ok(row) => row,
-                Err(refused) => return Ok(refused),
-            };
+            .await?;
             (
                 id,
                 row.owner,

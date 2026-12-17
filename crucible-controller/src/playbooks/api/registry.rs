@@ -6,8 +6,7 @@ use crate::playbooks::api::admission::{
 };
 use crate::playbooks::registry::{PlaybookRow, PlaybookSource, RegisterError, RegisterPlaybook};
 use crate::response::{
-    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, invalid_fields, not_found, refused,
-    unprocessable,
+    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, not_found, unprocessable,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -215,25 +214,21 @@ impl PackDispatchDto {
 }
 
 /// The image catalog a request's dispatch notices are computed against.
-#[allow(clippy::result_large_err)]
 pub(crate) async fn catalog(
     state: &ApiState,
-) -> Result<Vec<crate::images::model::CatalogImage>, Response> {
-    crate::images::store::list_images(state.db.pool())
-        .await
-        .map_err(|e| ApiError::from(e).into_response())
+) -> ApiResult<Vec<crate::images::model::CatalogImage>> {
+    Ok(crate::images::store::list_images(state.db.pool()).await?)
 }
 
 /// The capability preflight of a launch: the harness it resolves (its provider pin, else the
 /// scope's dispatch default) against the pack's image, over the catalog. `Err` is the 422 to
 /// answer with; `Ok` carries the warnings a launch proceeds under.
-#[allow(clippy::result_large_err)]
 pub(crate) async fn authorize_image(
     state: &ApiState,
     agent: Option<&crate::playbooks::dispatch::PackAgent>,
     provider: Option<&str>,
     domain: Option<&str>,
-) -> Result<crate::playbooks::preflight::ImagePreflight, Response> {
+) -> ApiResult<crate::playbooks::preflight::ImagePreflight> {
     let Some(agent) = agent else {
         return Ok(Default::default());
     };
@@ -241,15 +236,15 @@ pub(crate) async fn authorize_image(
         async {
             crate::playbooks::preflight::resolve_harness(state.db.pool(), provider, domain)
                 .await
-                .map_err(|e| ApiError::from(e).into_response())
+                .map_err(ApiError::from)
         },
         catalog(state),
     )?;
     let verdict = crate::playbooks::preflight::preflight_pack(agent, resolved.as_ref(), &catalog);
     if verdict.refused() {
-        return Err(refused(
-            refusal_headline(&verdict.refusals),
-            verdict
+        return Err(ApiError::Invalid {
+            error: refusal_headline(&verdict.refusals).to_string(),
+            fields: verdict
                 .refusals
                 .into_iter()
                 .map(|r| crate::response::FieldError {
@@ -257,7 +252,7 @@ pub(crate) async fn authorize_image(
                     message: r.message,
                 })
                 .collect(),
-        ));
+        });
     }
     Ok(verdict.image)
 }
@@ -477,22 +472,16 @@ pub(crate) async fn register_playbook(
 
 /// The registered playbook `id` names, decided for `verb` against its owner; a caller who may not
 /// read it is told it does not exist.
-#[allow(clippy::result_large_err)]
 pub(crate) async fn readable_playbook(
     state: &ApiState,
     caller: &crate::authz::Caller,
     id: &str,
     verb: crate::authz::action::Verb,
-) -> Result<crate::playbooks::registry::PlaybookRow, Response> {
-    let Some(row) = crate::playbooks::registry::get(state.db.pool(), id)
-        .await
-        .map_err(|e| ApiError::from(e).into_response())?
-    else {
-        return Err(not_found(format!("no playbook {id:?}")));
+) -> ApiResult<crate::playbooks::registry::PlaybookRow> {
+    let Some(row) = crate::playbooks::registry::get(state.db.pool(), id).await? else {
+        return Err(ApiError::NotFound(format!("no playbook {id:?}")));
     };
-    crate::authz::owner::decide_on(state, caller, &row.resource(), verb)
-        .await
-        .map_err(IntoResponse::into_response)?;
+    crate::authz::owner::decide_on(state, caller, &row.resource(), verb).await?;
     Ok(row)
 }
 
@@ -540,11 +529,7 @@ pub(crate) async fn get_playbook(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let row = match readable_playbook(&state, &caller, &id, crate::authz::action::Verb::Read).await
-    {
-        Ok(row) => row,
-        Err(refused) => return Ok(refused),
-    };
+    let row = readable_playbook(&state, &caller, &id, crate::authz::action::Verb::Read).await?;
     let (files, actions, catalog) = tokio::try_join!(
         crate::playbooks::registry::files(state.db.pool(), &id),
         crate::authz::owner::actions_on(&state, &caller, row.resource()),
@@ -576,11 +561,7 @@ pub(crate) async fn get_playbook_schema(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    if let Err(refused) =
-        readable_playbook(&state, &caller, &id, crate::authz::action::Verb::Read).await
-    {
-        return Ok(refused);
-    }
+    readable_playbook(&state, &caller, &id, crate::authz::action::Verb::Read).await?;
     match crate::playbooks::registry::schema(state.db.pool(), &id).await? {
         Some(schema) => {
             let (served, _) =
@@ -683,14 +664,10 @@ pub(crate) async fn launch_playbook(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     Json(body): Json<LaunchPlaybookBody>,
-) -> Response {
-    let pack = match readable_playbook(&state, &caller, &id, crate::authz::action::Verb::Read).await
-    {
-        Ok(pack) => pack,
-        Err(refusal) => return refusal,
-    };
+) -> ApiResult<Response> {
+    let pack = readable_playbook(&state, &caller, &id, crate::authz::action::Verb::Read).await?;
     let uploader = caller.subject_principal().map(|p| p.to_string());
-    let authorized = match crate::playbooks::api::admission::admit_with_files(
+    let authorized = crate::playbooks::api::admission::admit_with_files(
         &state,
         pack,
         LaunchRequest {
@@ -703,21 +680,11 @@ pub(crate) async fn launch_playbook(
             None => crate::launches::param_files::FileValues::None,
         },
     )
-    .await
-    {
-        Ok(a) => a,
-        Err(refusal) => return refusal,
-    };
+    .await?;
     let pack = authorized.pack;
-    if let Err(refused) = decide_launch(&state, &caller, pack.target()).await {
-        return refused;
-    }
-    let dedupe_schedule =
-        match dedupe_target(&state, &pack.id, body.dedupe_schedule.as_deref()).await {
-            Ok(target) => target,
-            Err(refusal) => return refusal,
-        };
-    let saver = match crate::playbooks::api::saver::resolve_saver(
+    decide_launch(&state, &caller, pack.target()).await?;
+    let dedupe_schedule = dedupe_target(&state, &pack.id, body.dedupe_schedule.as_deref()).await?;
+    let saver = crate::playbooks::api::saver::resolve_saver(
         &state,
         &caller,
         &groups,
@@ -729,34 +696,22 @@ pub(crate) async fn launch_playbook(
             model: body.model.as_deref(),
         },
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let image = match authorize_image(
+    .await?;
+    let image = authorize_image(
         &state,
         pack.agent.as_ref(),
         saver.provider.as_deref(),
         pack.source.repo(),
     )
-    .await
-    {
-        Ok(v) => v,
-        Err(refusal) => return refusal,
-    };
-    let rerun = match crate::runs::api::rerun::admit_launch(
+    .await?;
+    let rerun = crate::runs::api::rerun::admit_launch(
         &state,
         &pack.id,
         false,
         body.rerun.as_ref(),
         &authorized.params,
     )
-    .await
-    {
-        Ok(rerun) => rerun,
-        Err(refusal) => return refusal.into_response(),
-    };
+    .await?;
     let actor = saver.actor.as_deref();
     let owner = caller.subject_principal().map(|p| p.to_string());
     let dispatch_target = saver.dispatch_target.clone();
@@ -790,33 +745,24 @@ pub(crate) async fn launch_playbook(
             files: &authorized.files,
         },
     )
-    .await
+    .await?
     {
-        Ok(AdoptPlaybookOutcome::Adopted) => {}
-        Ok(AdoptPlaybookOutcome::UnknownPlaybook) => {
-            return not_found(format!("no playbook {id:?}"));
+        AdoptPlaybookOutcome::Adopted => {}
+        AdoptPlaybookOutcome::UnknownPlaybook => {
+            return Err(ApiError::NotFound(format!("no playbook {id:?}")));
         }
-        Ok(AdoptPlaybookOutcome::SchemaDrifted { current }) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(ErrorBody::new(format!(
-                    "playbook {id} was re-registered while the launch was being authorized \
-                     (schema is now {current}); reload the form"
-                ))),
-            )
-                .into_response();
+        AdoptPlaybookOutcome::SchemaDrifted { current } => {
+            return Err(ApiError::Conflict(format!(
+                "playbook {id} was re-registered while the launch was being authorized \
+                 (schema is now {current}); reload the form"
+            )));
         }
-        Ok(AdoptPlaybookOutcome::Repinned { rev }) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(ErrorBody::new(format!(
-                    "playbook {id} was re-registered at revision {rev} while the launch was being \
-                     authorized; reload the form"
-                ))),
-            )
-                .into_response();
+        AdoptPlaybookOutcome::Repinned { rev } => {
+            return Err(ApiError::Conflict(format!(
+                "playbook {id} was re-registered at revision {rev} while the launch was being \
+                 authorized; reload the form"
+            )));
         }
-        Err(e) => return ApiError::from(e).into_response(),
     }
 
     let bounds = authorized.bounds;
@@ -841,7 +787,7 @@ pub(crate) async fn launch_playbook(
         .await;
     state.queue.enqueue_urgent(IssueKey(key.clone()));
 
-    (
+    Ok((
         StatusCode::CREATED,
         Json(PlaybookLaunchAck {
             key,
@@ -859,35 +805,33 @@ pub(crate) async fn launch_playbook(
             image,
         }),
     )
-        .into_response()
+        .into_response())
 }
 
 /// Resolve the schedule an ad-hoc launch may advance the dedupe state of. A schedule that does not
 /// exist, or that runs a different pack, is a field-level refusal: advancing another playbook's
 /// cursor from this run's result would poison a recurrence nobody asked to touch.
-#[allow(clippy::result_large_err)]
 pub(crate) async fn dedupe_target(
     state: &ApiState,
     playbook: &str,
     schedule: Option<&str>,
-) -> Result<Option<String>, Response> {
+) -> ApiResult<Option<String>> {
     let Some(id) = schedule.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let refuse = |message: String| {
-        invalid_fields(vec![crate::response::FieldError {
+        ApiError::invalid_fields(vec![crate::response::FieldError {
             field: "dedupe_schedule".to_string(),
             message,
         }])
     };
-    match state.schedules.get(id).await {
-        Ok(Some(s)) if s.playbook == playbook => Ok(Some(s.id)),
-        Ok(Some(s)) => Err(refuse(format!(
+    match state.schedules.get(id).await? {
+        Some(s) if s.playbook == playbook => Ok(Some(s.id)),
+        Some(s) => Err(refuse(format!(
             "schedule {id} runs playbook {}, not {playbook}",
             s.playbook
         ))),
-        Ok(None) => Err(refuse(format!("no schedule {id:?}"))),
-        Err(e) => Err(ApiError::from(e).into_response()),
+        None => Err(refuse(format!("no schedule {id:?}"))),
     }
 }
 

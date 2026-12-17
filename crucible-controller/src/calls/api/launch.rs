@@ -130,10 +130,10 @@ impl PlaybookLauncher for ApiState {
         .await
         {
             Ok(authorized) => authorized,
-            Err(response) => return Err(refused_by(response).await),
+            Err(refusal) => return Err(refused_by(refusal).await),
         };
         let target = authorized.pack.target();
-        if let Err(response) = crate::playbooks::api::registry::authorize_image(
+        if let Err(refusal) = crate::playbooks::api::registry::authorize_image(
             state,
             target.agent(),
             None,
@@ -141,7 +141,7 @@ impl PlaybookLauncher for ApiState {
         )
         .await
         {
-            return Err(refused_by(response).await);
+            return Err(refused_by(refusal).await);
         }
 
         let key = format!("playbook:{}:{}", target.id(), uuid::Uuid::now_v7());
@@ -308,7 +308,8 @@ async fn bound_files(
     Ok(found)
 }
 
-async fn refused_by(response: axum::response::Response) -> CallError {
+async fn refused_by(refusal: crate::response::ApiError) -> CallError {
+    let response = axum::response::IntoResponse::into_response(refusal);
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await

@@ -191,8 +191,8 @@ impl Iterator for Firings<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::clock::stamp;
+    use crate::launches::schedules::cron::*;
 
     fn ts(raw: &str) -> Timestamp {
         raw.parse().expect(raw)

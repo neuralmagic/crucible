@@ -1,17 +1,17 @@
 use crate::dto::dto;
-use crate::response::{
-    ApiError, ApiResult, ErrorBody, Json, ValidationErrorBody, invalid_fields, not_found,
-};
+use crate::response::{ApiError, ApiResult, ErrorBody, FieldError, Json, ValidationErrorBody};
 
 use crate::api::state::*;
+
+use crate::launches::api::{Owner, Placement, missing};
 
 use crate::launches::tracker::TrackerKind;
 
 use crate::launches::watches::Watch;
 
-use crate::playbooks::api::admission::{
-    Admissible, AuthorizedLaunch, LaunchRequest, admit_pack, decide_launch,
-};
+use crate::model::Trigger;
+
+use crate::playbooks::api::admission::{Admissible, AuthorizedLaunch, LaunchRequest, admit_pack};
 
 use crate::playbooks::registry::PlaybookRow;
 
@@ -123,6 +123,32 @@ pub(crate) struct WatchBody {
     model: Option<String>,
 }
 
+impl WatchBody {
+    fn placement(&self) -> Placement<'_> {
+        Placement {
+            dispatch_target: self.dispatch_target.as_deref(),
+            provider: self.provider.as_deref(),
+            model: self.model.as_deref(),
+        }
+    }
+
+    fn watch<'a>(
+        &'a self,
+        authorized: &'a AuthorizedLaunch<PlaybookRow>,
+        saver: &'a crate::playbooks::api::saver::Saver,
+        tracker: TrackerKind,
+        since: Option<&'a str>,
+    ) -> crate::launches::watches::NewWatch<'a> {
+        crate::launches::watches::NewWatch {
+            standing: crate::launches::api::new_standing(authorized, saver, self.enabled, false),
+            tracker,
+            query: &self.query,
+            key_param: &self.key_param,
+            since,
+        }
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -160,39 +186,37 @@ pub struct TrackersDto {
 
 const PREVIEW_SAMPLE: usize = 25;
 
-fn field_error(field: &str, message: impl Into<String>) -> crate::response::FieldError {
-    crate::response::FieldError {
+fn field_error(field: &str, message: impl Into<String>) -> FieldError {
+    FieldError {
         field: field.to_string(),
         message: message.into(),
     }
 }
 
 /// Resolve the tracker a body names against what this deployment has credentials for.
-#[allow(clippy::result_large_err)]
 fn tracker_for(
     state: &ApiState,
     name: &str,
-) -> Result<(TrackerKind, crate::launches::jira::JiraTracker), Response> {
+) -> ApiResult<(TrackerKind, crate::launches::jira::JiraTracker)> {
     let kind = TrackerKind::parse(name)
-        .map_err(|e| invalid_fields(vec![field_error("tracker", e.to_string())]))?;
+        .map_err(|e| ApiError::invalid_fields(vec![field_error("tracker", e.to_string())]))?;
     let trackers = state.trackers();
     match trackers.get(kind) {
         Some(tracker) => Ok((kind, tracker.clone())),
-        None => Err(invalid_fields(vec![field_error(
+        None => Err(ApiError::invalid_fields(vec![field_error(
             "tracker",
             format!("this controller has no {name} credentials configured"),
         )])),
     }
 }
 
-#[allow(clippy::result_large_err)]
-fn check_since(since: Option<&str>) -> Result<Option<String>, Response> {
+fn check_since(since: Option<&str>) -> ApiResult<Option<String>> {
     let Some(raw) = since else {
         return Ok(None);
     };
-    let ts: jiff::Timestamp = raw
-        .parse()
-        .map_err(|e| invalid_fields(vec![field_error("since", format!("not RFC 3339: {e}"))]))?;
+    let ts: jiff::Timestamp = raw.parse().map_err(|e| {
+        ApiError::invalid_fields(vec![field_error("since", format!("not RFC 3339: {e}"))])
+    })?;
     Ok(Some(ts.to_string()))
 }
 
@@ -203,7 +227,7 @@ fn check_since(since: Option<&str>) -> Result<Option<String>, Response> {
 fn schema_without_key(
     schema: &serde_json::Value,
     key_param: &str,
-) -> Result<serde_json::Value, crate::response::FieldError> {
+) -> Result<serde_json::Value, FieldError> {
     let declared = schema
         .pointer(&format!("/properties/{key_param}"))
         .and_then(|p| p.get("type"))
@@ -232,19 +256,18 @@ fn schema_without_key(
 
 /// Validate a watch body: the trigger half here, the launch half through the same
 /// [`admit_pack`] the form POST and the schedules use.
-#[allow(clippy::result_large_err)]
 async fn authorize_watch(
     state: &ApiState,
     caller: &crate::authz::Caller,
     body: &WatchBody,
-) -> Result<(AuthorizedLaunch<PlaybookRow>, TrackerKind, Option<String>), Response> {
+) -> ApiResult<(AuthorizedLaunch<PlaybookRow>, TrackerKind, Option<String>)> {
     let (kind, tracker) = tracker_for(state, &body.tracker)?;
     tracker
         .check_query(&body.query)
-        .map_err(|e| invalid_fields(vec![field_error("query", e.to_string())]))?;
+        .map_err(|e| ApiError::invalid_fields(vec![field_error("query", e.to_string())]))?;
     let since = check_since(body.since.as_deref())?;
     if body.params.contains_key(&body.key_param) {
-        return Err(invalid_fields(vec![field_error(
+        return Err(ApiError::invalid_fields(vec![field_error(
             "key_param",
             "is also given a fixed value in params; the sweep overlays it per item",
         )]));
@@ -266,10 +289,10 @@ async fn authorize_watch(
         },
     )
     .await?;
-    let relaxed =
-        schema_without_key(&schema, &body.key_param).map_err(|f| invalid_fields(vec![f]))?;
+    let relaxed = schema_without_key(&schema, &body.key_param)
+        .map_err(|f| ApiError::invalid_fields(vec![f]))?;
     let params = crate::playbooks::registry::validate_params(&relaxed, &body.params)
-        .map_err(invalid_fields)?;
+        .map_err(ApiError::invalid_fields)?;
     Ok((
         AuthorizedLaunch {
             choice_snapshots: serde_json::json!({}),
@@ -302,78 +325,27 @@ pub(crate) async fn create_watch(
     groups: crate::identity::auth::Groups,
     caller: crate::authz::Caller,
     Json(body): Json<WatchBody>,
-) -> Response {
-    let (authorized, kind, since) = match authorize_watch(&state, &caller, &body).await {
-        Ok(ok) => ok,
-        Err(refusal) => return refusal,
-    };
-    let saver = match crate::playbooks::api::saver::resolve_saver(
+) -> ApiResult<Response> {
+    let (authorized, kind, since) = authorize_watch(&state, &caller, &body).await?;
+    let saver = crate::launches::api::saver(
         &state,
         &caller,
         &groups,
-        crate::playbooks::api::saver::Ownership::Snapshot {
+        Owner::New {
             asked: body.owner.as_deref(),
         },
-        crate::playbooks::api::saver::SaverRequest {
-            agent: authorized.pack.agent.clone(),
-            dispatch_target: body.dispatch_target.as_deref(),
-            provider: body.provider.as_deref(),
-            model: body.model.as_deref(),
-        },
+        &authorized,
+        body.placement(),
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(refusal) => return refusal.into_response(),
-    };
-    if let Err(denied) = crate::authz::owner::decide_create(
-        &state,
-        &caller,
-        crate::authz::action::ResourceType::StandingLaunch,
-        &crate::authz::model::Principal::stored(saver.owner_principal.as_deref()),
-    )
-    .await
-    {
-        return denied.into_response();
-    }
-    if let Err(denied) = decide_launch(&state, &caller, authorized.pack.target()).await {
-        return denied;
-    }
-    let actor = saver.actor.as_deref();
+    .await?;
     let stored = crate::launches::watches::create(
         state.db.pool(),
-        &crate::launches::watches::NewWatch {
-            standing: crate::launches::standing::NewStanding {
-                playbook: &authorized.pack.id,
-                target: crate::launches::standing::StandingTarget::Adopted(
-                    authorized.pack.revision(),
-                ),
-                eligible_draft_version: None,
-                params: &authorized.params,
-                schema_digest: &authorized.pack.schema_digest,
-                bounds: &authorized.bounds,
-                advance_dedupe: false,
-                enabled: body.enabled,
-                created_by: actor,
-                owner_principal: saver.owner_principal.as_deref(),
-                owner_groups: Some(&saver.groups),
-                dispatch_target: Some(&saver.dispatch_target),
-                agent_provider: saver.provider.as_deref(),
-                agent_model: saver.model.as_deref(),
-            },
-            tracker: kind,
-            query: &body.query,
-            key_param: &body.key_param,
-            since: since.as_deref(),
-        },
+        &body.watch(&authorized, &saver, kind, since.as_deref()),
         jiff::Timestamp::now(),
     )
-    .await;
-    let stored = match stored {
-        Ok(w) => w,
-        Err(e) => return crate::launches::api::save_failed(e),
-    };
-    let audit_reason = format!(
+    .await
+    .map_err(crate::launches::api::save_failed)?;
+    let reason = format!(
         "playbook {} watching {} {:?} from {} as {}",
         stored.playbook,
         stored.tracker,
@@ -381,26 +353,16 @@ pub(crate) async fn create_watch(
         stored.watermark,
         stored.adopted_label()
     );
-    if let Err(e) = state
-        .audit_required(
-            crate::event_log::Event::now(
-                &crate::model::Trigger::Watch.event_key(&stored.id),
-                "new",
-                if stored.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                Some(&audit_reason),
-                None,
-            )
-            .by(actor),
-        )
-        .await
-    {
-        return ApiError::from(e).into_response();
-    }
-    (StatusCode::CREATED, Json(WatchDto::from(stored))).into_response()
+    crate::launches::api::audit(
+        &state,
+        Trigger::Watch,
+        &stored.id,
+        ("new", crate::launches::api::enabled_label(stored.enabled)),
+        &reason,
+        saver.actor.as_deref(),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(WatchDto::from(stored))).into_response())
 }
 
 /// `GET /api/watches` — every watch, enabled first.
@@ -448,11 +410,11 @@ pub(crate) async fn list_watch_trackers(State(state): State<ApiState>) -> Json<T
 pub(crate) async fn get_watch(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-) -> ApiResult<Response> {
-    match crate::launches::watches::get(state.db.pool(), &id).await? {
-        Some(row) => Ok(Json(WatchDto::from(row)).into_response()),
-        None => Ok(not_found(format!("no watch {id:?}"))),
-    }
+) -> ApiResult<Json<WatchDto>> {
+    let row = crate::launches::watches::get(state.db.pool(), &id)
+        .await?
+        .ok_or_else(|| missing(Trigger::Watch, &id))?;
+    Ok(Json(WatchDto::from(row)))
 }
 
 /// Replace a watch: the values, the ceilings, the query, and whether it is enabled. The failure
@@ -477,95 +439,38 @@ pub(crate) async fn update_watch(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     Json(body): Json<WatchBody>,
-) -> Response {
-    let snapshot = match crate::launches::api::authorize_standing(
+) -> ApiResult<Json<WatchDto>> {
+    let snapshot = crate::launches::api::authorize_standing(
         &state,
         &caller,
+        Trigger::Watch,
         &id,
         crate::authz::action::Verb::Update,
-        &format!("no watch {id:?}"),
     )
-    .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(refusal) => return refusal,
-    };
-    let prior = match crate::launches::watches::get(state.db.pool(), &id).await {
-        Ok(row) => row,
-        Err(e) => return ApiError::from(e).into_response(),
-    };
-    let (authorized, kind, since) = match authorize_watch(&state, &caller, &body).await {
-        Ok(ok) => ok,
-        Err(refusal) => return refusal,
-    };
-    let saver = match crate::playbooks::api::saver::resolve_saver(
+    .await?;
+    let prior = crate::launches::watches::get(state.db.pool(), &id).await?;
+    let (authorized, kind, since) = authorize_watch(&state, &caller, &body).await?;
+    let saver = crate::launches::api::saver(
         &state,
         &caller,
         &groups,
-        crate::playbooks::api::saver::Ownership::Keep {
-            principal: snapshot.principal.as_deref(),
-            groups: snapshot.groups.as_ref(),
+        Owner::Kept {
+            snapshot: &snapshot,
+            prior: prior.as_ref().map(Watch::terms),
         },
-        crate::playbooks::api::saver::SaverRequest {
-            agent: authorized.pack.agent.clone(),
-            dispatch_target: body.dispatch_target.as_deref(),
-            provider: body.provider.as_deref(),
-            model: body.model.as_deref(),
-        },
+        &authorized,
+        body.placement(),
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(refusal) => return refusal.into_response(),
-    };
-    let firing_changed = prior.as_ref().is_none_or(|p| {
-        p.playbook != authorized.pack.id
-            || p.params != authorized.params
-            || p.dispatch_target.as_deref() != Some(saver.dispatch_target.as_str())
-            || p.agent_provider != saver.provider
-            || p.agent_model != saver.model
-    });
-    if firing_changed
-        && let Err(denied) = decide_launch(&state, &caller, authorized.pack.target()).await
-    {
-        return denied;
-    }
-    let actor = saver.actor.as_deref();
+    .await?;
     let stored = crate::launches::watches::update(
         state.db.pool(),
         &id,
-        &crate::launches::watches::NewWatch {
-            standing: crate::launches::standing::NewStanding {
-                playbook: &authorized.pack.id,
-                target: crate::launches::standing::StandingTarget::Adopted(
-                    authorized.pack.revision(),
-                ),
-                eligible_draft_version: None,
-                params: &authorized.params,
-                schema_digest: &authorized.pack.schema_digest,
-                bounds: &authorized.bounds,
-                advance_dedupe: false,
-                enabled: body.enabled,
-                created_by: actor,
-                owner_principal: saver.owner_principal.as_deref(),
-                owner_groups: Some(&saver.groups),
-                dispatch_target: Some(&saver.dispatch_target),
-                agent_provider: saver.provider.as_deref(),
-                agent_model: saver.model.as_deref(),
-            },
-            tracker: kind,
-            query: &body.query,
-            key_param: &body.key_param,
-            since: since.as_deref(),
-        },
+        &body.watch(&authorized, &saver, kind, since.as_deref()),
     )
-    .await;
-    let stored = match stored {
-        Ok(Some(w)) => w,
-        Ok(None) => return not_found(format!("no watch {id:?}")),
-        Err(e) => return crate::launches::api::save_failed(e),
-    };
-    let audit_reason = format!(
+    .await
+    .map_err(crate::launches::api::save_failed)?
+    .ok_or_else(|| missing(Trigger::Watch, &id))?;
+    let reason = format!(
         "playbook {} rewatching {} {:?} from {} as {}",
         stored.playbook,
         stored.tracker,
@@ -573,26 +478,19 @@ pub(crate) async fn update_watch(
         stored.watermark,
         stored.adopted_label()
     );
-    if let Err(e) = state
-        .audit_required(
-            crate::event_log::Event::now(
-                &crate::model::Trigger::Watch.event_key(&id),
-                "edited",
-                if stored.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                Some(&audit_reason),
-                None,
-            )
-            .by(actor),
-        )
-        .await
-    {
-        return ApiError::from(e).into_response();
-    }
-    Json(WatchDto::from(stored)).into_response()
+    crate::launches::api::audit(
+        &state,
+        Trigger::Watch,
+        &id,
+        (
+            "edited",
+            crate::launches::api::enabled_label(stored.enabled),
+        ),
+        &reason,
+        saver.actor.as_deref(),
+    )
+    .await?;
+    Ok(Json(WatchDto::from(stored)))
 }
 
 /// Delete a watch so it stops sweeping. The launches it already made are ordinary runs and stay.
@@ -611,42 +509,8 @@ pub(crate) async fn delete_watch(
     identity: crate::identity::session::Identity,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
-) -> Response {
-    if let Err(refusal) = crate::launches::api::authorize_standing(
-        &state,
-        &caller,
-        &id,
-        crate::authz::action::Verb::Delete,
-        &format!("no watch {id:?}"),
-    )
-    .await
-    {
-        return refusal;
-    }
-    match crate::launches::watches::get(state.db.pool(), &id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => return not_found(format!("no watch {id:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
-    }
-    match crate::launches::watches::delete(state.db.pool(), &id).await {
-        Ok(true) => {}
-        Ok(false) => return not_found(format!("no watch {id:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
-    }
-    state
-        .audit(
-            crate::event_log::Event::now(
-                &crate::model::Trigger::Watch.event_key(&id),
-                "enabled",
-                "deleted",
-                Some("watch deleted"),
-                None,
-            )
-            .by(identity.as_deref()),
-            "delete_watch",
-        )
-        .await;
-    StatusCode::NO_CONTENT.into_response()
+) -> ApiResult<StatusCode> {
+    crate::launches::api::delete(&state, &caller, &identity, Trigger::Watch, &id).await
 }
 
 /// Enable or disable a watch without re-authorizing it. Enabling clears the failure count.
@@ -667,45 +531,17 @@ pub(crate) async fn set_watch_enabled(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     Json(body): Json<WatchEnabledBody>,
-) -> Response {
-    if let Err(refusal) = crate::launches::api::authorize_standing(
+) -> ApiResult<Json<WatchDto>> {
+    crate::launches::api::set_enabled(
         &state,
         &caller,
+        &identity,
+        Trigger::Watch,
         &id,
-        crate::authz::action::Verb::Update,
-        &format!("no watch {id:?}"),
+        body.enabled,
     )
-    .await
-    {
-        return refusal;
-    }
-    let prior =
-        match crate::launches::watches::set_enabled(state.db.pool(), &id, body.enabled).await {
-            Ok(Some(prior)) => prior,
-            Ok(None) => return not_found(format!("no watch {id:?}")),
-            Err(e) => return ApiError::from(e).into_response(),
-        };
-    let state_of = |on: bool| if on { "enabled" } else { "disabled" };
-    if prior != body.enabled {
-        state
-            .audit(
-                crate::event_log::Event::now(
-                    &crate::model::Trigger::Watch.event_key(&id),
-                    state_of(prior),
-                    state_of(body.enabled),
-                    Some("by request"),
-                    None,
-                )
-                .by(identity.as_deref()),
-                "set_watch_enabled",
-            )
-            .await;
-    }
-    match crate::launches::watches::get(state.db.pool(), &id).await {
-        Ok(Some(w)) => Json(WatchDto::from(w)).into_response(),
-        Ok(None) => not_found(format!("no watch {id:?}")),
-        Err(e) => ApiError::from(e).into_response(),
-    }
+    .await?;
+    get_watch(State(state), Path(id)).await
 }
 
 /// `GET /api/watches/{id}/hits` — the items a watch has launched, newest first.
@@ -721,17 +557,17 @@ pub(crate) async fn set_watch_enabled(
 pub(crate) async fn list_watch_hits(
     State(state): State<ApiState>,
     Path(id): Path<String>,
-) -> ApiResult<Response> {
+) -> ApiResult<Json<Vec<WatchHitDto>>> {
     if crate::launches::watches::get(state.db.pool(), &id)
         .await?
         .is_none()
     {
-        return Ok(not_found(format!("no watch {id:?}")));
+        return Err(missing(Trigger::Watch, &id));
     }
     let hits =
         crate::launches::watches::hits(state.db.pool(), &id, crate::launches::watches::LIST_LIMIT)
             .await?;
-    Ok(Json(hits.into_iter().map(WatchHitDto::from).collect::<Vec<_>>()).into_response())
+    Ok(Json(hits.into_iter().map(WatchHitDto::from).collect()))
 }
 
 /// Forget that a watch launched an item, so the next sweep that finds it launches it again. This
@@ -754,28 +590,25 @@ pub(crate) async fn reset_watch_hit(
     identity: crate::identity::session::Identity,
     caller: crate::authz::Caller,
     Path((id, item)): Path<(String, String)>,
-) -> Response {
-    if let Err(refusal) = crate::launches::api::authorize_standing(
+) -> ApiResult<StatusCode> {
+    crate::launches::api::authorize_standing(
         &state,
         &caller,
+        Trigger::Watch,
         &id,
         crate::authz::action::Verb::Update,
-        &format!("no watch {id:?}"),
     )
-    .await
-    {
-        return refusal;
-    }
-    match crate::launches::watches::reset_hit(state.db.pool(), &id, &item).await {
-        Ok(true) => {}
-        Ok(false) => return not_found(format!("watch {id:?} never launched {item:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
+    .await?;
+    if !crate::launches::watches::reset_hit(state.db.pool(), &id, &item).await? {
+        return Err(ApiError::NotFound(format!(
+            "watch {id:?} never launched {item:?}"
+        )));
     }
     let note = format!("{item} reset; the next sweep may launch it again");
     state
         .audit(
             crate::event_log::Event::now(
-                &crate::model::Trigger::Watch.event_key(&id),
+                &Trigger::Watch.event_key(&id),
                 "hit",
                 "reset",
                 Some(&note),
@@ -785,7 +618,7 @@ pub(crate) async fn reset_watch_hit(
             "reset_watch_hit",
         )
         .await;
-    StatusCode::NO_CONTENT.into_response()
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// What a query matches right now, computed against the real tracker, so a creator sees what the
@@ -802,23 +635,17 @@ pub(crate) async fn reset_watch_hit(
 pub(crate) async fn preview_watch(
     State(state): State<ApiState>,
     Json(body): Json<WatchPreviewBody>,
-) -> Response {
-    let (kind, tracker) = match tracker_for(&state, &body.tracker) {
-        Ok(t) => t,
-        Err(refusal) => return refusal,
-    };
-    if let Err(e) = tracker.check_query(&body.query) {
-        return invalid_fields(vec![field_error("query", e.to_string())]);
-    }
-    let since = match check_since(body.since.as_deref()) {
-        Ok(s) => s,
-        Err(refusal) => return refusal,
-    };
-    let hits = match tracker.search(&body.query, since.as_deref()).await {
-        Ok(hits) => hits,
-        Err(e) => return invalid_fields(vec![field_error("query", format!("{e:#}"))]),
-    };
-    Json(WatchPreviewDto {
+) -> ApiResult<Json<WatchPreviewDto>> {
+    let (kind, tracker) = tracker_for(&state, &body.tracker)?;
+    tracker
+        .check_query(&body.query)
+        .map_err(|e| ApiError::invalid_fields(vec![field_error("query", e.to_string())]))?;
+    let since = check_since(body.since.as_deref())?;
+    let hits = tracker
+        .search(&body.query, since.as_deref())
+        .await
+        .map_err(|e| ApiError::invalid_fields(vec![field_error("query", format!("{e:#}"))]))?;
+    Ok(Json(WatchPreviewDto {
         tracker: kind.as_str().to_string(),
         query: body.query,
         matched: hits.len(),
@@ -827,6 +654,5 @@ pub(crate) async fn preview_watch(
             .take(PREVIEW_SAMPLE)
             .map(|h| h.id.clone())
             .collect(),
-    })
-    .into_response()
+    }))
 }

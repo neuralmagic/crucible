@@ -83,6 +83,16 @@ impl Watch {
             self.adopted_tree_digest.as_deref(),
         )
     }
+
+    pub(crate) fn terms(&self) -> standing::FiringTerms<'_> {
+        standing::FiringTerms {
+            playbook: &self.playbook,
+            params: &self.params,
+            dispatch_target: self.dispatch_target.as_deref(),
+            provider: self.agent_provider.as_deref(),
+            model: self.agent_model.as_deref(),
+        }
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -180,7 +190,7 @@ pub(crate) async fn create(pool: &PgPool, new: &NewWatch<'_>, now: Timestamp) ->
 pub(crate) async fn update(pool: &PgPool, id: &str, new: &NewWatch<'_>) -> Result<Option<Watch>> {
     let updated_at = crate::clock::now_rfc3339();
     let mut tx = pool.begin().await.context("update watch: begin")?;
-    if !standing::replace(&mut tx, id, &new.standing, &updated_at).await? {
+    if !standing::replace(&mut tx, Trigger::Watch, id, &new.standing, &updated_at).await? {
         return Ok(None);
     }
     sqlx::query(
@@ -223,26 +233,6 @@ pub(crate) async fn get(pool: &PgPool, id: &str) -> Result<Option<Watch>> {
         .await
         .context("get watch")?;
     Ok(row.map(Watch::from))
-}
-
-/// Delete a watch. `false` when there was none under that id. Its hits go with it; the launches
-/// they recorded are ordinary runs and stay.
-pub(crate) async fn delete(pool: &PgPool, id: &str) -> Result<bool> {
-    standing::delete(pool, id).await
-}
-
-/// Flip a watch on or off. `None` when there is no watch under that id; otherwise the prior state.
-pub(crate) async fn set_enabled(pool: &PgPool, id: &str, enabled: bool) -> Result<Option<bool>> {
-    let exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM playbook_watches WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .context("set watch enabled")?;
-    if exists.is_none() {
-        return Ok(None);
-    }
-    standing::set_enabled(pool, id, enabled).await
 }
 
 /// The items a watch has launched, newest first.
@@ -515,8 +505,8 @@ pub(crate) async fn sweep(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::launches::jira::{JiraConfig, JiraTracker};
+    use crate::launches::watches::*;
     use crate::model::MaxTime;
     use sqlx::Row;
 
@@ -1006,11 +996,15 @@ mod tests {
             .await
             .expect("fail");
         assert_eq!(
-            set_enabled(&pool, &watch.id, false).await.expect("disable"),
+            standing::set_enabled(&pool, Trigger::Watch, &watch.id, false)
+                .await
+                .expect("disable"),
             Some(true)
         );
         assert_eq!(
-            set_enabled(&pool, &watch.id, true).await.expect("enable"),
+            standing::set_enabled(&pool, Trigger::Watch, &watch.id, true)
+                .await
+                .expect("enable"),
             Some(false)
         );
         let stored = get(&pool, &watch.id).await.expect("get").expect("row");
@@ -1020,7 +1014,9 @@ mod tests {
             "enabling starts the count over"
         );
         assert_eq!(
-            set_enabled(&pool, "nope", true).await.expect("missing"),
+            standing::set_enabled(&pool, Trigger::Watch, "nope", true)
+                .await
+                .expect("missing"),
             None
         );
 
@@ -1068,7 +1064,11 @@ mod tests {
             "kept without since"
         );
         assert_eq!(edited.owner_principal.as_deref(), Some("user:tms"));
-        assert!(delete(&pool, &watch.id).await.expect("delete"));
+        assert!(
+            standing::delete(&pool, Trigger::Watch, &watch.id)
+                .await
+                .expect("delete")
+        );
         assert!(get(&pool, &watch.id).await.expect("get").is_none());
         assert_eq!(hit_count(&pool).await, 0);
     }

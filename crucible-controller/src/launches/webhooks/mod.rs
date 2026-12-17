@@ -245,7 +245,7 @@ pub(crate) async fn update(
     }
     let now = crate::clock::now_rfc3339();
     let mut tx = pool.begin().await.context("update webhook: begin")?;
-    if !standing::replace(&mut tx, id, &new.standing, &now).await? {
+    if !standing::replace(&mut tx, Trigger::Webhook, id, &new.standing, &now).await? {
         return Ok(None);
     }
     sqlx::query(
