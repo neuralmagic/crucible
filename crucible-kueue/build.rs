@@ -7,6 +7,14 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    let rev = source_rev();
+    println!(
+        "cargo:rustc-env=CRUCIBLE_GIT_SHA={}",
+        rev.chars().take(12).collect::<String>()
+    );
+    println!("cargo:rerun-if-env-changed=CRUCIBLE_GIT_SHA");
+    println!("cargo:rerun-if-changed=../.git/HEAD");
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let src_path = manifest_dir.join("../crucible-kueue-py/python/crucible_kueue/__init__.py");
     println!("cargo:rerun-if-changed={}", src_path.display());
@@ -27,6 +35,23 @@ fn main() {
     if let Err(err) = fs::write(&out_path, generated) {
         panic!("writing {}: {err}", out_path.display());
     }
+}
+
+fn source_rev() -> String {
+    if let Ok(sha) = env::var("CRUCIBLE_GIT_SHA") {
+        let sha = sha.trim();
+        if !sha.is_empty() {
+            return sha.to_string();
+        }
+    }
+    std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|sha| sha.trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn render_reference(source: &str, environments: bool) -> String {

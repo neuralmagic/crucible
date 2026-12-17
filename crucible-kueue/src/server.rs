@@ -310,22 +310,69 @@ fn reply(result: Result<Value, ToolError>) -> CallToolResult {
     }
 }
 
-fn tool_result_outcome(result: &CallToolResult) -> &'static str {
+fn tool_result_outcome(result: &CallToolResult) -> (&'static str, Option<&'static str>) {
     if result.is_error != Some(true) {
-        return "ok";
+        return ("ok", None);
     }
-    let status = result
+    let parsed = result
         .content
         .first()
         .and_then(|c| c.as_text())
-        .and_then(|t| serde_json::from_str::<Value>(&t.text).ok())
-        .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_string));
-    match status.as_deref() {
+        .and_then(|t| serde_json::from_str::<Value>(&t.text).ok());
+    let status = parsed
+        .as_ref()
+        .and_then(|v| v.get("status").and_then(Value::as_str));
+    let error = parsed
+        .as_ref()
+        .and_then(|v| v.get("error").and_then(Value::as_str))
+        .unwrap_or("");
+    let outcome = match status {
         Some("refused") => "refused",
         Some("rejected") => "rejected",
         Some("not_found") => "not_found",
         _ => "error",
+    };
+    let refusal_reason = if outcome == "refused" || outcome == "rejected" {
+        Some(classify_refusal_reason(outcome, error))
+    } else {
+        None
+    };
+    (outcome, refusal_reason)
+}
+
+fn classify_refusal_reason(outcome: &str, error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if outcome == "rejected" {
+        return "admission";
     }
+    if lower.contains("not created by crucible-kueue") {
+        return "ownership";
+    }
+    if lower.contains("namespace") {
+        return "namespace";
+    }
+    if lower.contains("plan_hash") || lower.contains("already exists") {
+        return "conflict";
+    }
+    if lower.contains("concurrency") || lower.contains("gpu") || lower.contains("quota") {
+        return "quota";
+    }
+    if lower.contains("rbac")
+        || lower.contains("forbidden")
+        || lower.contains("permission")
+        || lower.contains("authenticated caller")
+    {
+        return "rbac";
+    }
+    if lower.contains("manifest")
+        || lower.contains("allowlist")
+        || lower.contains("replicas")
+        || lower.contains("not scalable")
+        || lower.contains("cannot be stopped")
+    {
+        return "manifest";
+    }
+    "other"
 }
 
 /// One read of a workload: the object, its pods, and the Workloads Kueue tracks it as.
@@ -3588,12 +3635,15 @@ impl ServerHandler for KueueMcp {
             .call(ToolCallContext::new(self, request, context))
             .await;
         if let Some(m) = &self.metrics {
-            let outcome = match &res {
+            let (outcome, refusal_reason) = match &res {
                 Ok(CallToolResponse::Complete(r)) => tool_result_outcome(r),
-                Ok(_) => "ok",
-                Err(_) => "error",
+                Ok(_) => ("ok", None),
+                Err(_) => ("error", None),
             };
             m.record_tool_call(&tool, outcome, caller_kind, start.elapsed().as_secs_f64());
+            if let Some(reason) = refusal_reason {
+                m.record_refusal(&tool, reason);
+            }
         }
         res
     }

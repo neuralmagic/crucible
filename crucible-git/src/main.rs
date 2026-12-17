@@ -14,10 +14,12 @@ mod allow;
 mod github;
 mod graphql;
 mod mcp;
+mod metrics;
 mod mitm;
 mod policy;
 mod proxy;
 mod relay;
+mod telemetry;
 
 use anyhow::{Context, Result};
 use axum::extract::{Request, State};
@@ -92,6 +94,7 @@ fn run_issuer(arg: &str) -> Result<TrustedIssuer, String> {
 struct Sandbox {
     server: Arc<ResourceServer>,
     run_id: String,
+    metrics: Option<metrics::Metrics>,
 }
 
 async fn authenticate(
@@ -101,16 +104,27 @@ async fn authenticate(
 ) -> Response {
     let principal = match sandbox.server.authenticate(req.headers()).await {
         Ok(p) => p,
-        Err(e) => return sandbox.server.challenge(req.headers(), &e),
+        Err(e) => {
+            if let Some(m) = &sandbox.metrics {
+                m.record_auth("unauthorized");
+            }
+            return sandbox.server.challenge(req.headers(), &e);
+        }
     };
     let ours = principal.callers == Callers::Runs
         && principal.claims.get("run_id").and_then(|v| v.as_str()) == Some(&sandbox.run_id);
     if !ours {
+        if let Some(m) = &sandbox.metrics {
+            m.record_auth("forbidden");
+        }
         return (
             axum::http::StatusCode::FORBIDDEN,
             "the token is not for this run",
         )
             .into_response();
+    }
+    if let Some(m) = &sandbox.metrics {
+        m.record_auth("ok");
     }
     req.extensions_mut().insert(principal);
     next.run(req).await
@@ -139,9 +153,11 @@ async fn serve(args: ServeArgs) -> Result<()> {
     }
     let gh = Arc::new(github::GitHub::new(args.token_file, args.api_url)?);
 
+    let metrics = metrics::Metrics::new().context("initializing metrics")?;
     let sandbox = Arc::new(Sandbox {
         server: server.clone(),
         run_id: args.run_id.clone(),
+        metrics: Some(metrics.clone()),
     });
     let sandbox_layer = axum::middleware::from_fn_with_state(sandbox, authenticate);
     let allow = Arc::new(allow::Allow::new(args.bounds_file));
@@ -149,7 +165,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
         gh: gh.clone(),
         allow: allow.clone(),
         policy: policy::State::default(),
+        metrics: Some(metrics.clone()),
     });
+    let metrics_route = metrics.clone();
     let sandbox_app = proxy::router(relay.clone())
         .layer(sandbox_layer.clone())
         .merge(mcp::router(
@@ -158,7 +176,32 @@ async fn serve(args: ServeArgs) -> Result<()> {
             &args.allowed_hosts,
             sandbox_layer,
             Some(server),
-        ));
+            Some(metrics),
+        ))
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            axum::routing::get(move || {
+                let metrics = metrics_route.clone();
+                async move {
+                    match metrics.gather() {
+                        Ok(body) => (
+                            [(axum::http::header::CONTENT_TYPE, metrics::TEXT_CONTENT_TYPE)],
+                            body,
+                        )
+                            .into_response(),
+                        Err(e) => {
+                            tracing::warn!(error = %format!("{e:#}"), "encoding /metrics failed");
+                            (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                "metrics error\n",
+                            )
+                                .into_response()
+                        }
+                    }
+                }
+            }),
+        );
 
     let mitm = mitm::Mitm::new(relay).context("starting the GitHub TLS listener")?;
     mitm.write(&args.ca_dir)?;
@@ -188,14 +231,12 @@ async fn serve(args: ServeArgs) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,rmcp=warn")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let run_id = match &cli.command {
+        Cmd::Serve(args) => Some(args.run_id.as_str()),
+    };
+    let _telemetry = telemetry::init(run_id);
+    match cli.command {
         Cmd::Serve(args) => serve(args).await,
     }
 }
