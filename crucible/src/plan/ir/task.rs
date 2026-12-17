@@ -332,7 +332,7 @@ impl Task {
     /// Whether the runner hands this task a worktree of its own rather than the shared
     /// workspace: a private clone for this task, or its block execution's.
     pub fn in_prepared_worktree(&self) -> bool {
-        self.isolation == Some(crate::plan::ir::Isolation::Worktree)
+        self.isolation == Some(crate::plan::ir::types::Isolation::Worktree)
             || self.block_worktree.is_some()
     }
 

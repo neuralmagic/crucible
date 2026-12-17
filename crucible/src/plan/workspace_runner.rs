@@ -758,7 +758,7 @@ fn open_block_worktree(
             .map_err(|e| format!("capturing the workspace's uncommitted state failed: {e:#}"))?,
     };
     let made = crate::plan::worktree::setup(workspace, worktree, &pending)
-        .and_then(|()| crate::plan::worktree::mirror_remotes(workspace, worktree));
+        .and_then(|()| crate::plan::worktree::mirror_workspace(workspace, worktree));
     if let Err(e) = made {
         let _ = std::fs::remove_dir_all(worktree);
         return Err(format!("block worktree setup failed: {e:#}"));

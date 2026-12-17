@@ -4344,8 +4344,8 @@ fn a_lanes_live_spend_is_the_turns_settled_cost() {
 }
 
 /// Each item of a mapped `worktree = True` block works in a clone of its own: a later task sees
-/// what an earlier one committed there, the clone fetches from the workspace's own remote, and
-/// neither the edits nor the clone outlive the run.
+/// what an earlier one committed there under the workspace's identity, the clone fetches from the
+/// workspace's own remote, and neither the edits nor the clone outlive the run.
 #[test]
 fn a_worktree_block_gives_each_item_one_clone_for_all_its_tasks() {
     let dir = playbook_pack(
