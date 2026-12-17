@@ -8,7 +8,7 @@ The dialect is Starlark with assignments, `if`, `for`, comprehensions, `def`, `l
 
 Edition 3 requires the namespaced surface, value methods, typed report destinations, and imported call helpers. Flat constructors and deprecated keyword aliases are available only in editions 1 and 2. `task.Each(items, max = N)`, `task.Optional(value)`, and `task.Repeat(times = N)` preserve literal lists, field collisions, opaque receivers, and repeated fan-out. The tables below document all supported editions; deprecated argument rows apply only to editions 1 and 2.
 
-Use `crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3 --write` to migrate an Edition 1 or 2 pack after canonical-IR verification. Without `--write`, it previews changes; `--check` fails when changes remain. Edition 1 migrates directly with a warning that undeclared host environment variables will no longer be inherited; declare needed variables in `[workflow].env`, `[judge].env`, or `[world].env`. Pinned libraries retain their own source editions and are never rewritten.
+Use `crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3 --write` to migrate an Edition 1 or 2 pack after canonical-IR verification. Without `--write`, it previews changes; `--check` fails when changes remain. Edition 1 migrates directly with a warning that undeclared host environment variables will no longer be inherited; declare needed variables in `[workflow].env`. Pinned libraries retain their own source editions and are never rewritten.
 
 
 ## Namespaced constructors

@@ -54,7 +54,7 @@ impl std::fmt::Display for Warning {
         {
             write!(f, "variant {variant}: ")?;
         }
-        f.write_str("edition 1 to 3 stops inheriting undeclared host environment variables for workflow commands and evaluate tasks, judge commands, and world hooks; scripts relying on inherited credentials, proxy settings, or tool configuration may break; declare needed variables in [workflow].env, [judge].env, or [world].env (NAME required, NAME? optional); the base environment and engine-provided task variables remain available")
+        f.write_str("edition 1 to 3 stops inheriting undeclared host environment variables for workflow commands and evaluate tasks; scripts relying on inherited credentials, proxy settings, or tool configuration may break; declare needed variables in [workflow].env (NAME required, NAME? optional); the base environment and engine-provided task variables remain available")
     }
 }
 

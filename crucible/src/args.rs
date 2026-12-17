@@ -5,25 +5,8 @@ use crate::manifest;
 use crate::openshell;
 use std::path::PathBuf;
 
-/// Which front-end to drive the loop with.
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum Ui {
-    /// Console output on a terminal, headless when piped (default).
-    Auto,
-    /// Force plain line output.
-    Headless,
-    /// Machine-readable NDJSON of the loop's own events on stdout (for CI / dashboards).
-    Jsonl,
-    /// Headless run that writes the session log to `state/session.jsonl` for
-    /// external tailers. No terminal output.
-    Stream,
-}
-
 #[derive(clap::Args, Clone)]
 pub(crate) struct Args {
-    /// The identity this run's sandboxes are named under, minted when its broker starts.
-    #[arg(skip)]
-    pub sandbox_run_id: Option<openshell::sandbox::RunId>,
     /// The lock every turn of this process boots the gateway under.
     #[arg(skip)]
     pub gateway_boot: crucible::openshell::gateway::BootLock,
@@ -48,25 +31,6 @@ pub(crate) struct Args {
     /// Max agent iterations.
     #[arg(long, default_value_t = 3)]
     pub iterations: u32,
-    /// Wide-round breadth: fan out N independent candidates in parallel before the deep loop.
-    /// Each candidate gets one PROPOSE turn biased to a distinct `[search].approaches` entry,
-    /// measured serially, ranked by the gate. The winner seeds the deep loop. 0 = no wide round
-    /// (pure deep, the default). Overrides `[search].wide`.
-    #[arg(long, default_value_t = 0)]
-    pub wide: u32,
-    /// How many wide-round winners seed a deep loop (top-K by score). Default 1. Only
-    /// meaningful when `--wide > 0`. Overrides `[search].policy_k`.
-    #[arg(long, default_value_t = 1)]
-    pub wide_keep: u32,
-    /// Don't stop early when an iteration solves the gate, run the full `--iterations` budget.
-    /// For ablations: observe what each effort tier does with extra shots *after* solving
-    /// (does it keep gold-plating, find more, or regress?). Default: stop on the first solve.
-    #[arg(long)]
-    pub no_early_stop: bool,
-    /// Front-end: auto (default), headless, jsonl (machine NDJSON), or stream
-    /// (headless + session log for external tailers).
-    #[arg(long, value_enum, default_value_t = Ui::Auto)]
-    pub ui: Ui,
     /// Per-run goal text, overriding the manifest's `[agent].goal`/`goal_file` (e.g. an issue
     /// body piped in by the forge trigger).
     #[arg(long)]
@@ -100,14 +64,6 @@ pub(crate) struct Args {
     /// CLI flag.
     #[arg(skip)]
     pub sandbox_resources: manifest::SandboxResources,
-    /// The loop-pod provisioning broker for the `openshell` backend (from `[agent.broker]`). The
-    /// agent asks, the loop pod holds the keys. No CLI flag.
-    #[arg(skip)]
-    pub broker: manifest::BrokerCfg,
-    /// Bearer token guarding the broker endpoint, set when the broker is spawned and seeded into
-    /// the sandbox's `.mcp.json` headers. Runtime state rather than config, so there is no CLI flag.
-    #[arg(skip)]
-    pub broker_token: Option<String>,
     /// The run's started `[mcp]` servers. Runtime state, so no CLI flag.
     #[arg(skip)]
     pub mcp: Vec<crate::control::mcp::Server>,
@@ -171,14 +127,6 @@ pub(crate) struct Args {
     /// Stop after this much wall-clock (e.g. `30m`, `1h`, `90s`; empty = unlimited).
     #[arg(long, default_value = "")]
     pub max_time: String,
-    /// Max time to park waiting on a pending approval before giving up (e.g. `30m`, `2h`; empty =
-    /// wait indefinitely). On timeout a blocked run escalate-halts.
-    #[arg(long, default_value = "")]
-    pub max_park: String,
-    /// Start the in-process TCP control bridge on this port (requires `--ui stream`;
-    /// use `kubectl port-forward` to reach it in a pod).
-    #[arg(long)]
-    pub control_port: Option<u16>,
     /// Resume a parked run: replay state/session.jsonl to restore progress and
     /// continue from the next iteration (appends to the same log, headless stream mode).
     #[arg(long)]
@@ -211,12 +159,6 @@ pub(crate) struct Args {
     pub buildit_socket: Option<crate::openshell::buildit::RunSocket>,
     #[arg(skip)]
     pub interactive: Option<crate::openshell::interactive::InteractiveCfg>,
-    /// Opt-in: when publish-on-keep opens draft PR(s), spawn a detached `crucible watch-pr` pointed
-    /// at them, reseeding this run's `STEER.md` from review comments so the NEXT run picks up feedback
-    /// without a human running `watch-pr` by hand. Best-effort: spawn failure only logs (the PR still
-    /// opened; a human can always run `watch-pr` themselves).
-    #[arg(long)]
-    pub watch_feedback: bool,
 }
 
 impl Args {
@@ -277,8 +219,6 @@ impl Args {
         SandboxTurn {
             agent: self.turn_agent(),
             pricing: self.pricing(),
-            broker: &self.broker,
-            broker_token: self.broker_token.as_deref(),
             openshell: &self.openshell,
             sandbox_image: self.sandbox_image.as_deref(),
             sandbox_resources: &self.sandbox_resources,
@@ -288,7 +228,6 @@ impl Args {
             mcp_scope: &self.mcp_scope,
             compute_driver: self.compute_driver,
             disclosure: self.disclosure.as_ref(),
-            run_id: self.sandbox_run_id.as_ref(),
             gateway_boot: &self.gateway_boot,
             engine: self.engine.as_ref(),
             secret_rules: &self.secret_rules,
@@ -311,13 +250,11 @@ pub(crate) struct TurnAgent<'a> {
     pub env: &'a [(String, String)],
 }
 
-/// What the openshell turn reads off a run: the agent slice plus the sandbox, broker, egress,
+/// What the openshell turn reads off a run: the agent slice plus the sandbox, egress,
 /// relay, and MCP settings that shape one sandboxed turn.
 pub(crate) struct SandboxTurn<'a> {
     pub agent: TurnAgent<'a>,
     pub pricing: crate::agent::event::Pricing,
-    pub broker: &'a manifest::BrokerCfg,
-    pub broker_token: Option<&'a str>,
     pub openshell: &'a manifest::OpenshellCfg,
     pub sandbox_image: Option<&'a str>,
     pub sandbox_resources: &'a manifest::SandboxResources,
@@ -328,8 +265,6 @@ pub(crate) struct SandboxTurn<'a> {
     pub mcp_scope: &'a [String],
     pub compute_driver: openshell::gateway::ComputeDriver,
     pub disclosure: Option<&'a crate::exposure::Covered>,
-    /// The run's sandbox identity; `None` names each turn's sandbox afresh.
-    pub run_id: Option<&'a openshell::sandbox::RunId>,
     pub gateway_boot: &'a crucible::openshell::gateway::BootLock,
     /// The engine runtime the turn runs on; `None` fails the turn as an orchestration error.
     pub engine: Option<&'a tokio::runtime::Handle>,
