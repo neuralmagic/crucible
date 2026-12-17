@@ -2036,6 +2036,7 @@ dependencies = [
  "kube_quantity",
  "moka",
  "openssl",
+ "prometheus",
  "reqwest",
  "rmcp",
  "serde",

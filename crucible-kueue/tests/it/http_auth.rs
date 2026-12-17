@@ -87,6 +87,7 @@ async fn serve_with_kube(
                 ..crucible_kueue::config::Config::default()
             },
             hooks: Vec::new(),
+            metrics: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -521,6 +522,7 @@ queue = "smoke-cap-2"
                 ..crucible_kueue::config::Config::default()
             },
             hooks: vec![hook],
+            metrics: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -12,9 +12,11 @@ pub mod config;
 pub mod environment;
 pub mod hardware;
 pub mod kinds;
+pub mod kube_telemetry;
 pub mod kueue;
 pub mod lifecycle;
 pub mod manifest;
+pub mod metrics;
 pub mod namespaces;
 pub mod profile;
 pub mod quantity;
@@ -65,6 +67,7 @@ pub struct Options {
     /// [`config::Config::default`] is crucible's deployment.
     pub config: config::Config,
     pub hooks: Vec<Arc<dyn CallHook>>,
+    pub metrics: Option<metrics::Metrics>,
 }
 
 /// The HTTP app: the MCP endpoint behind authentication and the guard; plus an
@@ -79,6 +82,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         kinds,
         config,
         hooks,
+        metrics,
     } = options;
     let people = reviewer.is_some();
     let namespaces = Arc::new(namespaces::Namespaces::new(
@@ -92,6 +96,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         people,
         claims: config.claims.clone(),
         namespaces: namespaces.clone(),
+        metrics: metrics.clone(),
     });
     let rules = access::KueueRules {
         queue_verb: config.queue_verb,
@@ -134,6 +139,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
             audience: collector.upload_url(),
             max_bytes: collector.max_bytes,
             guest_api: cfg.guest_api,
+            metrics: metrics.clone(),
         }));
         let downloads = server::results::download_router(server::results::Downloads {
             mcp: Arc::new(server::KueueMcp::new(
@@ -151,6 +157,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         ));
         uploads.merge(downloads)
     });
+    let mcp_metrics = metrics.clone();
     let app = mcp_router(
         move || {
             Ok(server::KueueMcp::new(
@@ -159,7 +166,8 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
                 cfg.clone(),
                 kinds.clone(),
                 namespaces.clone(),
-            ))
+            )
+            .with_metrics(mcp_metrics.clone()))
         },
         axum::middleware::from_fn_with_state(auth, auth::authenticate),
         Mount {
@@ -169,11 +177,72 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
             metadata: Some(oidc),
         },
     )
-    .route("/healthz", axum::routing::get(|| async { "ok" }));
+    .route("/healthz", axum::routing::get(|| async { "ok" }))
+    .route(
+        "/metrics",
+        axum::routing::get(move || {
+            let metrics = metrics.clone();
+            async move { metrics_response(metrics.as_ref()) }
+        }),
+    );
     #[cfg(feature = "environments")]
     let app = app.merge(proxy_router);
     match collecting {
         Some(routes) => app.merge(routes),
         None => app,
+    }
+}
+
+fn metrics_response(metrics: Option<&metrics::Metrics>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(m) = metrics else {
+        return (
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "metrics not initialized\n",
+        )
+            .into_response();
+    };
+    match m.gather() {
+        Ok(body) => (
+            [(http::header::CONTENT_TYPE, metrics::TEXT_CONTENT_TYPE)],
+            body,
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "encoding /metrics failed");
+            (http::StatusCode::INTERNAL_SERVER_ERROR, "metrics error\n").into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::metrics::{Metrics, TEXT_CONTENT_TYPE};
+    use crate::metrics_response;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn metrics_response_returns_503_when_uninitialized_and_prometheus_text_when_enabled() {
+        let missing = metrics_response(None);
+        assert_eq!(missing.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+
+        let metrics = Metrics::new().expect("metrics");
+        metrics.record_auth("ok", "run");
+        let ok = metrics_response(Some(&metrics));
+        assert_eq!(ok.status(), http::StatusCode::OK);
+        assert_eq!(
+            ok.headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(TEXT_CONTENT_TYPE)
+        );
+        let body = to_bytes(ok.into_body(), usize::MAX).await.expect("body");
+        let text = String::from_utf8(body.to_vec()).expect("utf8");
+        assert!(
+            text.contains(
+                r#"crucible_kueue_auth_requests_total{caller_kind="run",outcome="ok"} 1"#
+            ),
+            "{text}"
+        );
     }
 }

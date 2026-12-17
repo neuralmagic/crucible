@@ -214,6 +214,7 @@ async fn serve_bound(
             kinds,
             config,
             hooks: Vec::new(),
+            metrics: None,
         },
     );
     let listener = tokio::net::TcpListener::bind(bind).await.unwrap();

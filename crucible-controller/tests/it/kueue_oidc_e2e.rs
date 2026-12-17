@@ -331,6 +331,7 @@ async fn serve_kueue(kube: kube::Client, controller: &str) -> String {
             kueue: kueue_version,
             allowed_hosts: Vec::new(),
             hooks: Vec::new(),
+            metrics: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
