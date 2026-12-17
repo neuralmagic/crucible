@@ -1736,7 +1736,6 @@ dependencies = [
  "aws-sdk-s3",
  "base64 0.23.1",
  "clap",
- "crucible-broker",
  "crucible-contract",
  "crucible-crypto",
  "crucible-harness",
@@ -1787,35 +1786,6 @@ dependencies = [
  "url",
  "uuid",
  "xai-grok-mermaid",
-]
-
-[[package]]
-name = "crucible-broker"
-version = "0.10.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.23.1",
- "clap",
- "crucible-contract",
- "crucible-crypto",
- "forge",
- "minijinja",
- "openshell-core",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "reqwest",
- "rmcp",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "toml 1.1.8+spec-1.1.0",
- "tonic",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3145,18 +3115,12 @@ version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
- "clap",
- "flate2",
- "futures-util",
- "git2",
  "globset",
  "hex",
  "http",
  "jiff",
- "json-patch",
  "k8s-openapi",
  "kube",
- "libc",
  "oci-client",
  "percent-encoding",
  "reqwest",
@@ -3164,12 +3128,10 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2 0.11.1",
- "tar",
  "thiserror 2.0.21",
  "tokio",
  "toml 1.1.8+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "walkdir",
 ]

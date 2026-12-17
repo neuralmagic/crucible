@@ -345,14 +345,12 @@ impl ShellRunner {
                 severity_field,
                 ..
             } => {
-                return match crucible_broker::report::deliver(
+                return match crate::plan::report::deliver(
                     Some(template),
-                    result
-                        .as_ref()
-                        .map(|name| crucible_broker::report::Selection {
-                            task: &name.0,
-                            severity_field: severity_field.as_ref().map(|field| field.0.as_str()),
-                        }),
+                    result.as_ref().map(|name| crate::plan::report::Selection {
+                        task: &name.0,
+                        severity_field: severity_field.as_ref().map(|field| field.0.as_str()),
+                    }),
                 ) {
                     Ok(output) => Attempt {
                         outcome: AttemptOutcome::Pass(

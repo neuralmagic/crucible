@@ -8,19 +8,11 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64 = "0.23"
-clap.workspace = true
-flate2 = "1.1.9"
-futures-util = "0.3.32"
-git2.workspace = true
 # Watched-path globbing for the build-needed content digest (Declarative builds): ripgrep's glob matcher +
 # recursive walker, already in the tree as transitive deps.
 globset = "0.4"
 walkdir = "2"
 hex = "0.4.3"
-# Direct syscalls for the diff-capture execution mechanism (overlay/bind `mount`, `chroot`, `umount2`)
-# and for reading overlayfs whiteout xattrs / setting extracted-file ownership (`lgetxattr`, `lchown`).
-# std exposes none of these, and shelling out to `mount`/`chroot` would add a runtime PATH dependency.
-libc = "0.2"
 oci-client = { version = "0.18.0", default-features = false, features = ["native-tls"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 serde.workspace = true
@@ -31,23 +23,16 @@ percent-encoding.workspace = true
 # echoed into the run name is how we find our run). v4 = random; uuid is already a workspace dep.
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11.0"
-tar = "0.4.46"
 thiserror.workspace = true
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "fs"] }
-# Structured logging for the capture/derive flows: leveled events an operator filters with RUST_LOG;
-# the bins install the fmt subscriber on stderr so stdout stays the machine-readable ref.
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Typed Kubernetes client (Rendered deployments): the engine talks to the API server directly — no `kubectl`
 # shell-out. `ws` enables pod exec (the rig-invariant metric check); rustls avoids an OpenSSL build dep.
-kube = { workspace = true, features = ["client", "openssl-tls", "ws", "jsonpatch", "http-proxy"] }
+kube = { workspace = true, features = ["client", "openssl-tls", "http-proxy"] }
 # `kube::Config::proxy_url` is typed `http::Uri`; the proxy-reachable spoke tier parses its
 # fleet-file `proxy_url` into it. Already transitive via kube/hyper.
 http = "1"
 k8s-openapi.workspace = true
-# JSON Patch (RFC 6902) for a targeted array-index replace (a container's `env` list) that a JSON
-# Merge Patch can't express without re-specifying the whole container. Already in the tree via kube-core.
-json-patch = "4.2"
 # Human duration parsing for kubectl-style rollout timeouts (`300s`, `10m`).
 jiff = "0.2"
 # The fleet file (`clusters.toml`) and the `[build.<name>]` spec fixtures are TOML.

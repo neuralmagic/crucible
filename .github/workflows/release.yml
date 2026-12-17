@@ -100,7 +100,7 @@ jobs:
         env:
           CRUCIBLE_GIT_SHA: ${{ github.sha }}
           SQLX_OFFLINE: "true"
-        run: cargo build --release --locked -p crucible -p forge -p crucible-controller -p crux -p crucible-lsp --bins
+        run: cargo build --release --locked -p crucible -p crucible-controller -p crux -p crucible-lsp --bins
 
       # The extension holds no binary, so one build serves every platform.
       - name: Build VS Code extension

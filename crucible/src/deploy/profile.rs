@@ -40,11 +40,6 @@ pub struct DeployProfile {
     /// `crucible deploy render --controller` (see the `crucible-controller` Helm chart).
     #[serde(default)]
     pub controller: Option<ControllerCfg>,
-    /// Per-cluster substrate for the codegen measure jobs (Kueue queue, PVCs, GPU ceiling). Only
-    /// needed when the domain manifest declares `[measure]`. The engine projects these as the
-    /// BROKER_CODEGEN_* substrate env the broker reads.
-    #[serde(default)]
-    pub measure: Option<MeasureSubstrate>,
     /// Profile-local `[clusters.<name>]` spoke entries. Normally these live in the fleet file
     /// (`clusters.toml` beside the profile); a local block overrides the fleet file on conflict.
     #[serde(default)]
@@ -775,69 +770,6 @@ fn cluster_link_client_id() -> KubeName {
 
 fn cluster_link_token_age() -> u32 {
     300
-}
-
-/// Per-cluster substrate facts for the codegen measure jobs: the namespace/queue/PVCs/ceiling the
-/// broker's GPU Jobs run against. These are CLUSTER facts (which Kueue queue, which prewarmed-weights
-/// PVC), distinct from the domain's own frozen-command contract (that lives in the manifest's
-/// `[measure]`). Projected as the BROKER_CODEGEN_* substrate env.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MeasureSubstrate {
-    /// Namespace the GPU measure Jobs run in (BROKER_CODEGEN_NAMESPACE, required by the broker).
-    pub namespace: String,
-    /// Kueue LocalQueue (BROKER_CODEGEN_QUEUE; broker default is "crucible-measure").
-    #[serde(default)]
-    pub queue: Option<String>,
-    /// Prewarmed-weights PVC mounted RO (BROKER_CODEGEN_MODEL_PVC). Optional: unset means the GPU
-    /// jobs get no weights mount (kernel domains measure source, not a served model).
-    #[serde(default)]
-    pub model_pvc: Option<String>,
-    /// Trace-transport PVC for profile jobs (BROKER_CODEGEN_ARTIFACTS_PVC).
-    #[serde(default)]
-    pub artifacts_pvc: Option<String>,
-    /// Substrate GPU ceiling; a [measure] gpus over this is rejected at broker finalize (BROKER_CODEGEN_MAX_GPUS).
-    #[serde(default)]
-    pub max_gpus: Option<u32>,
-    /// Where the agent's edits live in the sandbox; the broker pulls this tree to build (BROKER_CODEGEN_SANDBOX_WORKDIR).
-    #[serde(default)]
-    pub sandbox_workdir: Option<String>,
-    /// Named `[clusters.<name>]` spoke the GPU jobs are delegated to (BROKER_CODEGEN_CLUSTER).
-    /// Unset = the broker's ambient client, exactly as before.
-    #[serde(default)]
-    pub cluster: Option<String>,
-}
-
-impl MeasureSubstrate {
-    /// The BROKER_CODEGEN_* substrate env (namespace/queue/PVCs/ceiling/workdir). Reference-only,
-    /// never a credential. Deliberately does NOT set BROKER_CODEGEN_WORKSPACE_PVC: mounting the
-    /// workspace at measure time shadows the candidate image's baked tree (a measurement must be a
-    /// function of the digest alone).
-    pub fn broker_env(&self) -> Vec<(String, String)> {
-        let mut env = vec![(
-            "BROKER_CODEGEN_NAMESPACE".to_string(),
-            self.namespace.clone(),
-        )];
-        if let Some(q) = &self.queue {
-            env.push(("BROKER_CODEGEN_QUEUE".to_string(), q.clone()));
-        }
-        if let Some(p) = &self.model_pvc {
-            env.push(("BROKER_CODEGEN_MODEL_PVC".to_string(), p.clone()));
-        }
-        if let Some(p) = &self.artifacts_pvc {
-            env.push(("BROKER_CODEGEN_ARTIFACTS_PVC".to_string(), p.clone()));
-        }
-        if let Some(g) = &self.max_gpus {
-            env.push(("BROKER_CODEGEN_MAX_GPUS".to_string(), g.to_string()));
-        }
-        if let Some(w) = &self.sandbox_workdir {
-            env.push(("BROKER_CODEGEN_SANDBOX_WORKDIR".to_string(), w.clone()));
-        }
-        if let Some(c) = &self.cluster {
-            env.push(("BROKER_CODEGEN_CLUSTER".to_string(), c.clone()));
-        }
-        env
-    }
 }
 
 /// The `[controller]` table: the environment-side facts the outer-loop controller needs that the
@@ -1582,22 +1514,6 @@ impl DeployProfile {
         }
         Ok(profile)
     }
-
-    /// The `[measure].cluster` entry resolved against the merged clusters map, validated:
-    /// the name resolves and its secret name is non-empty. `None` when no cluster is named.
-    pub fn measure_cluster(&self) -> Result<Option<(&str, &ClusterEntry)>> {
-        let Some(name) = self.measure.as_ref().and_then(|m| m.cluster.as_deref()) else {
-            return Ok(None);
-        };
-        let entry = self.clusters.get(name).with_context(|| {
-            format!(
-                "[measure].cluster = {name:?} does not resolve: no [clusters.{name}] in the \
-                 profile or its fleet file (clusters.toml)"
-            )
-        })?;
-        entry.validate(name)?;
-        Ok(Some((name, entry)))
-    }
 }
 
 #[cfg(test)]
@@ -1824,8 +1740,6 @@ mod tests {
         dir
     }
 
-    const MEASURE_GPU_EAST: &str = "\n[measure]\nnamespace = \"ns\"\ncluster = \"gpu-east\"\n";
-
     #[test]
     fn fleet_file_clusters_resolve_and_profile_local_wins() {
         let dir = tempdir("fleet-merge");
@@ -1838,15 +1752,13 @@ mod tests {
         let profile_path = dir.join("profile.toml");
         std::fs::write(
             &profile_path,
-            format!(
-                "{BASE}{MEASURE_GPU_EAST}[clusters.gpu-east]\nkubeconfig_secret = \"local-secret\"\n"
-            ),
+            format!("{BASE}\n[clusters.gpu-east]\nkubeconfig_secret = \"local-secret\"\n"),
         )
         .expect("write profile");
 
         let p = DeployProfile::load_with_fleet(&profile_path, None).expect("loads");
-        let (name, entry) = p.measure_cluster().expect("resolves").expect("named");
-        assert_eq!(name, "gpu-east");
+        let entry = &p.clusters["gpu-east"];
+        entry.validate("gpu-east").expect("valid");
         assert_eq!(
             entry.kubeconfig_secret, "local-secret",
             "the profile-local block must win over the fleet file"
@@ -1876,11 +1788,10 @@ mod tests {
         )
         .expect("write override");
         let profile_path = dir.join("profile.toml");
-        std::fs::write(&profile_path, format!("{BASE}{MEASURE_GPU_EAST}")).expect("write profile");
+        std::fs::write(&profile_path, BASE).expect("write profile");
 
         let p = DeployProfile::load_with_fleet(&profile_path, Some(&other)).expect("loads");
-        let (_, entry) = p.measure_cluster().expect("resolves").expect("named");
-        assert_eq!(entry.kubeconfig_secret, "explicit");
+        assert_eq!(p.clusters["gpu-east"].kubeconfig_secret, "explicit");
 
         let err =
             match DeployProfile::load_with_fleet(&profile_path, Some(&dir.join("missing.toml"))) {
@@ -1892,51 +1803,40 @@ mod tests {
     }
 
     #[test]
-    fn missing_sibling_fleet_file_is_fine_but_unresolved_cluster_errors() {
-        let dir = tempdir("fleet-missing");
-        let profile_path = dir.join("profile.toml");
-        std::fs::write(&profile_path, format!("{BASE}{MEASURE_GPU_EAST}")).expect("write profile");
-        let p = DeployProfile::load_with_fleet(&profile_path, None).expect("loads without fleet");
-        let err = p.measure_cluster().expect_err("gpu-east can't resolve");
-        assert!(err.to_string().contains("does not resolve"), "{err:#}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn no_cluster_key_reads_nothing() {
         let profile: DeployProfile = toml::from_str(BASE).expect("profile parses");
-        assert!(profile.measure_cluster().expect("ok").is_none());
         assert!(profile.clusters.is_empty());
     }
 
     #[test]
     fn cluster_entry_rejects_unknown_fields_and_empty_secret() {
-        let text = format!(
-            "{BASE}{MEASURE_GPU_EAST}[clusters.gpu-east]\nkubeconfig_secret = \"s\"\ntypo = 1\n"
-        );
+        let text = format!("{BASE}\n[clusters.gpu-east]\nkubeconfig_secret = \"s\"\ntypo = 1\n");
         assert!(toml::from_str::<DeployProfile>(&text).is_err());
 
-        let text =
-            format!("{BASE}{MEASURE_GPU_EAST}[clusters.gpu-east]\nkubeconfig_secret = \"\"\n");
+        let text = format!("{BASE}\n[clusters.gpu-east]\nkubeconfig_secret = \"\"\n");
         let p: DeployProfile = toml::from_str(&text).expect("parses");
-        let err = p.measure_cluster().expect_err("empty secret name");
+        let err = p.clusters["gpu-east"]
+            .validate("gpu-east")
+            .expect_err("empty secret name");
         assert!(err.to_string().contains("non-empty"), "{err:#}");
     }
 
     #[test]
     fn proxy_url_must_be_a_supported_scheme() {
         let text = format!(
-            "{BASE}{MEASURE_GPU_EAST}[clusters.gpu-east]\nkubeconfig_secret = \"s\"\nproxy_url = \"squid.example:3128\"\n"
+            "{BASE}\n[clusters.gpu-east]\nkubeconfig_secret = \"s\"\nproxy_url = \"squid.example:3128\"\n"
         );
         let p: DeployProfile = toml::from_str(&text).expect("parses");
-        let err = p.measure_cluster().expect_err("schemeless proxy_url");
+        let err = p.clusters["gpu-east"]
+            .validate("gpu-east")
+            .expect_err("schemeless proxy_url");
         assert!(err.to_string().contains("http:// or socks5://"), "{err:#}");
 
         let text = format!(
-            "{BASE}{MEASURE_GPU_EAST}[clusters.gpu-east]\nkubeconfig_secret = \"s\"\nproxy_url = \"http://10.0.0.1:3128\"\n"
+            "{BASE}\n[clusters.gpu-east]\nkubeconfig_secret = \"s\"\nproxy_url = \"http://10.0.0.1:3128\"\n"
         );
         let p: DeployProfile = toml::from_str(&text).expect("parses");
-        assert!(p.measure_cluster().expect("valid").is_some());
+        p.clusters["gpu-east"].validate("gpu-east").expect("valid");
     }
 
     fn kueue_profile(cluster_extra: &str, kueue_extra: &str) -> DeployProfile {

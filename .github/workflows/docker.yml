@@ -1,7 +1,7 @@
 name: Docker
 
 # Build the domain-neutral runtime image (docker/Containerfile.runtime: crucible engine +
-# crucible-broker + forge bins on the UBI/OpenShell runtime) and push it to GHCR and to
+# forge bins on the UBI/OpenShell runtime) and push it to GHCR and to
 # quay.io/crucible-ai under the same names and tags. Runs on the main line, release tags, and
 # manual dispatch (trusted refs only, never on pull_request).
 #
@@ -77,11 +77,10 @@ jobs:
 
       # The crates the image ships, staged the same way release.yml packages its assets:
       # every top-level target/release executable into prebuilt/bin/, where the Containerfile
-      # picks them up. crucible (the engine) + crucible-broker (the mediated-provisioning MCP
-      # the loop pod runs) + forge (engine-side build/deploy bins).
+      # picks them up. crucible (the engine) + forge-backed and MCP binaries.
       - name: Build release binaries
         run: |
-          cargo build --release --locked -p crucible -p crucible-broker -p forge -p buildit -p crucible-git -p crucible-jira --bins
+          cargo build --release --locked -p crucible -p buildit -p crucible-git -p crucible-jira --bins
           mkdir -p prebuilt/bin
           find target/release -maxdepth 1 -type f -executable -exec cp {} prebuilt/bin/ \;
           echo "staged binaries:" && ls -la prebuilt/bin/

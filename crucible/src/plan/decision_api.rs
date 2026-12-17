@@ -525,7 +525,7 @@ fn truncate(body: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use crate::decide::*;
+    use crate::plan::decision_api::*;
     use crucible_contract::decision::ChoiceOption;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;

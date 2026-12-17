@@ -724,10 +724,7 @@ async fn artifact_manifest_lists_local_files_and_derives_for_s3(pool: PgPool) ->
     let v: serde_json::Value = serde_json::from_slice(&body)?;
     let entries = v["entries"].as_array().expect("entries");
     let paths: Vec<&str> = entries.iter().filter_map(|e| e["path"].as_str()).collect();
-    assert_eq!(
-        paths,
-        ["RESULTS.md", "session.jsonl", "summary.json"]
-    );
+    assert_eq!(paths, ["RESULTS.md", "session.jsonl", "summary.json"]);
     assert!(entries.iter().all(|e| e["size_bytes"].is_null()));
 
     // No session evidence: an empty manifest, not a 404.

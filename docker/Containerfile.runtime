@@ -1,5 +1,5 @@
 # produces: ghcr.io/neuralmagic/crucible
-# Domain-neutral runtime image: the crucible engine + crucible-broker + forge bins on a
+# Domain-neutral runtime image: the crucible engine + forge bins on a
 # self-contained UBI10/OpenShell runtime. Crucible drives the agent directly over OpenShell
 # (podman as the compute driver), the agent runs inside the sandbox image OpenShell launches
 # at runtime, NOT in this image. No domain pack is baked in: mount one at /opt/crucible/domains
@@ -134,7 +134,7 @@ RUN curl -fsSL -o /usr/local/bin/kubectl \
     && rm -rf /tmp/helm.tar.gz /tmp/linux-amd64 \
     && kubectl version --client && helm version
 
-# crucible (engine) + crucible-broker + forge bins on PATH (staged by docker.yml).
+# crucible (engine) + forge bins on PATH (staged by docker.yml).
 COPY prebuilt/bin/ /usr/local/bin/
 # crucible_kueue, the client a pack's command and evaluate tasks import to reach crucible-kueue
 # (staged by scripts/crucible-kueue-py-stage.sh into prebuilt/python/ before this build).

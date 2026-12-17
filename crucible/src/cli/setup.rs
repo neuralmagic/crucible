@@ -1,9 +1,8 @@
 //! Resolving a run from its manifest: the agent config folded onto the CLI args, the frozen
-//! projection the broker sees, and a plan runner over the same workspace a loop run would use.
+//! projection, and a plan runner over the same workspace a run would use.
 
 use crate::agent::sandbox_env::{EnvSource, SandboxEnv, agent_visible, process_env};
 use crate::args::Args;
-use crate::control::broker;
 use crate::manifest;
 use crate::manifest::launch::Setting;
 use anyhow::{Context, Result};
@@ -11,15 +10,11 @@ use std::path::Path;
 
 pub(crate) use crate::plan::setup::Start;
 
-/// What the frozen manifest projects onto a run: the bounds the broker enforces, and the grants
-/// the capability disclosure covers.
+/// What the frozen manifest projects onto a run: the output bounds and the grants the capability
+/// disclosure covers.
 #[derive(Default)]
 pub(crate) struct FrozenProjection {
-    /// `BROKER_OUTPUTS` and friends, handed to the broker child only. The agent never sees them,
-    /// so nothing inside the sandbox can alter a bound.
-    pub(crate) broker_env: Vec<(String, String)>,
     pub(crate) disclosure: Option<crate::exposure::Covered>,
-    /// The same resolved bounds the broker is handed, for the two kinds the engine writes itself.
     pub(crate) bounds: Option<crate::outputs::RunBounds>,
 }
 
@@ -29,14 +24,12 @@ pub(crate) fn frozen_projection(
     m: &manifest::Manifest,
     pr_repo: Option<&str>,
     params: &std::collections::BTreeMap<String, String>,
-    session_log: &Path,
 ) -> Result<FrozenProjection> {
     let unbound = std::collections::BTreeMap::new();
     let bound = m.workflow.as_ref().map_or(&unbound, |w| &w.params);
     let bounds = run_bounds(&m.outputs, &m.build, pr_repo, params, bound)?;
     crate::openshell::git::write_bounds(&bounds)?;
     Ok(FrozenProjection {
-        broker_env: broker_bounds_env(&bounds, session_log)?,
         disclosure: Some(crate::exposure::covered(m)),
         bounds: Some(bounds),
     })
@@ -57,29 +50,6 @@ pub(crate) fn run_bounds(
             .context("resolving the run's [outputs] bounds")?,
         params.clone(),
     ))
-}
-
-/// Project the run's resolved output bounds into the environment the broker child reads.
-pub(crate) fn broker_bounds_env(
-    bounds: &crate::outputs::RunBounds,
-    session_log: &Path,
-) -> Result<Vec<(String, String)>> {
-    Ok(vec![
-        (
-            crucible_contract::outputs::ENV_OUTPUTS.to_string(),
-            serde_json::to_string(bounds.resolved())
-                .context("serializing the resolved output bounds")?,
-        ),
-        (
-            crucible_contract::outputs::ENV_OUTPUT_PARAMS.to_string(),
-            serde_json::to_string(bounds.params())
-                .context("serializing the run's bound parameters")?,
-        ),
-        (
-            crucible_contract::outputs::ENV_SESSION_LOG.to_string(),
-            session_log.display().to_string(),
-        ),
-    ])
 }
 
 /// The harness and model a run uses. An injected agent binding decides first: its model, and the
@@ -153,13 +123,10 @@ pub(crate) struct ResourcesWithoutSandbox {
     backend: manifest::AgentBackend,
 }
 
-/// Fold a manifest's `[agent]` config onto `Args` and, for the openshell backend, spawn the
-/// provisioning broker. Shared by the single-domain and composite run paths.
 pub(crate) fn apply_agent_cfg(
     args: &mut Args,
     agent: &manifest::AgentCfg,
     secrets: &[manifest::SecretDecl],
-    workspace: &Path,
     frozen: &FrozenProjection,
 ) -> Result<()> {
     // The rules compile is ~250ms of CPU nothing needs until the first turn's first line;
@@ -242,26 +209,6 @@ pub(crate) fn apply_agent_cfg(
         .into());
     }
     args.sandbox_resources = agent.resources.clone();
-    args.broker = agent.broker.clone();
-
-    // The provisioning broker: a run-lifetime child crucible spawns for the openshell
-    // backend, reached by the sandboxed agent over streamable-http. Only that backend can reach it,
-    // so don't spawn it for local/command.
-    if args.broker.enabled && args.agent_backend == manifest::AgentBackend::Openshell {
-        // Hand the broker the deep loop's per-workspace sandbox name, its build sync must download
-        // from the same sandbox the turns run in.
-        let run = crate::openshell::sandbox::RunId::mint();
-        let sandbox_name = crate::openshell::sandbox::name_for(workspace, &run);
-        args.sandbox_run_id = Some(run);
-        args.broker_token = broker::ensure_running(
-            &args.broker,
-            &args.env,
-            &frozen.broker_env,
-            args.control_port,
-            &sandbox_name,
-        )
-        .context("starting the provisioning broker")?;
-    }
     args.mcp_scope = agent.mcp.clone();
     Ok(())
 }
@@ -374,7 +321,6 @@ pub(crate) fn prep_plan_runner_with_params(
         m,
         m.publish.as_ref().and_then(|p| p.pr_repo.as_deref()),
         &manifest::launch::split(params).0,
-        &p.session_log,
     )?;
     loaded.checkout(start)?;
     // Default Args (as if `crucible` ran flagless) carrying the launch's own agent flags, then
@@ -387,7 +333,7 @@ pub(crate) fn prep_plan_runner_with_params(
     args.model = agent.model;
     let harness = pin_agent(&mut args, &m.agent)?;
     crate::cli::workspace::install_toolbox(p, &m.agent.toolbox_exclude, harness.spec().skills_dir)?;
-    apply_agent_cfg(&mut args, &m.agent, &m.secrets, &p.workspace, &frozen)?;
+    apply_agent_cfg(&mut args, &m.agent, &m.secrets, &frozen)?;
     start_mcp(&mut args, &m.mcp).map_err(|e| end_run_at_setup(p, e))?;
     args.workflow_frozen_injects = m.frozen_inject_pairs(&loaded.manifest_dir)?;
     args.workflow_toolbox_exclude = m.agent.toolbox_exclude.clone();
@@ -559,14 +505,8 @@ mod tests {
                 .replace("backend = \"command\"", &format!("backend = \"{backend}\""));
             let m: manifest::Manifest = toml::from_str(&text).unwrap();
             let mut a = args_from(&["crucible"]);
-            apply_agent_cfg(
-                &mut a,
-                &m.agent,
-                &m.secrets,
-                Path::new("ws"),
-                &FrozenProjection::default(),
-            )
-            .map(|()| a.sandbox_resources)
+            apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default())
+                .map(|()| a.sandbox_resources)
         };
         let resources = apply(
             "openshell",
@@ -594,14 +534,7 @@ mod tests {
     fn effort_defaults_to_medium_when_unset() {
         let m: manifest::Manifest = toml::from_str(&manifest_toml("")).unwrap();
         let mut a = args_from(&["crucible"]);
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(
             a.reasoning_effort,
             Some(crate::knobs::ReasoningEffort::Medium)
@@ -613,14 +546,7 @@ mod tests {
         let m: manifest::Manifest =
             toml::from_str(&manifest_toml("reasoning_effort = \"max\"")).unwrap();
         let mut a = args_from(&["crucible"]);
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.reasoning_effort, Some(crate::knobs::ReasoningEffort::Max));
     }
 
@@ -628,26 +554,12 @@ mod tests {
     fn harness_defaults_to_claude_and_manifest_sets_it() {
         let m: manifest::Manifest = toml::from_str(&manifest_toml("")).unwrap();
         let mut a = args_from(&["crucible"]);
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.harness(), crate::knobs::Harness::Claude);
 
         let m: manifest::Manifest = toml::from_str(&manifest_toml("harness = \"pi\"")).unwrap();
         let mut a = args_from(&["crucible"]);
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.harness(), crate::knobs::Harness::Pi);
     }
 
@@ -655,14 +567,7 @@ mod tests {
     fn cli_harness_beats_the_manifest() {
         let m: manifest::Manifest = toml::from_str(&manifest_toml("harness = \"pi\"")).unwrap();
         let mut a = args_from(&["crucible", "--harness", "claude"]);
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.harness(), crate::knobs::Harness::Claude);
     }
 
@@ -672,14 +577,7 @@ mod tests {
             toml::from_str(&manifest_toml("model = \"claude-haiku-4-5\"")).unwrap();
         let mut a = args_from(&["crucible"]);
         assert_eq!(a.model(), crate::knobs::Harness::Claude.default_model());
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.model(), "claude-haiku-4-5");
     }
 
@@ -690,14 +588,7 @@ mod tests {
         let m: manifest::Manifest =
             toml::from_str(&manifest_toml("model = \"claude-haiku-4-5\"")).unwrap();
         let mut a = args_from(&["crucible", "--model", "gpt-5.6-luna"]);
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.model(), "gpt-5.6-luna");
     }
 
@@ -712,14 +603,7 @@ mod tests {
         ))
         .unwrap();
         let mut a = args_from(&["crucible"]);
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.harness(), crate::knobs::Harness::Codex);
         assert_eq!(a.codex.model.as_deref(), Some("gpt-5.6-sol"));
         assert_eq!(a.codex.auth, manifest::CodexAuthMode::Api);
@@ -747,14 +631,7 @@ mod tests {
         let m: manifest::Manifest =
             toml::from_str(&manifest_toml("reasoning_effort = \"high\"")).unwrap();
         let mut a = args_from(&["crucible", "--effort", "low"]);
-        apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        )
-        .unwrap();
+        apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default()).unwrap();
         assert_eq!(a.reasoning_effort, Some(crate::knobs::ReasoningEffort::Low));
     }
 
@@ -782,13 +659,7 @@ mod tests {
         )
         .unwrap();
         let mut a = args_from(&["crucible"]);
-        let result = apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        );
+        let result = apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default());
         unsafe {
             std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
         }
@@ -826,13 +697,7 @@ mod tests {
         )
         .unwrap();
         let mut a = args_from(&["crucible"]);
-        let result = apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        );
+        let result = apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default());
         unsafe {
             std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
         }
@@ -884,13 +749,7 @@ mod tests {
         )
         .unwrap();
         let mut a = args_from(&["crucible"]);
-        let result = apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        );
+        let result = apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default());
         unsafe {
             std::env::remove_var("JIRA_TOKEN");
             std::env::remove_var("REGISTRY_TOKEN");
@@ -929,13 +788,7 @@ mod tests {
 
         let m: manifest::Manifest = toml::from_str(&manifest_toml("")).unwrap();
         let mut a = args_from(&["crucible"]);
-        let result = apply_agent_cfg(
-            &mut a,
-            &m.agent,
-            &m.secrets,
-            Path::new("ws"),
-            &FrozenProjection::default(),
-        );
+        let result = apply_agent_cfg(&mut a, &m.agent, &m.secrets, &FrozenProjection::default());
         unsafe {
             std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
         }
@@ -945,61 +798,6 @@ mod tests {
             a.env.is_empty(),
             "no relay for the command backend: {:?}",
             a.env
-        );
-    }
-
-    #[test]
-    fn the_broker_projection_carries_the_declared_bounds_and_the_runs_params() {
-        let m: manifest::Manifest = toml::from_str(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "openshell"
-            goal = "g"
-            [outputs.tracker-comment]
-            count = 3
-            target = { open = { scope = "PROJ-*", param = "issue_key" } }
-        "#,
-        )
-        .expect("manifest parses");
-        let params =
-            std::collections::BTreeMap::from([("issue_key".to_string(), "PROJ-9".to_string())]);
-        let bounds = run_bounds(
-            &m.outputs,
-            &m.build,
-            None,
-            &params,
-            &std::collections::BTreeMap::new(),
-        )
-        .expect("resolves");
-        let env =
-            broker_bounds_env(&bounds, Path::new("/run/state/session.jsonl")).expect("projects");
-        let get = |k: &str| {
-            env.iter()
-                .find(|(name, _)| name == k)
-                .map(|(_, v)| v.as_str())
-                .unwrap_or_else(|| panic!("{k} missing from the projection"))
-        };
-        let resolved: crucible_contract::outputs::ResolvedOutputs =
-            serde_json::from_str(get(crucible_contract::outputs::ENV_OUTPUTS))
-                .expect("the broker deserializes what the engine wrote");
-        let tracker = resolved
-            .get(crucible_contract::outputs::OutputKind::TrackerComment)
-            .expect("declared kind");
-        assert_eq!(tracker.count, 3);
-        assert!(
-            resolved
-                .get(crucible_contract::outputs::OutputKind::GpuCapture)
-                .is_some_and(|b| b.count > 0)
-        );
-        let bound: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(get(crucible_contract::outputs::ENV_OUTPUT_PARAMS))
-                .expect("params json");
-        assert_eq!(bound.get("issue_key").map(String::as_str), Some("PROJ-9"));
-        assert_eq!(
-            get(crucible_contract::outputs::ENV_SESSION_LOG),
-            "/run/state/session.jsonl"
         );
     }
 
@@ -1035,24 +833,14 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
             let loaded = crate::plan::setup::load(&manifest_path, None, &supplied)?;
-            let frozen = frozen_projection(
-                &loaded.manifest,
-                None,
-                &supplied,
-                &dir.join("session.jsonl"),
-            )?;
-            let (_, outputs) = frozen
-                .broker_env
-                .iter()
-                .find(|(name, _)| name == crucible_contract::outputs::ENV_OUTPUTS)
-                .expect("projected");
-            let resolved: crucible_contract::outputs::ResolvedOutputs =
-                serde_json::from_str(outputs).expect("the broker reads what the engine wrote");
-            let projected = resolved
+            let frozen = frozen_projection(&loaded.manifest, None, &supplied)?;
+            let bounds = frozen.bounds.expect("bounds");
+            let projected = bounds
+                .resolved()
                 .get(crucible_contract::outputs::OutputKind::DraftPr)
                 .expect("declared")
                 .count;
-            let mut tally = crate::outputs::OutputTally::new(frozen.bounds.expect("bounds"), None);
+            let mut tally = crate::outputs::OutputTally::new(bounds, None);
             let admitted = std::iter::repeat_with(|| {
                 tally.admit(
                     "test",

@@ -436,13 +436,30 @@ pub fn deliver(
         serde_json::from_slice(&bytes).map_err(ReportError::Decode)?;
     let body = payload(&report, template, selection, Limits::from_env()?)?;
     let url = std::env::var("SLACK_WEBHOOK_URL").map_err(|_| ReportError::MissingWebhook)?;
-    crate::slack::post(&url, &body).map_err(ReportError::Delivery)?;
+    post_slack(&url, &body).map_err(ReportError::Delivery)?;
     Ok(r#"{"status":"delivered"}"#.to_string())
+}
+
+fn post_slack(url: &str, body: &serde_json::Value) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| format!("building Slack client: {e}"))?;
+    let response = client
+        .post(url)
+        .json(body)
+        .send()
+        .map_err(|e| format!("posting Slack report: {e}"))?;
+    response
+        .status()
+        .is_success()
+        .then_some(())
+        .ok_or_else(|| format!("Slack rejected report with {}", response.status()))
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::report::*;
+    use crate::plan::report::*;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
 

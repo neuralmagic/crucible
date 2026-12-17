@@ -5,7 +5,6 @@ FORBIDDEN='(^|[^a-zA-Z0-9_-])(aws-lc-sys|aws-lc-rs|ring|rustls|tokio-rustls|rust
 PACKAGES=(
     crucible
     crucible-controller
-    crucible-broker
     forge
     buildit
     crucible-kueue

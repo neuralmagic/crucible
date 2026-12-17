@@ -298,43 +298,6 @@ pub const AWS_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs
 /// session token siblings.
 pub const AWS_PRIMARY_CRED: &str = "AWS_ACCESS_KEY_ID";
 
-/// The static provider carrying the broker's per-run bearer token. Its profile is endpointless:
-/// the credential boundary comes from the sandbox policy's broker endpoint, which carries a
-/// `credential_binding` naming this provider. The sandbox only ever sees the
-/// `openshell:resolve:env:` placeholder; the proxy resolves it to the real token at egress, for
-/// the broker endpoint alone.
-pub static BROKER_PROVIDER_NAME: ProviderName = ProviderName::new("crucible-broker");
-
-/// The custom (crucible-imported) profile id backing [`BROKER_PROVIDER_NAME`].
-pub const BROKER_PROFILE_ID: &str = "crucible-broker";
-
-/// The credential env key the profile declares; the gateway issues the sandbox its placeholder
-/// under this name.
-pub const BROKER_CRED_KEY: &str = "BROKER_TOKEN";
-
-/// The placeholder the sandbox sends in place of the broker token.
-#[cfg(test)]
-pub fn broker_token_placeholder() -> String {
-    format!(
-        "{}{}",
-        openshell_core::secrets::PLACEHOLDER_PREFIX_PUBLIC,
-        BROKER_CRED_KEY
-    )
-}
-
-/// The endpointless `crucible-broker` profile: one required bearer credential, no endpoints, no
-/// refresh (the token is per-run static).
-pub fn broker_profile() -> openshell_core::proto::ProviderProfile {
-    env_credential_profile(
-        BROKER_PROFILE_ID,
-        "Crucible broker",
-        "Per-run bearer token for the loop-pod provisioning broker",
-        "Broker bearer token",
-        BROKER_CRED_KEY,
-        HeaderPlacement::Bearer,
-    )
-}
-
 /// A model API key, held as a static credential on its own endpointless provider. The policy
 /// binds it to the inference endpoint, so the sandbox env carries only the placeholder the
 /// gateway issues under the variable the harness reads, and the proxy swaps in the key on that
@@ -673,33 +636,8 @@ mod tests {
     }
 
     #[test]
-    fn the_broker_profile_is_an_endpointless_bearer_credential_on_its_own_key() {
-        let profile = broker_profile();
-        assert_eq!(profile.id, BROKER_PROFILE_ID);
-        assert!(
-            profile.endpoints.is_empty(),
-            "the policy's credential_binding is the boundary"
-        );
-        let [credential] = profile.credentials.as_slice() else {
-            panic!("one credential: {:?}", profile.credentials);
-        };
-        assert_eq!(credential.env_vars, vec![BROKER_CRED_KEY.to_string()]);
-        assert_eq!(credential.auth_style, "bearer");
-        assert_eq!(credential.header_name, "authorization");
-        assert!(credential.required);
-        assert_eq!(
-            broker_profile().credentials[0].description,
-            "Broker bearer token"
-        );
-    }
-
-    #[test]
     fn each_inference_key_is_an_endpointless_credential_under_its_harness_variable() {
-        let mut names = vec![
-            PROVIDER_NAME.as_str(),
-            BROKER_PROVIDER_NAME.as_str(),
-            AWS_PROVIDER_NAME.as_str(),
-        ];
+        let mut names = vec![PROVIDER_NAME.as_str(), AWS_PROVIDER_NAME.as_str()];
         for (var, env, auth_style, header_name) in [
             (
                 InferenceKeyVar::Anthropic,

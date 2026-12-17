@@ -2,9 +2,9 @@
 //! port, and hand each sandbox its own bearer token through the server's token file (see
 //! [`crucible_contract::mcp`]).
 
-use crate::control::broker::{mint_token, port_open};
 use crate::manifest::{McpCfg, McpLog};
 use anyhow::{Context, Result};
+use crucible::openshell::port_open;
 use crucible_contract::mcp::{self as wire, TokenHolder, TokenMap};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -323,13 +323,19 @@ pub(crate) fn grant_all<'a>(
         .collect()
 }
 
+fn mint_token() -> Result<String> {
+    let mut bytes = [0u8; 24];
+    crucible_crypto::fill_random(&mut bytes).context("minting an MCP bearer token")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::control::broker::port_open;
     use crate::control::mcp::{
         STDERR_LINE_CHARS, STDERR_TAIL, StartError, StderrTail, grant_all, start,
     };
     use crate::manifest::{McpCfg, McpLog};
+    use crucible::openshell::port_open;
     use std::sync::{Arc, Mutex};
 
     /// What a server's stderr copy wrote, for a test to read.

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crucible_broker::decide::{DecideError, Endpoint, decide};
+use crate::plan::decision_api::{DecideError, Endpoint, decide};
 use crucible_contract::TransportCause;
 use crucible_contract::decision::{CompiledQuestion, QuestionId};
 use crucible_contract::inference::{ENV_INFERENCE, InferenceRole};

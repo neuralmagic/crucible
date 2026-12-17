@@ -492,28 +492,13 @@ async fn try_turn(
         None => false,
     };
 
-    // 2c. Broker token hardening: the per-run bearer token becomes a static credential on the
-    //     `crucible-broker` provider, and the sandbox's `.mcp.json` carries only the
-    //     `openshell:resolve:env:` placeholder. The proxy resolves it at egress, solely for the
-    //     policy endpoint bound to this provider (the step-4 `credential_binding`), so the real
-    //     token never enters the sandbox and a leaked placeholder resolves nowhere else.
     let agent_servers = crate::openshell::agent_servers::AgentServers::from_env()
         .context("reading the run's agent servers")?;
-    agent_servers.check_names(
-        turn.broker.enabled.then_some(turn.broker.name.as_str()),
-        turn.mcp.iter().map(|s| s.key.as_str()),
-    )?;
-    let broker_auth = BrokerAuth::resolve(turn.broker.enabled, turn.broker_token);
-    if let Some(token) = turn.broker_token {
-        redactor.add(token);
-    }
+    agent_servers.check_names(turn.mcp.iter().map(|s| s.key.as_str()))?;
     for (key, value) in turn.agent.env {
         if turn.relayed_secrets.values().any(|var| var == key) {
             redactor.add(value);
         }
-    }
-    if let (BrokerAuth::Provider, Some(token)) = (&broker_auth, turn.broker_token) {
-        ensure_static_provider(&gw, &StaticProvider::broker(), token).await?;
     }
 
     // 2d. The run's MCP servers that take agent tokens: each a token-grant provider whose tokens
@@ -536,10 +521,7 @@ async fn try_turn(
     //    turn killed mid-create, or whose cleanup delete failed, leaves the name behind, and a
     //    bare create then fails "already exists" for the rest of the run. Clearing it makes
     //    create idempotent. Labels make the sandbox discoverable via `list --selector`.
-    let name = match turn.run_id {
-        Some(run) => sandbox::name_for(&p.workspace, run),
-        None => sandbox::fresh_name_for(&p.workspace),
-    };
+    let name = sandbox::fresh_name_for(&p.workspace);
     tracing::Span::current().record("sandbox", name.as_str());
     let basename = workdir_basename(p)?;
     let _ = gw.delete_sandbox(&name).await;
@@ -567,7 +549,6 @@ async fn try_turn(
     if aws_provider {
         providers.push(provider::AWS_PROVIDER_NAME.clone());
     }
-    providers.extend(broker_auth.provider().cloned());
     providers.extend(model_key.as_ref().map(|k| k.var.provider_name().clone()));
     providers.extend(agent_servers.iter().map(|s| s.provider_name()));
     let sandbox_id = gw
@@ -607,36 +588,6 @@ async fn try_turn(
         };
         let ev = redactor.event(&raw);
         sink("", RawStream::Stderr, Some(&ev));
-    }
-
-    // 3b. Hand the broker this turn's boundary: a fresh token at `<storage>/turn-token`. The
-    //     broker's per-turn candidate budget resets when the value changes. Best-effort, on a
-    //     host without the forge storage dir (a laptop run) the budget just stays uncapped.
-    //     Alongside it, this turn's W3C traceparent at `<storage>/turn-traceparent`: the broker is
-    //     run-lifetime, so it reads the per-turn parent from this file fresh per call (a static pod
-    //     env would collapse every turn's broker spans onto the first turn's trace).
-    if turn.broker.enabled {
-        if let Err(e) = write_turn_token().await {
-            let raw = AgentEvent::Raw {
-                text: format!("turn-token write failed (candidate budget stays uncapped): {e:#}"),
-                stream: RawStream::Stderr,
-            };
-            let ev = redactor.event(&raw);
-            sink("", RawStream::Stderr, Some(&ev));
-        }
-        if let Err(e) = write_traceparent_files(
-            &forge::storage_root(),
-            crate::agent::engine::current_trace_env(),
-        )
-        .await
-        {
-            let raw = AgentEvent::Raw {
-                text: format!("turn-traceparent write failed (broker spans self-root): {e:#}"),
-                stream: RawStream::Stderr,
-            };
-            let ev = redactor.event(&raw);
-            sink("", RawStream::Stderr, Some(&ev));
-        }
     }
 
     // In-process OTLP collector for the sandboxed turn: binds `0.0.0.0` on the turn pod so the
@@ -685,30 +636,9 @@ async fn try_turn(
 
     // Best-effort sandbox teardown from here on, so a mid-turn failure still cleans up.
     let result: Result<f64> = async {
-        // 4. Egress policy (deny-by-default; merge domain extras over the built-ins). The
-        //    broker endpoint is auto-appended when the broker is enabled, and
-        //    the collector's egress rule is appended when on.
         let driver = turn.compute_driver;
-        let broker_url = if turn.broker.enabled {
-            Some(crate::manifest::resolve_broker_url(
-                turn.broker,
-                driver.broker_host(),
-            ))
-        } else {
-            None
-        };
-        let broker_ep = match &broker_url {
-            Some(url) => Some(
-                crate::manifest::broker_endpoint_from_url(url)
-                    .context("deriving broker egress endpoint from resolved URL")?,
-            ),
-            None => None,
-        };
-        let mut endpoints = policy::resolve_endpoints(
-            turn.openshell,
-            &policy::default_endpoints(harness),
-            broker_ep.as_ref(),
-        );
+        let mut endpoints =
+            policy::resolve_endpoints(turn.openshell, &policy::default_endpoints(harness));
         if let Some(c) = &collector {
             endpoints.push(c.sandbox_egress(driver.broker_host()));
         }
@@ -739,21 +669,12 @@ async fn try_turn(
             .map(|s| (s, format!("http://{}:{}/mcp", driver.broker_host(), s.port)))
             .collect();
         for (_, url) in &mcp {
-            let ep = crate::manifest::broker_endpoint_from_url(url)?.to_string();
+            let ep = crucible::openshell::endpoint::endpoint_from_url(url)?.to_string();
             if !endpoints.contains(&ep) {
                 endpoints.push(ep);
             }
         }
-        let mut credential_bindings: Vec<grpc::EndpointCredentialBinding> = broker_ep
-            .as_ref()
-            .zip(broker_auth.provider())
-            .map(|(ep, provider)| grpc::EndpointCredentialBinding {
-                host: ep.host.clone(),
-                port: ep.port,
-                provider: provider.clone(),
-            })
-            .into_iter()
-            .collect();
+        let mut credential_bindings: Vec<grpc::EndpointCredentialBinding> = Vec::new();
         for ep in agent_servers
             .iter()
             .map(|s| s.egress_endpoint().to_string())
@@ -859,16 +780,6 @@ async fn try_turn(
         )
         .await?;
 
-        // 7b. Seed the harness's pre-exec files (claude: `.mcp.json` toward the provisioning
-        //     broker and the turn's `[mcp]` servers, loaded via `--mcp-config`). The URLs were
-        //     resolved in step 4 so each URL and its egress entry agree. Each `[mcp]` server gets
-        //     a fresh token naming this sandbox and its workdir.
-        let seed_token = match &broker_auth {
-            BrokerAuth::Provider => {
-                Some(issued_placeholder(&gw, &name, provider::BROKER_CRED_KEY, &cancel).await?)
-            }
-            BrokerAuth::None => turn.broker_token.map(str::to_string),
-        };
         let tokens = crate::control::mcp::grant_all(
             mcp.iter().map(|(s, _)| *s),
             &name,
@@ -877,19 +788,15 @@ async fn try_turn(
         for token in &tokens {
             redactor.add(token);
         }
-        let mut servers: Vec<McpServer<'_>> = broker_url
+        let mut servers: Vec<McpServer<'_>> = mcp
             .iter()
-            .map(|url| McpServer {
-                name: &turn.broker.name,
+            .zip(&tokens)
+            .map(|((s, url), token)| McpServer {
+                name: &s.key,
                 url,
-                token: seed_token.as_deref(),
+                token: Some(token),
             })
             .collect();
-        servers.extend(mcp.iter().zip(&tokens).map(|((s, url), token)| McpServer {
-            name: &s.key,
-            url,
-            token: Some(token),
-        }));
         servers.extend(agent_servers.iter().map(|s| McpServer {
             name: s.server.name.as_str(),
             url: &s.server.url,
@@ -1253,9 +1160,6 @@ async fn try_turn(
     .await;
 
     // 10. Per-turn-fresh: delete the sandbox unless retrieval failed and it is the recovery copy.
-    //     Clear the
-    //     turn-token too: an empty token means uncapped, so the engine's own post-turn broker
-    //     calls (the gate's rungs) never inherit a turn budget the agent already spent.
     if !matches!(&result, Err(e) if e.downcast_ref::<OpenshellCliError>().is_some_and(|e| matches!(e, OpenshellCliError::WorkspaceRecovery { .. })))
     {
         let _ = gw.delete_sandbox(&name).await;
@@ -1265,7 +1169,6 @@ async fn try_turn(
             tracing::warn!("revoking {name}'s token on [mcp.{}]: {e:#}", server.key);
         }
     }
-    let _ = fs::write(forge::storage_root().join("turn-token"), "").await;
     result
 }
 
@@ -1399,31 +1302,6 @@ fn binds_sandboxes(
         .and(target)
 }
 
-/// How the sandbox authenticates to the run's broker.
-#[derive(Debug, PartialEq, Eq)]
-enum BrokerAuth {
-    /// No broker provider this turn: the seed carries whatever token the run holds, in clear.
-    None,
-    Provider,
-}
-
-impl BrokerAuth {
-    fn resolve(enabled: bool, token: Option<&str>) -> Self {
-        match (enabled, token) {
-            (true, Some(_)) => BrokerAuth::Provider,
-            _ => BrokerAuth::None,
-        }
-    }
-
-    /// The gateway provider the sandbox attaches and the broker endpoint binds to.
-    fn provider(&self) -> Option<&'static grpc::ProviderName> {
-        match self {
-            BrokerAuth::Provider => Some(&provider::BROKER_PROVIDER_NAME),
-            BrokerAuth::None => None,
-        }
-    }
-}
-
 /// An endpointless static-credential provider: its profile, its provider name, and the credential
 /// key its placeholder resolves through.
 struct StaticProvider {
@@ -1433,14 +1311,6 @@ struct StaticProvider {
 }
 
 impl StaticProvider {
-    fn broker() -> Self {
-        Self {
-            profile: provider::broker_profile(),
-            name: provider::BROKER_PROVIDER_NAME.clone(),
-            cred_key: provider::BROKER_CRED_KEY,
-        }
-    }
-
     fn inference(var: provider::InferenceKeyVar) -> Self {
         Self {
             profile: var.profile(),
@@ -1811,56 +1681,6 @@ pub(crate) fn inference_env(
             env.set(EnvSource::Inference, var, url);
         }
     }
-}
-
-/// Write this turn's boundary token where the broker's candidate budget reads it
-/// (`<forge storage>/turn-token`). pid + wall-clock nanos: unique per turn without global state.
-async fn write_turn_token() -> Result<()> {
-    let dir = forge::storage_root();
-    fs::create_dir_all(&dir)
-        .await
-        .with_context(|| format!("creating forge storage dir {}", dir.display()))?;
-    let path = dir.join("turn-token");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    fs::write(&path, format!("{}-{nanos}", std::process::id()))
-        .await
-        .with_context(|| format!("writing turn token {}", path.display()))
-}
-
-/// Write this turn's W3C traceparent (and tracestate) into `dir` (`<forge storage>` in practice),
-/// where the run-lifetime broker reads it fresh per call so broker spans graft under THIS turn's
-/// root span. A not-recording turn (`env` = `None`) REMOVES both files: leaving the previous turn's
-/// traceparent in place would parent this turn's broker calls onto the old trace. A turn without a
-/// tracestate likewise clears the stale one. `dir` is a parameter so the contract is unit-testable.
-async fn write_traceparent_files(
-    dir: &std::path::Path,
-    env: Option<(String, Option<String>)>,
-) -> Result<()> {
-    let tp_path = dir.join("turn-traceparent");
-    let ts_path = dir.join("turn-tracestate");
-    let Some((traceparent, tracestate)) = env else {
-        let _ = fs::remove_file(&tp_path).await;
-        let _ = fs::remove_file(&ts_path).await;
-        return Ok(());
-    };
-    fs::create_dir_all(dir)
-        .await
-        .with_context(|| format!("creating forge storage dir {}", dir.display()))?;
-    fs::write(&tp_path, traceparent)
-        .await
-        .with_context(|| format!("writing turn traceparent {}", tp_path.display()))?;
-    match tracestate {
-        Some(ts) => fs::write(&ts_path, ts)
-            .await
-            .with_context(|| format!("writing turn tracestate {}", ts_path.display()))?,
-        None => {
-            let _ = fs::remove_file(&ts_path).await;
-        }
-    }
-    Ok(())
 }
 
 /// Pull the agent's transcript back once, graft tool spans + (opt-in) content logs onto the turn
@@ -2293,26 +2113,6 @@ mod tests {
         );
         assert!(binds_sandboxes(Some(" "), Some(target())).is_none());
         assert!(binds_sandboxes(Some(endpoint), None).is_none());
-    }
-
-    #[test]
-    fn the_broker_auth_uses_the_issued_provider_placeholder_whenever_enabled_with_a_token() {
-        use crate::openshell::run::BrokerAuth;
-        assert_eq!(BrokerAuth::resolve(true, Some("t")), BrokerAuth::Provider);
-        assert_eq!(BrokerAuth::resolve(true, None), BrokerAuth::None);
-        assert_eq!(BrokerAuth::resolve(false, Some("t")), BrokerAuth::None);
-        assert_eq!(
-            BrokerAuth::resolve(true, Some("t")).provider(),
-            Some(&crate::openshell::provider::BROKER_PROVIDER_NAME)
-        );
-        assert_eq!(BrokerAuth::None.provider(), None);
-        assert_eq!(
-            crate::openshell::provider::broker_token_placeholder(),
-            format!(
-                "{}BROKER_TOKEN",
-                openshell_core::secrets::PLACEHOLDER_PREFIX_PUBLIC
-            )
-        );
     }
 
     use crate::openshell::run::*;
@@ -2863,11 +2663,10 @@ mod tests {
             Some(OPENAI_KEY),
             Some("http://vllm.internal:8000/v1"),
         );
-        let broker = provider::broker_token_placeholder();
         let servers = [McpServer {
-            name: "broker",
-            url: "http://host.openshell.internal:8849/mcp",
-            token: Some(&broker),
+            name: "jira",
+            url: "http://host.openshell.internal:8850/mcp",
+            token: Some(PLACEHOLDER),
         }];
         for (harness, _, sandbox_auth) in keyed_turns() {
             let agent = agent(harness, "claude-opus-4-6", &codex);
@@ -3033,39 +2832,6 @@ mod tests {
                 "{harness:?}"
             );
         }
-    }
-
-    /// A non-recording turn CLEARS the per-turn traceparent channel, a stale file would parent
-    /// the broker's calls onto the previous turn's trace.
-    #[tokio::test]
-    async fn traceparent_files_written_then_cleared_when_not_recording() {
-        let dir = std::env::temp_dir().join(format!("turn-tp-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir).await;
-        let tp = dir.join("turn-traceparent");
-        let ts = dir.join("turn-tracestate");
-
-        // Recording turn: both files land.
-        write_traceparent_files(
-            &dir,
-            Some(("00-aaaa-bbbb-01".to_string(), Some("vendor=1".to_string()))),
-        )
-        .await
-        .unwrap();
-        assert_eq!(fs::read_to_string(&tp).await.unwrap(), "00-aaaa-bbbb-01");
-        assert_eq!(fs::read_to_string(&ts).await.unwrap(), "vendor=1");
-
-        // Recording turn without a tracestate: the stale tracestate clears.
-        write_traceparent_files(&dir, Some(("00-cccc-dddd-01".to_string(), None)))
-            .await
-            .unwrap();
-        assert_eq!(fs::read_to_string(&tp).await.unwrap(), "00-cccc-dddd-01");
-        assert!(!ts.exists(), "stale tracestate cleared");
-
-        // Not-recording turn: BOTH files clear (never inherit the previous turn's trace).
-        write_traceparent_files(&dir, None).await.unwrap();
-        assert!(!tp.exists(), "stale traceparent cleared");
-        assert!(!ts.exists());
-        let _ = fs::remove_dir_all(&dir).await;
     }
 
     #[test]

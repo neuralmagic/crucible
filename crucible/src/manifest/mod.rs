@@ -3,7 +3,6 @@
 //! repo is config, not Rust. Unknown keys are rejected (typo protection).
 
 mod backend;
-mod broker;
 mod capability;
 mod deploy;
 mod dispatch;
@@ -23,7 +22,6 @@ pub mod variant;
 
 use crate::plan::workflow::WorkflowCfg;
 pub use backend::{AgentBackend, UnknownBackend};
-pub use broker::{BrokerCfg, broker_endpoint_from_url, broker_port, resolve_broker_url};
 pub use capability::{CapabilitiesCfg, CredentialContext};
 pub use deploy::DeployCfg;
 pub use dispatch::{ClusterName, ClusterNameError, DispatchCfg};
@@ -82,10 +80,6 @@ pub enum ManifestError {
          the checked-out ref would supply its own manifest"
     )]
     RefWithManifestInWorkspace { workspace: String },
-    #[error(
-        "[agent.broker].bin is required when the broker is enabled (the domain's broker binary)"
-    )]
-    BrokerBinRequired,
     #[error("[agent.sandbox] name {name:?} must be 1..=64 characters of [a-z0-9_-]")]
     SandboxName { name: String },
     #[error("[agent.sandbox.{name}] needs a non-empty image")]
@@ -751,9 +745,6 @@ pub struct AgentCfg {
     /// GPUs, CPU and memory for the `openshell` backend's sandbox.
     #[serde(default)]
     pub resources: SandboxResources,
-    /// The loop-pod provisioning broker. Off unless a domain opts in.
-    #[serde(default)]
-    pub broker: BrokerCfg,
     /// The `[mcp]` servers turns without a named sandbox reach. Empty reaches none.
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -774,8 +765,8 @@ pub struct AgentCfg {
 pub const MODEL_API_KEY_ENVS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 
 /// One `[agent.sandbox.<name>]`: the image a task's sandbox starts from, the declared env secrets
-/// and `[[agent.relay]]` files passed in (every other one is withheld), whether it reaches the
-/// broker, and egress endpoints added to `[agent.openshell]`'s.
+/// and `[[agent.relay]]` files passed in (every other one is withheld), and egress endpoints added
+/// to `[agent.openshell]`'s.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxProfile {
@@ -786,9 +777,6 @@ pub struct SandboxProfile {
     /// `[[agent.relay]]` destinations. Empty relays no file in.
     #[serde(default)]
     pub relays: Vec<String>,
-    /// Whether the turn reaches the `[agent.broker]`.
-    #[serde(default)]
-    pub broker: bool,
     /// The `[mcp]` servers the turn reaches. Empty reaches none.
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -905,9 +893,6 @@ pub enum CodexAuthMode {
 }
 
 fn validate_common(c: &Manifest, workflow: &Option<WorkflowCfg>) -> Result<()> {
-    if c.agent.broker.enabled && c.agent.broker.bin.is_empty() {
-        return Err(ManifestError::BrokerBinRequired.into());
-    }
     validate_edition(c, workflow)?;
     validate_carry_forward(&c.workspace.carry_forward)?;
     validate_artifacts(&c.workspace.artifact)?;
@@ -2246,30 +2231,6 @@ workflow(type = "playbook", tasks = [options, work])
     }
 
     #[test]
-    fn broker_enabled_requires_bin() {
-        // Each domain ships its own broker binary (it injects the domain resolver into the generic
-        // crucible-broker engine), so there's no default bin: enabling the broker without naming one
-        // is a config error caught at load, not a silent spawn of the empty string.
-        let base = r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "openshell"
-            goal = "g"
-            [agent.broker]
-            enabled = true
-        "#;
-        let m: Manifest = toml::from_str(base).unwrap();
-        assert!(
-            m.validate().is_err(),
-            "enabled broker with no bin must fail validation"
-        );
-        let m2: Manifest =
-            toml::from_str(&format!("{base}\n            bin = \"my-domain-broker\"")).unwrap();
-        assert!(m2.validate().is_ok(), "naming the bin satisfies it");
-    }
-
-    #[test]
     fn config_only_fixture_parses() {
         let dir = fixture_domains().join("beta");
         let m = Manifest::load(&dir.join("crucible.toml")).expect("beta manifest parses");
@@ -2277,7 +2238,6 @@ workflow(type = "playbook", tasks = [options, work])
         assert!(dir.join(goal).exists(), "goal_file {goal} exists");
         let prompt = m.agent.method_prompt.as_ref().expect("method_prompt");
         assert!(dir.join(prompt).exists(), "method_prompt {prompt} exists");
-        assert!(!m.agent.broker.enabled, "broker off in the skeleton");
     }
 
     /// An issue-overlay pack with a frozen judge harness (the alpha issue fixture) must parse +
@@ -2443,10 +2403,7 @@ workflow(type = "playbook", tasks = [options, work])
         let go = &m.agent.sandbox["go"];
         assert_eq!(go.image, "ghcr.io/acme/sandbox-go@sha256:bb");
         assert_eq!(go.secrets, ["jira"]);
-        assert!(
-            go.relays.is_empty() && !go.broker,
-            "nothing else unless listed"
-        );
+        assert!(go.relays.is_empty(), "nothing else unless listed");
         assert_eq!(go.endpoints, ["proxy.golang.org:443:read-only"]);
         let crate::plan::ir::TaskKind::Agent { sandbox, .. } =
             &m.workflow.as_ref().unwrap().tasks[0].task

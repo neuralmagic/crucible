@@ -194,7 +194,7 @@ pub fn render_review(template: &str, context: &Value) -> Result<String, String> 
         .get_template("review")
         .map_err(|e| format!("review template: {e}"))?;
     template
-        .render(crucible_broker::report::template_value(context))
+        .render(crate::plan::report::template_value(context))
         .map_err(|e| format!("rendering the review: {e}"))
 }
 

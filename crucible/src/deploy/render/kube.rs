@@ -9,7 +9,7 @@ use crate::openshell::gateway::{
 };
 use crate::openshell::grpc::GATEWAY_PORT;
 use anyhow::{Context, Result};
-use crucible_contract::driver_env::{BrokerEnv, SandboxDriverEnv};
+use crucible_contract::driver_env::{BROKER_SANDBOX_WORKDIR, SandboxDriverEnv};
 use crucible_contract::pack_tree::{DELIVERY_BUDGET_BYTES, PackFilePath, encode_tarball, walk_dir};
 use k8s_openapi::api::admissionregistration::v1 as admission;
 use k8s_openapi::api::core::v1 as core;
@@ -78,10 +78,6 @@ const CONTROL_PORT: u16 = 7777;
 /// The `crucible ps` selector every rendered loop pod carries, so listing needs no per-domain wiring.
 /// The shared `key=value` literal lives in `crucible-contract` (both crates select on it).
 pub use crucible_contract::MANAGED_BY_SELECTOR as MANAGED_BY_LABEL;
-/// Trace-transport mount: profile jobs write $OUT here and the in-pod broker reads (then deletes)
-/// it from the same path, so the loop pod mounts the same claim writable. Must match the broker's
-/// BROKER_CODEGEN_ARTIFACTS_MOUNT default.
-const ARTIFACTS_MOUNT: &str = "/artifacts";
 /// Mount + file for the IRSA web-identity token (publish-on-keep, the gateway's sandbox role).
 const AWS_TOKEN_DIR: &str = "/var/run/secrets/aws";
 const AWS_TOKEN_PATH: &str = AWS_WEB_IDENTITY_TOKEN_PATH;
@@ -951,23 +947,14 @@ impl Renderer<'_> {
         // contract, engine-known, not a domain name, so the engine projects them).
         env.extend(driver_image_env(self.profile)?);
 
-        // Broker / composite wiring (manifest-derived, the broker IS the engine, so these are generic).
-        // BROKER_BUILD is set by crucible when it spawns the broker (from [agent.broker].build), not here.
         let ws_basename = Path::new(self.input.workspace_dir)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "workspace".to_string());
-        let broker = BrokerEnv {
-            composite: self.input.agent.broker.build,
-            sandbox_workdir: Some(format!("/sandbox/{ws_basename}")),
-            composite_ctx: Some(format!("{FORGE_STORAGE_ROOT}/composite-ctx")),
-            measure_cmd: None,
-            composite_apply_cmd: None,
-            codegen_kubeconfig: None,
-            codegen_cluster_tier: None,
-            codegen_proxy_url: None,
-        };
-        env.extend(broker.run_env().into_iter().map(|(k, v)| env_var(k, v)));
+        env.push(env_var(
+            BROKER_SANDBOX_WORKDIR,
+            format!("/sandbox/{ws_basename}"),
+        ));
 
         // In-pod buildah can't mount: no /dev/fuse for the image default (overlay+fuse-overlayfs)
         // and no privileges for kernel overlay, so builds run vfs + chroot — the same recipe as
@@ -1257,19 +1244,6 @@ exit $rc
         // Persistent run state: mounted OVER the domain dir's state/ subdir so session.jsonl and
         // the agent-session files outlive the pod (the wrapper's `--resume` reads them back).
         mounts.extend(self.state_mount());
-        // Trace transport: writable, the broker deletes each trace after collecting it.
-        if self
-            .profile
-            .measure
-            .as_ref()
-            .is_some_and(|m| m.artifacts_pvc.is_some())
-        {
-            mounts.push(core::VolumeMount {
-                name: "artifacts".to_string(),
-                mount_path: ARTIFACTS_MOUNT.to_string(),
-                ..Default::default()
-            });
-        }
         mounts
     }
 
@@ -1456,24 +1430,6 @@ exit $rc
             });
         }
 
-        // Trace transport: the same claim the broker mounts on profile jobs (they write $OUT there,
-        // the in-pod broker collects it from ARTIFACTS_MOUNT). RWX-backed, shared with the jobs.
-        if let Some(pvc) = self
-            .profile
-            .measure
-            .as_ref()
-            .and_then(|m| m.artifacts_pvc.as_ref())
-        {
-            volumes.push(core::Volume {
-                name: "artifacts".to_string(),
-                persistent_volume_claim: Some(core::PersistentVolumeClaimVolumeSource {
-                    claim_name: pvc.clone(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        }
-
         volumes
     }
 
@@ -1573,25 +1529,14 @@ exit $rc
                                 ..Default::default()
                             })
                             .into_iter()
-                            .chain([
-                                networking::NetworkPolicyPort {
-                                    // The manifest's `[agent.broker].bind` port, never a second constant: a
-                                    // domain that moves the broker must not silently lose its ingress rule.
-                                    port: Some(IntOrString::Int(broker_ingress_port(
-                                        &self.input.agent.broker.bind,
-                                    ))),
-                                    protocol: Some("TCP".to_string()),
-                                    ..Default::default()
-                                },
-                                networking::NetworkPolicyPort {
-                                    // The turn's in-process OTLP collector; the agent's exporter posts here
-                                    // from the sandbox. Rendered unconditionally: with telemetry off nothing
-                                    // listens and the rule is inert.
-                                    port: Some(IntOrString::Int(OTEL_COLLECTOR_PORT.into())),
-                                    protocol: Some("TCP".to_string()),
-                                    ..Default::default()
-                                },
-                            ])
+                            .chain([networking::NetworkPolicyPort {
+                                // The turn's in-process OTLP collector; the agent's exporter posts here
+                                // from the sandbox. Rendered unconditionally: with telemetry off nothing
+                                // listens and the rule is inert.
+                                port: Some(IntOrString::Int(OTEL_COLLECTOR_PORT.into())),
+                                protocol: Some("TCP".to_string()),
+                                ..Default::default()
+                            }])
                             .chain(self.profile.buildit.as_ref().map(|b| {
                                 networking::NetworkPolicyPort {
                                     port: Some(IntOrString::Int(b.port().into())),
@@ -2383,16 +2328,6 @@ pub(in crate::deploy) fn role_binding(
             ..Default::default()
         }]),
     }
-}
-
-/// The broker's ingress port for the NetworkPolicy, parsed from `[agent.broker].bind`. A bind the
-/// engine cannot parse falls back to the documented default rather than to `0`, which would render a
-/// policy that silently drops every broker call.
-fn broker_ingress_port(bind: &str) -> i32 {
-    const DEFAULT_BROKER_PORT: i32 = 8849;
-    crate::manifest::broker_port(bind)
-        .parse()
-        .unwrap_or(DEFAULT_BROKER_PORT)
 }
 
 /// The pod's CPU/memory requests+limits, from the profile's `[resources]`. Shared by the loop pod
@@ -4552,8 +4487,8 @@ mod tests {
     }
 
     /// The NetworkPolicy under kubernetes allows ingress from sandbox pods (the openshell
-    /// managed-by label) on the gateway port (17670), broker port (8849), OTLP collector port
-    /// (17671), and each `[mcp]` server's port.
+    /// managed-by label) on the gateway port (17670), OTLP collector port (17671), and each
+    /// `[mcp]` server's port.
     #[test]
     fn kubernetes_netpol_allows_sandbox_ingress_on_the_engines_ports() {
         let profile = k8s_profile("");
@@ -4585,10 +4520,6 @@ mod tests {
         assert!(
             netpol.contains("port: 17670"),
             "gateway port in netpol: {netpol}"
-        );
-        assert!(
-            netpol.contains("port: 8849"),
-            "broker port in netpol: {netpol}"
         );
         assert!(
             netpol.contains("port: 17671"),
@@ -5307,17 +5238,6 @@ mod tests {
             !env_line.contains("quay-authfile"),
             "the Opaque authfile must never be used as an imagePullSecret: {env_line}"
         );
-    }
-
-    /// The netpol's broker port comes from `[agent.broker].bind`, not a second constant. A domain that
-    /// moves its broker must not silently lose the ingress rule that lets the sandbox reach it.
-    #[test]
-    fn kubernetes_netpol_broker_port_follows_the_manifest_bind() {
-        assert_eq!(broker_ingress_port("0.0.0.0:8849"), 8849);
-        assert_eq!(broker_ingress_port("0.0.0.0:9999"), 9999);
-        // A bind the engine cannot parse falls back to the default, never to 0 (which would render a
-        // policy that drops every broker call).
-        assert_eq!(broker_ingress_port("garbage"), 8849);
     }
 
     /// A judge-free playbook pack, the shape the packs in `examples/` actually take: no `[deploy]`

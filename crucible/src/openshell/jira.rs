@@ -23,7 +23,7 @@ impl Jira {
         let probe = format!("127.0.0.1:{}", self.port);
         let deadline = Instant::now() + BOOT_TIMEOUT;
         while Instant::now() < deadline {
-            if crate::control::broker::port_open(&probe) {
+            if crucible::openshell::port_open(&probe) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(200));

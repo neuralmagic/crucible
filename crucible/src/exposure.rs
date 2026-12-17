@@ -8,7 +8,6 @@
 use crate::host_env::DeclaredEnv;
 use crate::manifest::edition::Edition;
 use crate::manifest::{CapabilitiesCfg, CredentialContext, Manifest};
-use crate::openshell::gateway::ComputeDriver;
 use crucible_contract::outputs::{BoundSource, ResolvedOutput, ResolvedTarget};
 use serde::Serialize;
 
@@ -35,8 +34,6 @@ pub enum Capability {
     },
     /// A relay file materialized into the sandbox from host-side sources.
     Relay { path: String, sources: Vec<String> },
-    /// A broker binary the pack substitutes for the engine's own.
-    BrokerBin { bin: String },
     /// An `[mcp]` server the run starts on the loop pod, and its binary.
     McpServer { name: String, bin: String },
     /// Whether the pack runs commands outside the sandbox, which hold their executor's reach.
@@ -50,13 +47,12 @@ pub enum Capability {
         reach: HostReach,
     },
     /// A named `[agent.sandbox]` and what it provisions: its image, the declared secrets and
-    /// relay files passed in, broker reach, and the egress it adds after the pack's deny list.
+    /// relay files passed in, and the egress it adds after the pack's deny list.
     Sandbox {
         name: String,
         image: String,
         secrets: Vec<String>,
         relays: Vec<String>,
-        broker: bool,
         egress: Vec<String>,
     },
 }
@@ -148,8 +144,6 @@ fn exposed_outputs(
         .collect()
 }
 
-/// Every disclosed capability, in a stable order: egress, credentials, relays, broker
-/// substitution, MCP servers, then the external-command statement.
 pub fn capabilities(m: &Manifest) -> Vec<Capability> {
     let mut out = egress(m);
     out.extend(credentials(&m.agent.env, &m.capabilities));
@@ -157,11 +151,6 @@ pub fn capabilities(m: &Manifest) -> Vec<Capability> {
         path: r.dest.clone(),
         sources: relay_sources(r),
     }));
-    if m.agent.broker.enabled && !m.agent.broker.bin.is_empty() {
-        out.push(Capability::BrokerBin {
-            bin: m.agent.broker.bin.clone(),
-        });
-    }
     out.extend(mcp_servers(&m.mcp));
     if runs_external_commands(m) {
         out.push(Capability::ExternalCommands { present: true });
@@ -197,8 +186,7 @@ fn sandboxes(agent: &crate::manifest::AgentCfg) -> impl Iterator<Item = Capabili
             image: profile.image.trim().to_string(),
             secrets: profile.secrets.clone(),
             relays: profile.relays.clone(),
-            broker: profile.broker,
-            egress: crate::openshell::policy::resolve_endpoints(&added, &[], None),
+            egress: crate::openshell::policy::resolve_endpoints(&added, &[]),
         }
     })
 }
@@ -208,12 +196,8 @@ fn sandboxes(agent: &crate::manifest::AgentCfg) -> impl Iterator<Item = Capabili
 /// lookalikes included.
 fn egress(m: &Manifest) -> Vec<Capability> {
     let harness_defaults = crate::openshell::policy::default_endpoints(m.agent.harness);
-    let broker_endpoint = broker_endpoint(m);
-    let resolved = crate::openshell::policy::resolve_endpoints(
-        &m.agent.openshell,
-        &harness_defaults,
-        broker_endpoint.as_ref(),
-    );
+    let resolved =
+        crate::openshell::policy::resolve_endpoints(&m.agent.openshell, &harness_defaults);
     resolved
         .iter()
         .filter_map(|entry| {
@@ -233,20 +217,6 @@ fn egress(m: &Manifest) -> Vec<Capability> {
             })
         })
         .collect()
-}
-
-/// The broker's own allowlist entry, when the pack enables one. The sandbox reaches the loop pod
-/// through the compute driver's alias; both drivers name the same pod, so the disclosure states
-/// the in-cluster one.
-fn broker_endpoint(m: &Manifest) -> Option<crate::openshell::endpoint::Endpoint> {
-    if !m.agent.broker.enabled {
-        return None;
-    }
-    let url = crate::manifest::resolve_broker_url(
-        &m.agent.broker,
-        ComputeDriver::Kubernetes.broker_host(),
-    );
-    crate::manifest::broker_endpoint_from_url(&url).ok()
 }
 
 /// An allowlist entry's host, port, and access, `full` when the entry names none.
@@ -504,7 +474,6 @@ fn render_capability(cap: &Capability) -> String {
         Capability::Relay { path, sources } => {
             format!("relay       {path} from {}", sources.join(", "))
         }
-        Capability::BrokerBin { bin } => format!("broker-bin  {bin}"),
         Capability::McpServer { name, bin } => format!("mcp         {name} runs {bin}"),
         Capability::ExternalCommands { present: true } => {
             "external    this pack runs commands outside the sandbox, holding their executor's reach"
@@ -541,13 +510,11 @@ fn render_capability(cap: &Capability) -> String {
             image,
             secrets,
             relays,
-            broker,
             egress,
         } => format!(
-            "sandbox     {name} from {image}; secrets [{}], relays [{}], broker {}, adds egress [{}]",
+            "sandbox     {name} from {image}; secrets [{}], relays [{}], adds egress [{}]",
             secrets.join(", "),
             relays.join(", "),
-            if *broker { "yes" } else { "no" },
             egress.join(", ")
         ),
     }
@@ -595,7 +562,6 @@ mod tests {
                     image: "ghcr.io/acme/bare@sha256:cc".into(),
                     secrets: vec![],
                     relays: vec![],
-                    broker: false,
                     egress: vec![],
                 },
                 Capability::Sandbox {
@@ -603,7 +569,6 @@ mod tests {
                     image: "ghcr.io/acme/go@sha256:bb".into(),
                     secrets: vec!["registry".into()],
                     relays: vec![],
-                    broker: false,
                     egress: vec!["proxy.golang.org:443:read-only".into()],
                 },
             ],
@@ -729,15 +694,12 @@ mod tests {
     }
 
     #[test]
-    fn relays_a_substituted_broker_binary_and_mcp_servers_are_disclosed() {
+    fn relays_and_mcp_servers_are_disclosed() {
         let m = manifest(&format!(
             "{OPENSHELL}
             [[agent.relay]]
             dest = \".kube/config\"
             from_cmd = \"kubectl config view --raw\"
-            [agent.broker]
-            enabled = true
-            bin = \"my-broker\"
             [mcp.buildit]
             bin = \"/usr/local/bin/buildit\"
         "
@@ -747,19 +709,10 @@ mod tests {
             path: ".kube/config".into(),
             sources: vec!["cmd:kubectl config view --raw".into()],
         }));
-        assert!(caps.contains(&Capability::BrokerBin {
-            bin: "my-broker".into()
-        }));
         assert!(caps.contains(&Capability::McpServer {
             name: "buildit".into(),
             bin: "/usr/local/bin/buildit".into()
         }));
-        assert!(
-            caps.iter().any(
-                |c| matches!(c, Capability::Egress { host, .. } if host.contains("openshell.internal"))
-            ),
-            "an enabled broker's endpoint is disclosed reach"
-        );
     }
 
     #[test]

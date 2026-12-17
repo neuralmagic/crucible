@@ -1,6 +1,6 @@
 //! The turn-result wire contract.
 //!
-//! One crate that `crucible`, `crucible-controller`, and `crucible-broker` all depend on, so the
+//! One crate that `crucible` and `crucible-controller` both depend on, so the
 //! ingest bodies and the session-log types are serde
 //! round-trips of the *same* types on both sides, which makes schema drift a compile error.
 //! The crate depends on serde only, with no async runtime and no kube client.

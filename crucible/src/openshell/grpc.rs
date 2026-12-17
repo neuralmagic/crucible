@@ -6,8 +6,8 @@
 //! RPC server-side (there is no local child to signal). Boot and file upload/download stay on the
 //! CLI, see [`crate::openshell::gateway`] and `openshell::run`.
 
+use crate::openshell::workspace::scoped;
 use anyhow::{Context, Result};
-use crucible_broker::workspace::scoped;
 use openshell_core::auth::EdgeAuthInterceptor;
 use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::{
@@ -1148,7 +1148,7 @@ fn build_provider(name: &str, cred_key: &str, token: &str) -> Provider {
 /// The `CreateProvider` request for `provider`, addressed to the workspace whose imported
 /// profiles define provider types.
 fn create_provider_request(mut provider: Provider) -> CreateProviderRequest {
-    provider.profile_workspace = crucible_broker::workspace::WORKSPACE.to_string();
+    provider.profile_workspace = crate::openshell::workspace::WORKSPACE.to_string();
     scoped(CreateProviderRequest {
         provider: Some(provider),
         ..Default::default()
@@ -2371,7 +2371,7 @@ pYBZ
 
     #[test]
     fn create_requests_resolve_the_type_profile_in_the_workspace() {
-        use crucible_broker::workspace::WORKSPACE;
+        use crate::openshell::workspace::WORKSPACE;
         use openshell_core::proto::workspace_selector::Selection;
 
         let mut provider = build_provider("gcp", "TOKEN", "secret");
@@ -2455,7 +2455,7 @@ pYBZ
     #[test]
     fn every_engine_gateway_request_is_scoped() {
         assert_eq!(
-            crucible_broker::workspace::unscoped_request_literals(include_str!("grpc.rs")),
+            crate::openshell::workspace::unscoped_request_literals(include_str!("grpc.rs")),
             Vec::<String>::new()
         );
     }

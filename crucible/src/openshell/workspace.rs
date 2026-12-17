@@ -1,6 +1,5 @@
-//! The OpenShell workspace every gateway request from the engine and the broker acts in. The
-//! gateway rejects a workspace-scoped request that carries no selector, so each request is built
-//! through [`scoped`].
+//! The OpenShell workspace every gateway request acts in. The gateway rejects a
+//! workspace-scoped request that carries no selector, so each request is built through [`scoped`].
 
 use openshell_core::proto::{
     ConfigureProviderRefreshRequest, CreateProviderRequest, CreateSandboxRequest,
@@ -80,7 +79,7 @@ pub fn unscoped_request_literals(source: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::workspace::{WORKSPACE, scoped, unscoped_request_literals};
+    use crate::openshell::workspace::{WORKSPACE, scoped, unscoped_request_literals};
     use openshell_core::proto::workspace_selector::Selection;
     use openshell_core::proto::{GetSandboxRequest, UpdateConfigRequest};
 
@@ -130,13 +129,5 @@ mod tests {
     fn a_return_type_is_not_a_literal() {
         let source = "fn build() -> ExecSandboxRequest {\n    scoped(ExecSandboxRequest {\n        x\n    })\n}";
         assert!(unscoped_request_literals(source).is_empty());
-    }
-
-    #[test]
-    fn every_broker_gateway_request_is_scoped() {
-        assert_eq!(
-            unscoped_request_literals(include_str!("gateway.rs")),
-            Vec::<String>::new()
-        );
     }
 }
