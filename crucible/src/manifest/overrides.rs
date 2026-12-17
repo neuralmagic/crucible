@@ -1,8 +1,47 @@
 use std::collections::BTreeSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::manifest::launch::{Setting, is_model_name};
+/// An agent setting a launch may set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Setting {
+    Harness,
+    Model,
+    Effort,
+}
+
+impl Setting {
+    pub const ALL: [Setting; 3] = [Setting::Harness, Setting::Model, Setting::Effort];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == name)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Setting::Harness => "harness",
+            Setting::Model => "model",
+            Setting::Effort => "effort",
+        }
+    }
+}
+
+impl std::fmt::Display for Setting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A model name that reaches a harness as exactly one argument.
+pub fn is_model_name(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 200
+        && !raw.starts_with('-')
+        && raw.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '[' | ']')
+        })
+}
 
 /// `[agent.overrides]`: the agent settings a launch may set on the workflow's agent tasks.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -42,7 +81,7 @@ pub fn validate(cfg: &AgentOverridesCfg) -> Result<(), OverridesError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::manifest::launch::Setting;
+    use crate::manifest::overrides::Setting;
     use crate::manifest::overrides::{AgentOverridesCfg, OverridesError, validate};
 
     fn parse(toml: &str) -> AgentOverridesCfg {

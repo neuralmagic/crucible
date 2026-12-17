@@ -76,7 +76,7 @@ pub(crate) struct Args {
     pub tool_plugins: Option<Vec<manifest::ToolPluginSpec>>,
     /// The named sandboxes a task may run in (from `[agent.sandbox]`). No CLI flag.
     #[arg(skip)]
-    pub sandboxes: std::collections::BTreeMap<String, manifest::SandboxProfile>,
+    pub sandboxes: std::collections::BTreeMap<String, manifest::agent::SandboxProfile>,
     /// The declared secrets relayed into `env`, `[[secret]].name -> env var`, so a named sandbox
     /// can withhold the ones it does not list. No CLI flag.
     #[arg(skip)]
@@ -95,7 +95,7 @@ pub(crate) struct Args {
     pub harness: Option<crate::knobs::Harness>,
     /// Codex-harness tuning (from `[agent.codex]`). No CLI flag.
     #[arg(skip)]
-    pub codex: manifest::CodexCfg,
+    pub codex: manifest::agent::CodexCfg,
     /// Tools the agent must not call (from `[agent].disallowed_tools`). No CLI flag.
     #[arg(skip)]
     pub disallowed_tools: Vec<String>,
@@ -246,7 +246,7 @@ pub(crate) struct TurnAgent<'a> {
     pub model: &'a str,
     pub reasoning_effort: Option<crate::knobs::ReasoningEffort>,
     pub disallowed_tools: &'a [String],
-    pub codex: &'a manifest::CodexCfg,
+    pub codex: &'a manifest::agent::CodexCfg,
     pub env: &'a [(String, String)],
 }
 

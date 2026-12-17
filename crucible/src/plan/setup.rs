@@ -85,7 +85,7 @@ impl Loaded {
                 check_pinned_commit(workspace, commit, &m.repo.overrides)?;
             }
             for (src, dst, _frozen) in m.resolved_injects(&self.manifest_dir, workspace)? {
-                crate::manifest::apply_inject(&src, &dst)
+                crate::manifest::workspace::apply_inject(&src, &dst)
                     .context("applying [workspace].inject after setup")?;
             }
         }
@@ -219,7 +219,7 @@ pub fn restore_pristine(
         format!("restoring the workspace to the commit the run started from ({base})")
     })?;
     for (src, dst, _frozen) in m.resolved_injects(&manifest_dir, &workspace)? {
-        crate::manifest::apply_inject(&src, &dst)
+        crate::manifest::workspace::apply_inject(&src, &dst)
             .context("applying [workspace].inject to the restored workspace")?;
     }
     Ok(())
@@ -270,7 +270,7 @@ pub fn restore_for_rerun(
         .with_context(|| format!("restoring the workspace to the parent's base ({base})"))?;
     git_memory::replay(&workspace, commits)?;
     for (src, dst, _frozen) in m.resolved_injects(&manifest_dir, &workspace)? {
-        crate::manifest::apply_inject(&src, &dst)
+        crate::manifest::workspace::apply_inject(&src, &dst)
             .context("applying [workspace].inject to the rerun's workspace")?;
     }
     Ok(base)

@@ -174,7 +174,7 @@ fn mcp_servers(
     })
 }
 
-fn sandboxes(agent: &crate::manifest::AgentCfg) -> impl Iterator<Item = Capability> + '_ {
+fn sandboxes(agent: &crate::manifest::agent::AgentCfg) -> impl Iterator<Item = Capability> + '_ {
     agent.sandbox.iter().map(|(name, profile)| {
         let added = crate::manifest::OpenshellCfg {
             endpoints: profile.endpoints.clone(),

@@ -15,40 +15,10 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::knobs::{Harness, ReasoningEffort};
-use crate::manifest::{AgentOverridesCfg, GitRef, GitRefError, RepoOverridesCfg};
+use crate::manifest::git_ref::{GitRef, GitRefError, RepoOverridesCfg};
+use crate::manifest::overrides::{AgentOverridesCfg, Setting, is_model_name};
 use crate::plan::diag;
 use crate::plan::ir::{Task, TaskKind, TaskName};
-
-/// An agent setting a launch may set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Setting {
-    Harness,
-    Model,
-    Effort,
-}
-
-impl Setting {
-    pub const ALL: [Setting; 3] = [Setting::Harness, Setting::Model, Setting::Effort];
-
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.as_str() == name)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Setting::Harness => "harness",
-            Setting::Model => "model",
-            Setting::Effort => "effort",
-        }
-    }
-}
-
-impl std::fmt::Display for Setting {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Which agent tasks a launch value applies to.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -236,16 +206,6 @@ pub fn effort_knob<'de, D: serde::Deserializer<'de>>(
 }
 
 const MODEL_SHAPE: &str = "a model name: letters, digits and . _ - : / @ [ ], not starting with -";
-
-/// A model name that reaches a harness as exactly one argument.
-pub fn is_model_name(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 200
-        && !raw.starts_with('-')
-        && raw.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '[' | ']')
-        })
-}
 
 impl LaunchSettings {
     /// Read setting addresses and values. Whether the pack allows them, and whether the tasks
@@ -456,7 +416,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::knobs::{Harness, ReasoningEffort};
-    use crate::manifest::launch::{LaunchSettings, Setting, SettingsError, split};
+    use crate::manifest::launch::{LaunchSettings, SettingsError, split};
+    use crate::manifest::overrides::Setting;
     use crate::manifest::{AgentOverridesCfg, GitRef, RepoOverridesCfg};
     use crate::plan::ir::{Task, TaskKind};
     use crate::plan::workflow::WorkflowCfg;

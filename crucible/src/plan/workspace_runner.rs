@@ -663,7 +663,7 @@ fn prepare_and_run<D: Dispatch>(
     job: Job<'_>,
 ) -> Attempt {
     for (src, dst) in frozen_injects {
-        if let Err(e) = crate::manifest::apply_inject(src, &paths.workspace.join(dst)) {
+        if let Err(e) = crate::manifest::workspace::apply_inject(src, &paths.workspace.join(dst)) {
             return Attempt::transport(
                 TransportCause::Workspace,
                 format!(

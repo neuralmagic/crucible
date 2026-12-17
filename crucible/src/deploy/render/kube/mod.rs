@@ -1,7 +1,8 @@
 use crate::deploy::profile::DeployProfile;
 use crate::deploy::render::pod::{downward, env_var};
 use crate::deploy::render::{DigestResolver, pin_image};
-use crate::manifest::{AgentCfg, DeployCfg, Manifest};
+use crate::manifest::agent::AgentCfg;
+use crate::manifest::{DeployCfg, Manifest};
 use crate::openshell::gateway::{AWS_WEB_IDENTITY_TOKEN_PATH, ComputeDriver, POD_IP_ENV};
 use anyhow::{Context, Result};
 use crucible_contract::driver_env::SandboxDriverEnv;
