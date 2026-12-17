@@ -1684,7 +1684,6 @@ mod tests {
                 ],
             ),
             ("", &[]),
-            (&engine_and_dependents, &["docs/crucible-contract.md"]),
             (&engine_and_dependents, &["docs/dsl-reference.md"]),
             (&engine_and_dependents, &["examples/counter/crucible.toml"]),
             (&engine_and_dependents, &["third_party/NOTICE"]),
