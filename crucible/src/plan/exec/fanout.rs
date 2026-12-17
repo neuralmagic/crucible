@@ -706,7 +706,7 @@ pub(crate) fn dispatch_node(
             }
             if cfg.stop_requested() {
                 ledger.interrupted = true;
-                break;
+                return Ok(false);
             }
             let spends = node.task.spends();
             if spends && ledger.spent >= ledger.budget {

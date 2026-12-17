@@ -39,11 +39,11 @@ pub async fn complete_run(
     // A run that ERRORED parks (retryable — `done` means solved-or-exhausted, and completing on an
     // error buried the first live loop failure as terminal; Will's call 2026-07-07). The engine's
     // own shutdown reason and the failing task's note ride the park so the next person needs no
-    // session forensics. A playbook that hit its cost or time ceiling parks the same way; a loop's
-    // `budget` is its exhausted end and completes.
+    // session forensics. A playbook that hit its cost or time ceiling, or that a signal stopped,
+    // parks the same way; a loop's `budget` is its exhausted end and completes.
     let parks = match parsed.outcome.as_deref() {
         Some("error") => true,
-        Some("budget") => crate::issues::store::get_issue(db.pool(), key)
+        Some("budget" | "stopped") => crate::issues::store::get_issue(db.pool(), key)
             .await?
             .is_some_and(|issue| matches!(issue.kind, InputKind::Playbook { .. })),
         _ => false,
@@ -197,7 +197,8 @@ fn processed_its_inputs(outcome: Option<&str>) -> bool {
 /// overran its deadline, fail the run. Runs on every reconcile whatever the issue's status, so a
 /// run whose issue was parked mid-flight is still collected (the issue keeps its status). A run
 /// whose log isn't stored yet returns `Ok(false)`. Idempotent: once the run leaves `running` there
-/// is nothing to find, so a duplicate enqueue is a clean no-op. With no live run, any `running` run
+/// is nothing to find, so a duplicate enqueue is a clean no-op. A cancelled run whose pod is still
+/// terminating answers `Ok(true)`, which holds the key until the run has settled. With no live run, any `running` run
 /// pod row of `key` left behind by an already-terminal run is closed. Returns whether it ingested.
 ///
 /// Not span-instrumented: this runs on every reconcile and answers "no" for the whole life of the
@@ -260,6 +261,12 @@ async fn settle_run(
     key: &str,
     run: &crate::runs::model::RunningRun,
 ) -> Result<bool> {
+    if let Some(pod) = run.pod.as_deref()
+        && let Some(row) = crate::runs::work_pods::get_work_pod(db.pool(), pod).await?
+        && let Some(note) = row.cancellation()
+    {
+        return crate::runs::cancel::settle_cancelled(db, cfg, key, run, &row, note).await;
+    }
     // A pod run settles once its pod is terminal.
     let session = match run.pod.as_deref() {
         Some(pod) => pod_session(db, cfg, key, run, pod).await?,

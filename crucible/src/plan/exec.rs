@@ -64,15 +64,6 @@ pub fn execute(
     );
     let runner: &mut dyn TaskRunner = &mut with_calls;
     runner.prepare();
-    if cfg.stop_requested() {
-        return Ok(PlanOutcome {
-            valid: false,
-            exit: PlanExit::Stopped,
-            spent_usd: 0.0,
-            results: std::collections::BTreeMap::new(),
-            dispatches: 0,
-        });
-    }
     let paths = runnable_paths(plan, substrate);
     let clock = Clock {
         started: Instant::now(),

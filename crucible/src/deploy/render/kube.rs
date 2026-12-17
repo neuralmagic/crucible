@@ -1231,13 +1231,15 @@ echo "$n" > "$D/state/starts"
 if [ "$n" -le {MAX_PLAYBOOK_STARTS} ]; then{rerun_setup}{echo_setup}
   crucible plan run --manifest "$D/{manifest_file}" --max-cost {max_cost} --max-time {max_time}{driver_flag}{harness_flag}{model_flag}{variant_flag}{param_flags}{interactive_flag}{resume_flag} &
   engine=$!
-  trap 'kill -TERM "$engine" 2>/dev/null' TERM INT
+  signalled=
+  trap 'signalled=1; kill -TERM "$engine" 2>/dev/null' TERM INT
   wait "$engine"
   rc=$?
-  while kill -0 "$engine" 2>/dev/null; do
-    sleep 0.1
+  while [ -n "$signalled" ]; do
+    signalled=
     wait "$engine"
-    rc=$?
+    settled=$?
+    [ "$settled" -eq 127 ] || rc=$settled
   done
   trap - TERM INT{echo_stop}
 else
@@ -1283,13 +1285,15 @@ exit $rc
 crucible --manifest="$D/{manifest_file}" --ui=stream --agent-backend=openshell \
   --sandbox-image={sandbox_image} --control-port={CONTROL_PORT} --iterations={iterations} --max-cost={max_cost}{results_bucket_flag}{pr_repo_flag}{compute_driver_flag}{harness_flag}{model_flag}{resume_flag} &
 engine=$!
-trap 'kill -TERM "$engine" 2>/dev/null' TERM INT
+signalled=
+trap 'signalled=1; kill -TERM "$engine" 2>/dev/null' TERM INT
 wait "$engine"
 rc=$?
-while kill -0 "$engine" 2>/dev/null; do
-  sleep 0.1
+while [ -n "$signalled" ]; do
+  signalled=
   wait "$engine"
-  rc=$?
+  settled=$?
+  [ "$settled" -eq 127 ] || rc=$settled
 done
 trap - TERM INT
 if [ -z "${{CRUCIBLE_CONTROLLER_URL:-}}" ] || [ -e "$D/state/{session_undelivered}" ]; then
@@ -6891,6 +6895,36 @@ mod tests {
             clean.calls().iter().all(|call| !call.contains("--resume")),
             "a pod that cannot resume never asks to"
         );
+    }
+
+    #[test]
+    fn the_playbook_wrapper_reports_the_code_of_an_engine_that_settles_at_once() {
+        let starts = Starts::with_engine(
+            &render_playbook(&k8s_profile(""), playbook_launch()),
+            "#!/bin/sh\ntrap 'exit 3' TERM\ntouch \"$FAKE_DIR/started\"\nwhile :; do sleep 0.01; done\n",
+        );
+        let script = starts.script.replace(
+            "kill -TERM \"$engine\" 2>/dev/null'",
+            "kill -TERM \"$engine\" 2>/dev/null; sleep 0.5'",
+        );
+        assert_ne!(script, starts.script);
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", &starts.path)
+            .env("FAKE_DIR", &starts.domain)
+            .env("CRUCIBLE_INGEST_URL", "https://ingest.example")
+            .spawn()
+            .expect("spawn the wrapper");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !starts.domain.join("started").exists() {
+            assert!(std::time::Instant::now() < deadline, "no engine");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid fits"));
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal the wrapper");
+        let out = child.wait_with_output().expect("wait");
+        assert_eq!(out.status.code(), Some(0), "a verdict of 3 exits clean");
     }
 
     #[test]

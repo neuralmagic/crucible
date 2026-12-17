@@ -97,7 +97,7 @@ pub use run::{
     LaunchSecrets, RunAdmission, RunDisposition, RunDocs, RunRenderOpts, collect_run_pod,
     render_run_docs, run_pod_name, stamp_run_pod,
 };
+pub(crate) use run::{RUN_POD_TERMINATION_GRACE_SECS, dispatch_run, teardown_run_resources};
 #[cfg(feature = "autoresearch")]
 pub use run::{ScopeOutcome, dispatch_scope};
-pub(crate) use run::{dispatch_run, teardown_run_resources};
 pub use sweep::reconcile_on_startup;

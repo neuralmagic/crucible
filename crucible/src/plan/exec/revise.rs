@@ -215,6 +215,12 @@ pub(crate) fn run<'p>(
     let Some(last) = rounds.last() else {
         return Ok(());
     };
+    if cfg.stop_requested()
+        && (ledger.interrupted || last.iter().any(|row| row.result.status != TaskStatus::Pass))
+    {
+        ledger.interrupted = true;
+        return Ok(());
+    }
     for row in last
         .iter()
         .filter(|row| !prior.contains_key(&row.task.name))

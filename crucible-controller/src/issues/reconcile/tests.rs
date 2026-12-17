@@ -7030,7 +7030,7 @@ async fn an_errored_playbook_run_leaves_the_cursor_alone(pool: PgPool) -> Result
     Ok(())
 }
 
-/// A run that stopped at a ceiling completes to `done` but processed only part of its window, so
+/// A run a signal stopped, such as by a node drain, parks: it processed only part of its window, so
 /// the cursor stays put and the next firing re-reads the same window. Only `finished`/`solved` is
 /// evidence the inputs were consumed.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
@@ -7056,8 +7056,8 @@ async fn a_stopped_run_leaves_the_cursor_alone(pool: PgPool) -> Result<()> {
             .await?
             .expect("row")
             .status,
-        Status::Done,
-        "a ceiling still completes the run"
+        Status::Parked,
+        "a stopped run is retryable"
     );
     let row = crate::launches::schedules::ScheduleStore::new(db.clone())
         .get(&scheduled)
@@ -8517,8 +8517,6 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
         "{\"v\":1,\"kind\":\"budget\",\"spent\":0.5,\"elapsed_secs\":10.0}\n",
         "{\"v\":1,\"kind\":\"shutdown\",\"outcome\":\"stopped\",\"reason\":\"stop signal received\"}\n",
     );
-    crate::runs::blob_store::put_run_session(db.blobs(), "run-cancel-1", settled.as_bytes())
-        .await?;
     let dispatcher = std::sync::Arc::new(ClusterRunPodDispatcher {
         logs: "gateway_boot: ok\nsetup: cloning vllm\n".to_string(),
         ..ClusterRunPodDispatcher::on("pirate", crate::runs::workpod::TurnPhase::TimedOut)
@@ -8549,6 +8547,16 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
         crate::runs::cancel::cancel_runs(&db, &cfg, key, applied.actor.as_deref()).await?;
 
     assert_eq!(cancelled, 1);
+    assert_eq!(run_status(&db, "run-cancel-1").await?, "running");
+    reconcile(&db, &cfg, key).await?;
+    assert_eq!(
+        run_status(&db, "run-cancel-1").await?,
+        "running",
+        "a terminating pod holds the run open for its session"
+    );
+    crate::runs::blob_store::put_run_session(db.blobs(), "run-cancel-1", settled.as_bytes())
+        .await?;
+    reconcile(&db, &cfg, key).await?;
     assert_eq!(run_status(&db, "run-cancel-1").await?, "cancelled");
     assert_eq!(
         dispatcher.deleted(),
@@ -8618,6 +8626,65 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
         0,
         "a second cancel finds nothing running"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_cancelled_run_whose_pod_is_gone_settles_without_a_session(pool: PgPool) -> Result<()> {
+    cancel_without_a_session(pool, true).await
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_cancelled_run_whose_pod_never_goes_away_settles_once_overdue(
+    pool: PgPool,
+) -> Result<()> {
+    cancel_without_a_session(pool, false).await
+}
+
+async fn cancel_without_a_session(pool: PgPool, gone: bool) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool);
+    let key = "playbook:survey:0199c0de-7c2c-71a5-8000-33";
+    let pod = "crucible-run-quiet-otter";
+    let run = "run-cancel-2";
+    seed_playbook_pod_run(
+        &db,
+        key,
+        run,
+        pod,
+        "pirate",
+        std::time::Duration::from_secs(5 * 60),
+    )
+    .await?;
+    let on = || ClusterRunPodDispatcher::on("pirate", crate::runs::workpod::TurnPhase::TimedOut);
+    let mut cfg = cfg_with(dir.path(), Profile::default());
+    cfg.runtime.dispatcher = std::sync::Arc::new(on());
+    assert_eq!(
+        crate::runs::cancel::cancel_runs(&db, &cfg, key, Some("wren")).await?,
+        1
+    );
+    reconcile(&db, &cfg, key).await?;
+    assert_eq!(run_status(&db, run).await?, "running");
+    assert_eq!(
+        resync_tick(&db).await?,
+        vec![key.to_string()],
+        "the resync re-drives a run that is settling"
+    );
+
+    if gone {
+        cfg.runtime.dispatcher =
+            std::sync::Arc::new(ClusterRunPodDispatcher { gone: true, ..on() });
+    } else {
+        sqlx::query("UPDATE work_pods SET updated_at = '2026-01-01T00:00:00Z' WHERE pod_name = $1")
+            .bind(pod)
+            .execute(db.pool())
+            .await?;
+    }
+    reconcile(&db, &cfg, key).await?;
+    assert_eq!(run_status(&db, run).await?, "cancelled");
+    let row = work_pod(&db, pod).await?;
+    assert_eq!(row.state, crate::runs::workpod::WorkPodState::Collected);
+    assert_eq!(row.result.as_deref(), Some("cancelled by wren"));
     Ok(())
 }
 
