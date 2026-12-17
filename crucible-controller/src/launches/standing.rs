@@ -1143,7 +1143,18 @@ impl TriggerSweep {
             let now = Timestamp::now();
             let mut pass = Pass::default();
             for trigger in &triggers {
-                match sweep(&db, trigger.as_ref(), cfg, now, policy.as_ref(), &held).await {
+                let name = trigger.trigger().as_str();
+                let result = sweep(&db, trigger.as_ref(), cfg, now, policy.as_ref(), &held).await;
+                if let Some(m) = db.metrics() {
+                    match &result {
+                        Ok(swept) => {
+                            m.record_trigger_fires(name, "fired", swept.fired.len());
+                            m.record_trigger_fires(name, "skipped", swept.skipped.len());
+                        }
+                        Err(_) => m.record_trigger_fires(name, "error", 1),
+                    }
+                }
+                match result {
                     Ok(swept) => {
                         for key in swept.fired {
                             queue.enqueue_urgent(IssueKey(key));
@@ -1152,7 +1163,7 @@ impl TriggerSweep {
                         pass.held.extend(swept.skipped);
                     }
                     Err(e) => tracing::error!(
-                        trigger = trigger.trigger().as_str(),
+                        trigger = name,
                         error = format!("{e:#}"),
                         "standing: sweep failed"
                     ),

@@ -112,13 +112,19 @@ impl KubeTarget {
     /// read the token yourself into a `String` and inline it, that client dies at the first
     /// rotation.
     pub async fn client(&self) -> Result<Client> {
+        Client::try_from(self.config().await?).context("building the kube client")
+    }
+
+    pub async fn config(&self) -> Result<kube::Config> {
         let KubeTarget::Kubeconfig {
             path,
             context,
             proxy_url,
         } = self
         else {
-            return client().await;
+            return kube::Config::infer()
+                .await
+                .context("connecting to the Kubernetes API (in-cluster SA or kubeconfig)");
         };
         let kubeconfig = match path {
             Some(p) => kube::config::Kubeconfig::read_from(p)
@@ -141,7 +147,7 @@ impl KubeTarget {
                     .with_context(|| format!("parsing spoke proxy_url {proxy}"))?,
             );
         }
-        Client::try_from(config).context("building the spoke client")
+        Ok(config)
     }
 }
 

@@ -17,6 +17,7 @@ pub mod dispatch_target;
 pub mod engine;
 pub(crate) mod evidence_api;
 pub mod ingest;
+pub mod kube_telemetry;
 pub mod launch;
 pub mod local_run;
 pub mod model;

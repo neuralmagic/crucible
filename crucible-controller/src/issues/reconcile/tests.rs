@@ -49,7 +49,7 @@ async fn complete_run_moves_the_run_counter(pool: PgPool) -> Result<()> {
 
     complete_run(&db, "o/r#7", "run-7", Some("pod-7"), &log).await?;
 
-    let text = metrics.gather(crate::api::metrics::gauge_state(&db, Some(50.0)).await?)?;
+    let text = metrics.gather(crate::api::metrics::gauge_state(&db, Some(50.0), None).await?)?;
     assert!(
         text.contains(r#"crucible_runs_total{outcome="finished",repo="o/r"} 1"#),
         "run counter did not move:\n{text}"

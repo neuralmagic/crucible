@@ -37,7 +37,9 @@ use anyhow::Result;
 /// themselves, so the logs keep their context without the span.
 pub(crate) async fn reconcile(db: &Db, cfg: &ControllerCfg, key: &str) -> Result<()> {
     let start = std::time::Instant::now();
+    let inflight = db.metrics().map(crate::metrics::Metrics::reconcile_guard);
     let res = reconcile_step(db, cfg, key).await;
+    drop(inflight);
     if let Some(m) = db.metrics() {
         let outcome = if res.is_ok() { "ok" } else { "error" };
         m.observe_reconcile(outcome, start.elapsed().as_secs_f64());
