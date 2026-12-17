@@ -476,93 +476,6 @@ pub(crate) enum DeployAction {
     Render(DeployArgs),
     /// Render then `kubectl apply -f -` (the thin convenience over `render`).
     Apply(DeployArgs),
-    /// Emit one grounded-rank turn pod (WorkPod primitive) to stdout: a single one-shot
-    /// pod that clones a repo and runs `crucible rank-grounded` in the openshell sandbox, printing
-    /// the verdict marker. The controller shells this, then stamps the work-pod labels + its
-    /// ownerReference before creating the pod.
-    RenderTurn(RenderTurnArgs),
-}
-
-/// The tiers a scope turn proposes a pack for; the ranker's other tiers never reach one.
-pub(crate) fn proposed_tier(s: &str) -> Result<crucible_contract::Tier, String> {
-    use crucible_contract::Tier;
-    match Tier::parse_lower(s).map_err(|e| e.to_string())? {
-        tier @ (Tier::T0 | Tier::T1) => Ok(tier),
-        other => Err(format!(
-            "a scope turn proposes a t0 or t1 pack, not {}",
-            other.as_str_lower()
-        )),
-    }
-}
-
-#[derive(clap::Args)]
-pub(crate) struct RenderTurnArgs {
-    /// The per-cluster deploy profile (namespaces, secrets, resources, loop image, supervisor image).
-    #[arg(long)]
-    pub profile: PathBuf,
-    /// The pod's k8s object name (the caller owns it, its work-pod row + ownerRef key on it).
-    #[arg(long)]
-    pub name: String,
-    /// The issue to rank/scope, `owner/repo#N` (or a non-upstream scenario's synthetic key). Always
-    /// required, it names the turn's `work_pods` row/pod even when `--goal-file` supplies the
-    /// scope turn's actual goal content.
-    #[arg(long)]
-    pub issue: String,
-    /// A non-upstream scenario's ledgered goal text, read from this local file and rendered into
-    /// the in-pod `crucible scope --propose --goal-file …` (base64'd into the pod's wrapper script,
-    /// since the file itself can't ride into a remote pod). `scope` turn kind only; when set, the
-    /// in-pod invocation uses `--goal-file` instead of `--issue` (mirrors the non-pod executor's
-    /// local-file `Ingest` arm in `engine::scope_propose`).
-    #[arg(long)]
-    pub goal_file: Option<PathBuf>,
-    /// The clone URL of the repo under test (cloned fresh into the turn pod).
-    #[arg(long)]
-    pub repo_url: String,
-    /// Branch or tag to clone `--repo-url` at. Omitted: the repo's default branch.
-    #[arg(long)]
-    pub repo_ref: Option<String>,
-    /// A pack the checkout already carries, relative to its root. `scope` turn kind only; when set,
-    /// the in-pod invocation validates and freezes that pack (`crucible scope --pack`) instead of
-    /// drafting one, so the turn spends no agent and needs no sandbox.
-    #[arg(long)]
-    pub pack_path: Option<String>,
-    /// The agent sandbox image carrying the claude CLI (the openshell backend pulls it).
-    #[arg(long)]
-    pub sandbox_image: String,
-    /// Cap on the turn's cost in USD.
-    #[arg(long, default_value_t = 5.0)]
-    pub max_cost: f64,
-    /// Emit image tags verbatim instead of resolving to `@sha256:…` (air-gapped render).
-    #[arg(long)]
-    pub no_pin: bool,
-    /// What the turn pod does: `rank` (grounded ranking, default) or `scope` (scope-propose).
-    #[arg(long, default_value = "rank")]
-    pub turn_kind: String,
-    /// The issue's confirmed tier, forwarded to the in-pod `crucible scope --propose --tier …`.
-    /// `scope` turn kind only; absent = the engine's t0 default.
-    #[arg(long, value_parser = proposed_tier)]
-    pub tier: Option<crucible_contract::Tier>,
-    /// Max gaming-review concern→refine→re-review cycles, forwarded to the in-pod
-    /// `crucible scope --propose --gaming-refine-rounds …`. `scope` turn kind only.
-    #[arg(long, default_value_t = 1)]
-    pub gaming_refine_rounds: u32,
-    /// Skip the adversarial gaming review entirely, forwarded to the in-pod `crucible scope
-    /// --propose --skip-gaming-review`. `scope` turn kind only; overrides `gaming_refine_rounds`
-    /// when set (an operator escape hatch for demo/bring-up postures).
-    #[arg(long)]
-    pub skip_gaming_review: bool,
-    /// The goal is an authoritative brief, forwarded to the in-pod `crucible scope --propose
-    /// --authoritative`. `scope` turn kind only.
-    #[arg(long)]
-    pub authoritative: bool,
-    /// The agent harness the in-pod turn runs, forwarded as `--harness …`. Absent = the in-pod
-    /// engine's own default.
-    #[arg(long, value_enum)]
-    pub harness: Option<crate::knobs::Harness>,
-    /// The model the in-pod turn runs, forwarded as `--model …`. Absent = the model the in-pod
-    /// engine derives from its harness.
-    #[arg(long)]
-    pub model: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -908,19 +821,6 @@ mod tests {
             engine(&["--engine", "agentless"]),
             Err(clap::error::ErrorKind::InvalidValue)
         );
-    }
-
-    #[test]
-    fn a_scope_turn_takes_only_the_tiers_it_proposes_a_pack_for() {
-        use crucible_contract::Tier;
-        assert_eq!(proposed_tier("t0"), Ok(Tier::T0));
-        assert_eq!(proposed_tier("T1"), Ok(Tier::T1));
-        for refused in ["t2", "t3"] {
-            let err = proposed_tier(refused).expect_err("not a proposable tier");
-            assert!(err.contains(refused), "{err}");
-        }
-        assert!(proposed_tier("n").is_err());
-        assert!(proposed_tier("t9").is_err());
     }
 
     #[test]

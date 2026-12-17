@@ -20,9 +20,8 @@ pub mod spire;
 
 pub use profile::DeployProfile;
 pub use render::{
-    DigestResolver, InteractiveMux, MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery, PackPath,
-    PackPathError, PlaybookLaunch, RUN_INPUTS_KEY, RegistryDigests, RenderOpts, RerunLaunch,
-    TurnKind, TurnOpts, render_turn,
+    DigestResolver, InteractiveMux, MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery,
+    PlaybookLaunch, RUN_INPUTS_KEY, RegistryDigests, RenderOpts, RerunLaunch,
 };
 
 use crate::manifest::{self, CompositeManifest, Manifest};
@@ -111,16 +110,6 @@ pub fn render_controller_yaml(profile_path: &Path, opts: &RenderOpts) -> Result<
 /// Emit the rendered controller YAML to stdout.
 pub fn render_controller_cmd(profile_path: &Path, opts: &RenderOpts) -> Result<()> {
     let yaml = render_controller_yaml(profile_path, opts)?;
-    print!("{yaml}");
-    Ok(())
-}
-
-/// Render one grounded-rank turn pod from a deploy profile + the per-turn issue/repo/sandbox, and
-/// emit it to stdout. The controller shells this (the `PodDispatcher` subprocess render pattern),
-/// then stamps the work-pod labels + its ownerReference before creating the pod.
-pub fn render_turn_cmd(profile_path: &Path, opts: &render::TurnOpts) -> Result<()> {
-    let profile = DeployProfile::load(profile_path)?;
-    let yaml = render_turn(&profile, opts)?;
     print!("{yaml}");
     Ok(())
 }

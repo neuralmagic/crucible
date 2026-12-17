@@ -12,15 +12,12 @@
 //! and passes everything else through generic maps. Image refs are resolved to `@sha256:…` via the
 //! in-process registry client, so the stale-cached-layer footgun (forget to re-pin) is gone.
 //!
-//! Split into [`kube`] (the loop `Pod`/RBAC/`NetworkPolicy` renderer) and [`turn`] (the one-shot
-//! WorkPod turn renderer), the two share only the profile-derived helpers (`resources`,
-//! `secret_env_vars`, `node_affinity`) and a handful of mount-path consts.
+//! [`kube`] is the loop `Pod`/RBAC/`NetworkPolicy` renderer.
 
 pub mod dispatch;
 pub mod gateway;
 pub(in crate::deploy) mod kube;
 pub(in crate::deploy) mod pod;
-mod turn;
 
 use anyhow::{Context, Result};
 
@@ -59,4 +56,3 @@ pub use kube::{
     InteractiveMux, MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery, PlaybookLaunch,
     RUN_INPUTS_KEY, RenderInput, RenderOpts, RerunLaunch, render,
 };
-pub use turn::{PackPath, PackPathError, TurnKind, TurnOpts, render_turn};

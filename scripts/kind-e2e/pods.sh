@@ -86,26 +86,6 @@ wait_for 90 "the run pod to be collected" no_run_objects
 wait_for 90 "the run pod's Secret to be collected with it" tls_secret_count 0
 pass "[H] the Secret was collected with its pod"
 
-log "[H] a rendered turn pod boots the gateway"
-kubectl -n "$NS" run crucible-e2e-gitd --image "$LOOP_IMAGE" --port 9418 --restart Never --command -- sh -c \
-    'mkdir -p /srv/code && cd /srv/code && git init -q && git -c user.name=e2e -c user.email=e2e@example.com commit -q --allow-empty -m init && exec git daemon --base-path=/srv --export-all --reuseaddr /srv' >/dev/null
-kubectl -n "$NS" expose pod crucible-e2e-gitd --port 9418 >/dev/null
-kubectl -n "$NS" wait --for=condition=Ready pod/crucible-e2e-gitd --timeout=120s >/dev/null
-echo "Boot the gateway." >"$WORK/goal-H.txt"
-H_TURN=crucible-turn-e2e-tls
-"$BIN/crucible" deploy render-turn --profile "$WORK/profile.toml" --name "$H_TURN" --issue e2e/tls#1 \
-    --turn-kind scope --goal-file "$WORK/goal-H.txt" --repo-url "git://crucible-e2e-gitd.$NS.svc:9418/code" \
-    --sandbox-image ghcr.io/org/sandbox:latest --no-pin >"$WORK/turn-H.yaml"
-watch_start H-turn
-secrets_watch_start H-turn
-kubectl apply -f "$WORK/turn-H.yaml" >/dev/null
-wait_for 120 "the turn pod to finish" pods_in ".metadata.name == \"$H_TURN\" and (.status.phase == \"Succeeded\" or .status.phase == \"Failed\")" 1
-watch_stop
-expect_pod_secrets H-turn "$H_TURN" H-turn
-kubectl -n "$NS" delete pod "$H_TURN" crucible-e2e-gitd --grace-period=1 --wait=true >/dev/null
-kubectl -n "$NS" delete service crucible-e2e-gitd >/dev/null
-wait_for 90 "the turn pod's Secret to be collected with it" tls_secret_count 0
-pass "[H] the turn pod's Secret was collected with it"
 
 # ---- scenario R ----------------------------------------------------------------------------
 small_pack "$WORK/short" "sleep 10

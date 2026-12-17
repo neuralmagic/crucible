@@ -599,7 +599,6 @@ The main subcommands are:
 | `crucible ps` | Lists the rendered Crucible loop pods that the current Kubernetes client can see. |
 | `crucible deploy render` | Writes digest-pinned loop-pod YAML (plan-runner-pod YAML with `--playbook`) and RBAC YAML to stdout. |
 | `crucible deploy apply` | Renders the deployment and sends it to `kubectl apply`. |
-| `crucible deploy render-turn` | Renders a one-shot grounded-ranking or scoping pod. |
 | `crucible plan compile-workflow` | Compiles a Starlark workflow and can write it into a manifest. |
 | `crucible plan show` | Validates and shows a work-graph plan. |
 | `crucible plan run` | Executes a plan with the shell runner or a manifest-backed agent. `--rerun-of` reruns a finished run from its evidence. |

@@ -1,14 +1,10 @@
 //! Every render the controller links (RFC-0004 C-LINKED-RENDER) produces, for the same inputs,
 //! exactly the bytes the `crucible` command line prints. Each test drives both paths.
 
-use crucible::deploy::{
-    DeployProfile, PackDelivery, PackPath, PlaybookLaunch, RenderOpts, RerunLaunch, TurnKind,
-    TurnOpts, render_turn, render_yaml,
-};
+use crucible::deploy::{PackDelivery, PlaybookLaunch, RenderOpts, RerunLaunch, render_yaml};
 use crucible::flow::{FlowFormat, FlowInput, render};
 use crucible::knobs::Harness;
 use crucible::plan::starlark::{compile_file_with, declared_params, parent_or_cwd};
-use crucible_contract::Tier;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -333,122 +329,6 @@ fn deploy_render_rerun_matches_render_yaml() {
         ),
         "{from_lib}"
     );
-    assert_eq!(from_cli, from_lib);
-}
-
-#[test]
-fn deploy_render_turn_matches_render_turn() {
-    let tmp = scratch("turn");
-    let goal = tmp.path().join("goal.md");
-    std::fs::write(&goal, "# Make the router faster\n\nOne p99 at a time.\n").expect("goal.md");
-    let profile = delta_profile();
-    let from_cli = cli(&[
-        "deploy",
-        "render-turn",
-        "--profile",
-        profile.to_str().unwrap(),
-        "--name",
-        "crucible-scope-7",
-        "--issue",
-        "example/router#7",
-        "--goal-file",
-        goal.to_str().unwrap(),
-        "--repo-url",
-        "https://github.com/example/router.git",
-        "--sandbox-image",
-        "registry.example.com/router-sandbox:latest",
-        "--max-cost",
-        "2.5",
-        "--no-pin",
-        "--turn-kind",
-        "scope",
-        "--tier",
-        "t1",
-        "--gaming-refine-rounds",
-        "2",
-        "--authoritative",
-        "--harness",
-        "codex",
-        "--model",
-        "gpt-5.6-sol",
-    ]);
-    let from_lib = render_turn(
-        &DeployProfile::load(&profile).expect("profile parses"),
-        &TurnOpts {
-            kind: TurnKind::Scope,
-            name: "crucible-scope-7".to_string(),
-            issue: "example/router#7".to_string(),
-            goal_text: Some(std::fs::read_to_string(&goal).expect("goal")),
-            repo_url: "https://github.com/example/router.git".to_string(),
-            repo_ref: None,
-            sandbox_image: "registry.example.com/router-sandbox:latest".to_string(),
-            max_cost: 2.5,
-            digests: None,
-            tier: Some(Tier::T1),
-            gaming_refine_rounds: 2,
-            skip_gaming_review: false,
-            authoritative: true,
-            harness: Some(Harness::Codex),
-            model: Some("gpt-5.6-sol".to_string()),
-            pack_path: None,
-        },
-    )
-    .expect("library render");
-    assert!(from_lib.contains("- --tier\n    - t1\n"), "{from_lib}");
-    assert_eq!(from_cli, from_lib);
-}
-
-/// `--pack-path` renders the same pack turn through the CLI as through the library, so a caller
-/// that still shells the binary and one that links it dispatch the same pod.
-#[test]
-fn pack_path_renders_the_same_through_cli_and_library() {
-    let profile = delta_profile();
-    let from_cli = cli(&[
-        "deploy",
-        "render-turn",
-        "--profile",
-        profile.to_str().unwrap(),
-        "--name",
-        "crucible-scope-8",
-        "--issue",
-        "example/router#8",
-        "--repo-url",
-        "https://github.com/example/router.git",
-        "--sandbox-image",
-        "registry.example.com/router-sandbox:latest",
-        "--no-pin",
-        "--turn-kind",
-        "scope",
-        "--pack-path",
-        "examples/selfhost",
-    ]);
-    let from_lib = render_turn(
-        &DeployProfile::load(&profile).expect("profile parses"),
-        &TurnOpts {
-            kind: TurnKind::Scope,
-            name: "crucible-scope-8".to_string(),
-            issue: "example/router#8".to_string(),
-            goal_text: None,
-            repo_url: "https://github.com/example/router.git".to_string(),
-            repo_ref: None,
-            sandbox_image: "registry.example.com/router-sandbox:latest".to_string(),
-            max_cost: 5.0,
-            digests: None,
-            tier: None,
-            gaming_refine_rounds: 0,
-            skip_gaming_review: false,
-            authoritative: false,
-            harness: None,
-            model: None,
-            pack_path: Some(PackPath::parse("examples/selfhost").expect("valid")),
-        },
-    )
-    .expect("library render");
-    assert!(
-        from_lib.contains("- --pack\n    - /checkout/examples/selfhost\n"),
-        "{from_lib}"
-    );
-    assert!(!from_lib.contains("--propose"));
     assert_eq!(from_cli, from_lib);
 }
 

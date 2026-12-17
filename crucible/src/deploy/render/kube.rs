@@ -2618,8 +2618,6 @@ fn model_flag(model: Option<&String>, sep: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deploy::render::turn::{TurnKind, TurnOpts, render_turn};
-    use crate::openshell::gateway::{ClientTlsSecret, PublishVerb};
 
     /// The synthetic gamma composite fixture, the render tests' stand-in for a real composite
     /// domain pack, which lives out of tree.
@@ -3871,30 +3869,6 @@ mod tests {
         assert_notin(docs[0], "loop pod");
         // Only the pod schedules; the RBAC + netpol don't grow an affinity.
         assert!(!docs[1].contains("affinity") && !docs[2].contains("affinity"));
-
-        let turn_yaml = render_turn(
-            &profile,
-            &TurnOpts {
-                kind: TurnKind::Rank,
-                name: "crucible-turn-owner-repo-42-abcd".to_string(),
-                issue: "owner/repo#42".to_string(),
-                goal_text: None,
-                repo_url: "https://github.com/owner/repo.git".to_string(),
-                repo_ref: None,
-                sandbox_image: "registry.example.com/alpha-sandbox:latest".to_string(),
-                max_cost: 5.0,
-                digests: None,
-                tier: None,
-                gaming_refine_rounds: 1,
-                skip_gaming_review: false,
-                authoritative: false,
-                harness: None,
-                model: None,
-                pack_path: None,
-            },
-        )
-        .expect("render turn");
-        assert_notin(&turn_yaml, "turn pod");
     }
 
     /// The private-registry path: a profile naming both authfiles mounts them and points podman and
@@ -5273,110 +5247,6 @@ mod tests {
             .filter(|rule| rule.resources.iter().flatten().any(|res| res == "secrets"))
             .flat_map(|rule| rule.verbs.iter().cloned())
             .collect()
-    }
-
-    fn env_value(env: &[core::EnvVar], name: &str) -> Option<String> {
-        env.iter().find(|e| e.name == name)?.value.clone()
-    }
-
-    fn downward_field(env: &[core::EnvVar], name: &str) -> Option<String> {
-        env.iter()
-            .find(|e| e.name == name)?
-            .value_from
-            .as_ref()?
-            .field_ref
-            .as_ref()
-            .map(|f| f.field_path.clone())
-    }
-
-    #[test]
-    fn a_turn_pod_is_granted_exactly_the_secret_access_its_gateway_publishes_with() {
-        let profile = k8s_profile("");
-        let rbac_yaml = render_k8s(&profile);
-        let turn_name = "crucible-turn-owner-repo-42-abcd";
-        let mut opts = TurnOpts::new(
-            TurnKind::Scope,
-            turn_name,
-            "owner/repo#42",
-            "https://github.com/owner/repo.git",
-            "registry.example.com/alpha-sandbox:latest",
-        );
-        opts.max_cost = 1.0;
-        let turn: core::Pod =
-            serde_norway::from_str(&render_turn(&profile, &opts).expect("render turn"))
-                .expect("turn Pod parses");
-        let spec = turn.spec.as_ref().expect("turn spec");
-        let env = spec
-            .containers
-            .iter()
-            .find(|c| c.name == "turn")
-            .and_then(|c| c.env.clone())
-            .expect("turn env");
-
-        assert_eq!(
-            downward_field(&env, crucible_contract::ENV_POD_NAME).as_deref(),
-            Some("metadata.name"),
-            "without its pod name the gateway falls back to the shared, applied Secret"
-        );
-        assert_eq!(
-            downward_field(&env, "CRUCIBLE_POD_UID").as_deref(),
-            Some("metadata.uid")
-        );
-        let published =
-            ClientTlsSecret::for_pod(turn_name.to_string(), "uid".to_string(), "000000000001");
-        assert_eq!(published.verb(), PublishVerb::Create);
-        let publish_ns = env_value(&env, "CRUCIBLE_SANDBOX_NAMESPACE").expect("sandbox namespace");
-
-        let roles = rendered_roles(&rbac_yaml);
-        let sandbox_role = roles
-            .iter()
-            .find(|r| r.metadata.name.as_deref() == Some("autoresearch-publisher-sandbox"))
-            .expect("sandbox Role");
-        assert_eq!(
-            sandbox_role.metadata.namespace.as_deref(),
-            Some(publish_ns.as_str())
-        );
-        let rules = sandbox_role.rules.clone().unwrap_or_default();
-        let mut verbs = secret_verbs_granted(&rules);
-        verbs.sort();
-        assert_eq!(
-            verbs,
-            vec!["create".to_string(), "delete".to_string()],
-            "a fresh per-boot Secret needs only create; no get or patch: {rbac_yaml}"
-        );
-        assert!(
-            rules
-                .iter()
-                .filter(|r| r.resources.iter().flatten().any(|res| res == "secrets"))
-                .all(|r| r.resource_names.is_none()),
-            "the per-boot name can't be pinned, and create can't be name-scoped anyway"
-        );
-
-        let binding: rbac::RoleBinding = serde_norway::from_str(
-            docs_of_kind(&rbac_yaml, "RoleBinding")
-                .find(|d| d.contains("name: autoresearch-publisher-sandbox\n"))
-                .expect("sandbox RoleBinding"),
-        )
-        .expect("RoleBinding parses");
-        assert_eq!(binding.role_ref.name, "autoresearch-publisher-sandbox");
-        let subjects = binding.subjects.expect("subjects");
-        assert_eq!(subjects.len(), 1);
-        assert_eq!(
-            Some(subjects[0].name.as_str()),
-            spec.service_account_name.as_deref(),
-            "the grant must bind the account the turn pod runs as"
-        );
-        assert_eq!(subjects[0].namespace.as_deref(), Some(publish_ns.as_str()));
-
-        let cluster_roles: Vec<rbac::ClusterRole> = docs_of_kind(&rbac_yaml, "ClusterRole")
-            .map(|d| serde_norway::from_str(d).expect("ClusterRole parses"))
-            .collect();
-        for cr in &cluster_roles {
-            assert!(
-                secret_verbs_granted(&cr.rules.clone().unwrap_or_default()).is_empty(),
-                "no cluster-wide Secret access: {rbac_yaml}"
-            );
-        }
     }
 
     /// Every `(apiGroup, resource, resourceNames) -> verbs` grant in one rendered RBAC doc.

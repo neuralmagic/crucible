@@ -275,50 +275,9 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
     }
 
     if let Some(Cmd::Deploy { action }) = cli.command {
-        // The WorkPod turn renderer has no manifest/controller shape, so it dispatches before the
-        // render/apply split below.
-        if let crate::cli::DeployAction::RenderTurn(a) = action {
-            let kind = deploy::TurnKind::parse_cli(&a.turn_kind)?;
-            let goal_text = a
-                .goal_file
-                .as_ref()
-                .map(|f| {
-                    std::fs::read_to_string(f)
-                        .with_context(|| format!("reading --goal-file {}", f.display()))
-                })
-                .transpose()?;
-            return deploy::render_turn_cmd(
-                &a.profile,
-                &deploy::TurnOpts {
-                    kind,
-                    name: a.name,
-                    issue: a.issue,
-                    goal_text,
-                    repo_url: a.repo_url,
-                    repo_ref: a.repo_ref,
-                    sandbox_image: a.sandbox_image,
-                    max_cost: a.max_cost,
-                    digests: (!a.no_pin).then(|| {
-                        Arc::new(deploy::RegistryDigests) as Arc<dyn deploy::DigestResolver>
-                    }),
-                    tier: a.tier,
-                    gaming_refine_rounds: a.gaming_refine_rounds,
-                    skip_gaming_review: a.skip_gaming_review,
-                    authoritative: a.authoritative,
-                    harness: a.harness,
-                    model: a.model,
-                    pack_path: a
-                        .pack_path
-                        .as_deref()
-                        .map(deploy::PackPath::parse)
-                        .transpose()?,
-                },
-            );
-        }
         let (args, apply) = match action {
             crate::cli::DeployAction::Render(a) => (a, false),
             crate::cli::DeployAction::Apply(a) => (a, true),
-            crate::cli::DeployAction::RenderTurn(_) => unreachable!("handled above"),
         };
         let pack = args.pack.then(|| {
             // A hand render names the run and its CM after the pack dir; the controller passes

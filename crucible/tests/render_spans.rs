@@ -3,7 +3,7 @@
 //! spans went nowhere. Its own binary: callsite interest is registered once per process, so a
 //! test sharing a binary with renders that run unsubscribed would see nothing.
 
-use crucible::deploy::{DeployProfile, TurnKind, TurnOpts, render_turn};
+use crucible::deploy::{RenderOpts, render_yaml};
 use crucible::plan::starlark::{declared_params, parent_or_cwd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -37,39 +37,32 @@ fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn turn_opts() -> TurnOpts {
-    TurnOpts {
-        kind: TurnKind::Scope,
-        name: "crucible-scope-7".to_string(),
-        issue: "example/router#7".to_string(),
-        goal_text: Some("raise the number".to_string()),
-        repo_url: "https://github.com/example/router.git".to_string(),
-        repo_ref: None,
-        sandbox_image: "registry.example.com/router-sandbox:latest".to_string(),
-        max_cost: 2.5,
-        digests: None,
-        tier: None,
-        gaming_refine_rounds: 1,
-        skip_gaming_review: false,
-        authoritative: false,
-        harness: None,
-        model: None,
-        pack_path: None,
-    }
-}
-
 #[test]
 fn linked_renders_open_spans_carrying_their_inputs() {
     let spans = Spans::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(spans.clone()))
         .expect("no other subscriber in this binary");
 
+    let manifest = crate_dir().join("tests/fixtures/domains/gamma/crucible.delta.toml");
     let profile = crate_dir().join("tests/fixtures/deploy/gamma/delta/profile.toml");
-    render_turn(
-        &DeployProfile::load(&profile).expect("profile parses"),
-        &turn_opts(),
+    render_yaml(
+        &manifest,
+        &profile,
+        &RenderOpts {
+            iterations: 1,
+            max_cost: 1.0,
+            digests: None,
+            pr_repo: None,
+            pack: None,
+            clusters_file: None,
+            harness: None,
+            model: None,
+            playbook: None,
+            platform: None,
+            cluster: None,
+        },
     )
-    .expect("turn render");
+    .expect("render");
 
     let workflow = crate_dir().join("../examples/paper/workflow.star");
     let source = std::fs::read_to_string(&workflow).expect("workflow source");
@@ -77,13 +70,12 @@ fn linked_renders_open_spans_carrying_their_inputs() {
     let _ = parent_or_cwd(&workflow);
 
     let seen = spans.0.lock().expect("span log");
-    let turn = seen
+    let render = seen
         .iter()
-        .find(|s| s.starts_with("render_turn"))
-        .unwrap_or_else(|| panic!("no render_turn span: {seen:?}"));
-    assert!(turn.contains("turn_kind=Scope"), "{turn}");
-    assert!(turn.contains("issue=example/router#7"), "{turn}");
-    assert!(turn.contains("pinned=false"), "{turn}");
+        .find(|s| s.starts_with("render_yaml"))
+        .unwrap_or_else(|| panic!("no render_yaml span: {seen:?}"));
+    assert!(render.contains("crucible.delta.toml"), "{render}");
+    assert!(render.contains("pinned=false"), "{render}");
 
     let params = seen
         .iter()
