@@ -69,10 +69,8 @@ pub(crate) fn effective(
     };
     if let Some(properties) = properties {
         for (name, property) in properties {
-            if property
-                .get("x-enabled-by")
-                .and_then(|g| g.as_str())
-                .is_some_and(|gate| !gate_on(gate))
+            if crate::playbooks::registry::param_gate(property)
+                .is_some_and(|(gate, admits)| gate_on(gate) != admits)
             {
                 continue;
             }
@@ -496,6 +494,27 @@ mod tests {
             );
             assert!(preview.graph.is_some(), "{values:?}");
         }
+    }
+
+    #[test]
+    fn a_disabled_by_default_is_supplied_only_while_its_gate_is_off() {
+        let schema: serde_json::Value = serde_json::from_str(
+            r#"{"properties":{"auto_release":{"type":"boolean","default":true},
+                "target_release":{"type":"string","default":"","x-disabled-by":"auto_release"}}}"#,
+        )
+        .expect("fixture");
+        assert_eq!(
+            effective(Some(&schema), &BTreeMap::new(), Unvalued::Refuse),
+            BTreeMap::new()
+        );
+        let off = BTreeMap::from([("auto_release".to_string(), "false".to_string())]);
+        assert_eq!(
+            effective(Some(&schema), &off, Unvalued::Refuse),
+            BTreeMap::from([
+                ("auto_release".to_string(), "false".to_string()),
+                ("target_release".to_string(), String::new()),
+            ])
+        );
     }
 
     /// A pack with no parameters compiles with nothing supplied.

@@ -399,7 +399,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .iter()
             .find(|(at, _)| *at == i)
             .map(|(_, why)| why.clone());
-        let gated = field.offer.enabled_by.is_some();
+        let gated = field.offer.gate.is_some();
         let width = if gated { INNER - INDENT } else { INNER };
         let typed = |id: String| {
             TextInput::new(buffer)

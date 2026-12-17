@@ -341,8 +341,8 @@ describe('draftRefreshBody', () => {
 
 describe('draftLaunchBody', () => {
   const specs: ParamFieldSpec[] = [
-    { name: 'topic', valueType: 'string', required: true, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
-    { name: 'depth', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
+    { name: 'topic', valueType: 'string', required: true, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, disabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
+    { name: 'depth', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, disabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
   ];
   const ceilings = { maxCost: 2.5, maxTime: ' 30m ', maxQueue: ' 6h ', schemaDigest: 'sha256:bb' };
 

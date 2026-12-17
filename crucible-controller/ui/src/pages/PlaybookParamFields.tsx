@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Mono } from '../ui';
 import { CheckField, CheckGroupField, FormGrid, SelectField, TextAreaField, TextField } from './formControls';
 import {
+  boundValues,
   confirmation,
   isEnabled,
   listEntries,
@@ -26,8 +27,8 @@ export interface PlaybookParamFieldsProps {
 }
 
 /// The pack's declared params, one input each. Page-independent because the schedule form and the
-/// ask forms render the same document. A boolean that enables other fields renders as a checkbox
-/// heading a group of the fields it enables.
+/// ask forms render the same document. A boolean that gates other fields renders as a checkbox
+/// heading a group of the fields it gates.
 export function PlaybookParamFields({
   idPrefix,
   specs,
@@ -46,6 +47,7 @@ export function PlaybookParamFields({
       return next;
     });
   };
+  const bound = boundValues(specs, values);
   const input = (spec: ParamFieldSpec) => {
     const field = {
       id: `${idPrefix}-param-${spec.name}`,
@@ -66,7 +68,7 @@ export function PlaybookParamFields({
         spec.description ??
         (spec.pattern !== null ? `Must match ${spec.pattern}` : (spellingOf(spec.valueType) ?? undefined)),
     };
-    const confirm = confirmation(spec, values);
+    const confirm = confirmation(spec, bound);
     if (confirm?.kind === 'hidden') return null;
     if (confirm !== null) {
       return (
@@ -84,8 +86,8 @@ export function PlaybookParamFields({
         />
       );
     }
-    const offered = offeredChoices(spec, values);
-    const placeholder = placeholderFor(spec, values) ?? undefined;
+    const offered = offeredChoices(spec, bound);
+    const placeholder = placeholderFor(spec, bound) ?? undefined;
     if (offered !== null && spec.valueType === 'list') {
       const text = field.value.trim();
       const checked = text === '' ? [] : listEntries(text);

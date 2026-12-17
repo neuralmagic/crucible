@@ -178,6 +178,9 @@ pub struct ParamSpec {
     /// The boolean parameter that must be true for this one to be supplied.
     #[serde(default)]
     pub enabled_by: Option<String>,
+    /// The boolean parameter that must be false for this one to be supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +208,15 @@ impl ParamSpec {
             .iter()
             .chain(&self.placeholder_from)
             .chain(&self.confirm_from)
+    }
+
+    /// The boolean parameter gating this one and the value it must bind for this one to be taken.
+    pub fn gate(&self) -> Option<(&str, bool)> {
+        match (&self.enabled_by, &self.disabled_by) {
+            (Some(gate), _) => Some((gate, true)),
+            (None, Some(gate)) => Some((gate, false)),
+            (None, None) => None,
+        }
     }
 
     /// A value the declaration admits, for a compile that has no launch values. The two probes
@@ -300,6 +312,7 @@ pub const FIELDS: &[&str] = &[
     "placeholder_from",
     "confirm_from",
     "enabled_by",
+    "disabled_by",
     "schema",
     "max_bytes",
     "media_type",
@@ -411,22 +424,28 @@ impl Params {
                     detail,
                 });
             }
-            let Some(gate) = &spec.enabled_by else {
+            if spec.enabled_by.is_some() && spec.disabled_by.is_some() {
+                return Err(CompileError::ParamGatedTwice {
+                    param: spec.name.clone(),
+                });
+            }
+            let Some((gate, admits)) = spec.gate() else {
                 continue;
             };
-            let detail = match specs.iter().find(|other| &other.name == gate) {
+            let detail = match specs.iter().find(|other| other.name == gate) {
                 None => Some("is not declared"),
                 Some(other) if other.ty != ParamType::Bool => Some("is not a bool"),
-                Some(other) if other.enabled_by.is_some() => {
-                    Some("is itself enabled_by another parameter")
+                Some(other) if other.gate().is_some() => {
+                    Some("is itself gated by another parameter")
                 }
                 Some(_) if spec.required => Some("cannot gate a required parameter"),
                 Some(_) => None,
             };
             if let Some(detail) = detail {
-                return Err(CompileError::ParamBadEnabledBy {
+                return Err(CompileError::ParamBadGate {
                     param: spec.name.clone(),
-                    gate: gate.clone(),
+                    field: if admits { "enabled_by" } else { "disabled_by" },
+                    gate: gate.to_owned(),
                     detail,
                 });
             }
@@ -472,13 +491,14 @@ impl Params {
             bound.insert(spec.name.clone(), value);
         }
         for spec in &self.0 {
-            if let Some(gate) = &spec.enabled_by
+            if let Some((gate, admits)) = spec.gate()
                 && supplied.contains_key(&spec.name)
-                && !matches!(bound.get(gate), Some(ParamValue::Bool(true)))
+                && bound.get(gate) != Some(&ParamValue::Bool(admits))
             {
                 return Err(CompileError::ParamNotEnabled {
                     name: spec.name.clone(),
-                    gate: gate.clone(),
+                    gate: gate.to_owned(),
+                    admits,
                 });
             }
         }
@@ -591,6 +611,9 @@ impl Params {
             }
             if let Some(gate) = &spec.enabled_by {
                 property.insert("x-enabled-by".into(), serde_json::json!(gate));
+            }
+            if let Some(gate) = &spec.disabled_by {
+                property.insert("x-disabled-by".into(), serde_json::json!(gate));
             }
             if spec.required {
                 required.push(spec.name.clone());
@@ -980,6 +1003,13 @@ fn spec(name: &str, expression: &Expr) -> Result<ParamSpec> {
             &declared,
             name,
             "enabled_by",
+            "a string literal",
+            literal_string,
+        )?,
+        disabled_by: field(
+            &declared,
+            name,
+            "disabled_by",
             "a string literal",
             literal_string,
         )?,

@@ -3896,46 +3896,127 @@ params = {
         ] {
             let error = params.bind(&off).unwrap_err();
             assert!(
-                matches!(&error, CompileError::ParamNotEnabled { name, gate } if name == "branch" && gate == "override_branch"),
+                matches!(&error, CompileError::ParamNotEnabled { name, gate, admits: true } if name == "branch" && gate == "override_branch"),
                 "{}",
                 crate::errors::report(&error)
             );
         }
     }
 
+    /// The inverse gate: a default-on switch hides a manual pick, which is refused while it is on.
     #[test]
-    fn enabled_by_must_name_an_ungated_bool_and_gate_an_optional_param() {
-        for (gate_decl, gated_extra, detail) in [
-            ("", "", "is not declared"),
-            (
-                r#""switch": {"type": "string", "default": ""},"#,
-                "",
-                "is not a bool",
-            ),
-            (
-                r#""other": {"type": "bool", "default": False}, "switch": {"type": "bool", "default": False, "enabled_by": "other"},"#,
-                "",
-                "is itself enabled_by another parameter",
-            ),
-            (
-                r#""switch": {"type": "bool", "default": False},"#,
-                "required",
-                "cannot gate a required parameter",
-            ),
+    fn a_disabled_by_param_binds_only_while_its_switch_is_off() {
+        let source = r#"
+params = {
+    "auto_release": {"type": "bool", "default": True},
+    "target_release": {"type": "string", "default": "", "disabled_by": "auto_release"},
+    "target_branch": {"type": "string", "default": "", "disabled_by": "auto_release"},
+}
+"#;
+        let params = read_params(source, Path::new("workflow.star"))
+            .unwrap_or_else(|error| panic!("{}", crate::errors::report(&error)));
+        let schema = params.json_schema();
+        for name in ["target_release", "target_branch"] {
+            assert_eq!(
+                schema["properties"][name]["x-disabled-by"], "auto_release",
+                "{name}"
+            );
+            assert!(schema["properties"][name].get("x-enabled-by").is_none());
+        }
+        let supplied = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert!(params.bind(&supplied(&[])).is_ok());
+        assert!(
+            params
+                .bind(&supplied(&[
+                    ("auto_release", "false"),
+                    ("target_release", "3.4"),
+                    ("target_branch", "rhai/3.4"),
+                ]))
+                .is_ok()
+        );
+        for on in [
+            supplied(&[("target_release", "3.4")]),
+            supplied(&[("auto_release", "true"), ("target_release", "3.4")]),
         ] {
-            let gated = if gated_extra == "required" {
-                r#""gated": {"type": "string", "required": True, "enabled_by": "switch"}"#
-            } else {
-                r#""gated": {"type": "string", "default": "", "enabled_by": "switch"}"#
-            };
-            let source = format!("params = {{{gate_decl} {gated}}}\n");
-            let error = read_params(&source, Path::new("workflow.star")).unwrap_err();
+            let error = params.bind(&on).unwrap_err();
             assert!(
-                matches!(&error, CompileError::ParamBadEnabledBy { detail: d, .. } if *d == detail),
-                "{detail}: {}",
+                matches!(&error, CompileError::ParamNotEnabled { name, gate, admits: false } if name == "target_release" && gate == "auto_release"),
+                "{}",
                 crate::errors::report(&error)
             );
+            assert!(
+                error
+                    .to_string()
+                    .contains("set auto_release to false to use it"),
+                "{error}"
+            );
         }
+    }
+
+    #[test]
+    fn a_gate_must_name_an_ungated_bool_and_gate_an_optional_param() {
+        for field in ["enabled_by", "disabled_by"] {
+            for (gate_decl, gated_extra, detail) in [
+                ("", "", "is not declared"),
+                (
+                    r#""switch": {"type": "string", "default": ""},"#,
+                    "",
+                    "is not a bool",
+                ),
+                (
+                    r#""other": {"type": "bool", "default": False}, "switch": {"type": "bool", "default": False, "enabled_by": "other"},"#,
+                    "",
+                    "is itself gated by another parameter",
+                ),
+                (
+                    r#""other": {"type": "bool", "default": False}, "switch": {"type": "bool", "default": False, "disabled_by": "other"},"#,
+                    "",
+                    "is itself gated by another parameter",
+                ),
+                (
+                    r#""switch": {"type": "bool", "default": False},"#,
+                    "required",
+                    "cannot gate a required parameter",
+                ),
+            ] {
+                let gated = if gated_extra == "required" {
+                    format!(
+                        r#""gated": {{"type": "string", "required": True, "{field}": "switch"}}"#
+                    )
+                } else {
+                    format!(r#""gated": {{"type": "string", "default": "", "{field}": "switch"}}"#)
+                };
+                let source = format!("params = {{{gate_decl} {gated}}}\n");
+                let error = read_params(&source, Path::new("workflow.star")).unwrap_err();
+                assert!(
+                    matches!(&error, CompileError::ParamBadGate { field: f, detail: d, .. } if *f == field && *d == detail),
+                    "{field} {detail}: {}",
+                    crate::errors::report(&error)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_param_cannot_be_both_enabled_by_and_disabled_by() {
+        let source = r#"
+params = {
+    "on": {"type": "bool", "default": False},
+    "off": {"type": "bool", "default": True},
+    "gated": {"type": "string", "default": "", "enabled_by": "on", "disabled_by": "off"},
+}
+"#;
+        let error = read_params(source, Path::new("workflow.star")).unwrap_err();
+        assert!(
+            matches!(&error, CompileError::ParamGatedTwice { param } if param == "gated"),
+            "{}",
+            crate::errors::report(&error)
+        );
     }
 
     /// A choice list a task produces at run time: the schema names the producer for the controller,
