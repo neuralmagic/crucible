@@ -6645,6 +6645,7 @@ pub(crate) mod tests {
         ($($name:ident => ($edges:expr, $gpu:expr)),* $(,)?) => {
             $(
                 #[test]
+                #[ignore = "exhaustive; run by the model-tests CI job"]
                 fn $name() {
                     three_task_graphs_keep_the_model_invariants($edges, THREE_TASK_GPUS[$gpu]);
                 }

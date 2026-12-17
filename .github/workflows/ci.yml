@@ -242,7 +242,7 @@ jobs:
         env:
           KEYCLOAK: ${{ needs.changes.outputs.keycloak }}
         run: |
-          filter='all() - test(every_three_task_graph_keeps_the_model_invariants)'
+          filter='all()'
           [ "$KEYCLOAK" = true ] || filter="$filter - test(keycloak_e2e::)"
           cargo nextest run $PACKAGES --all-features --locked --no-tests=pass -E "$filter"
 
@@ -294,7 +294,7 @@ jobs:
         env:
           SQLX_OFFLINE: "true"
         run: |
-          cargo nextest run -p crucible --lib --all-features --locked --cargo-profile model \
+          cargo nextest run -p crucible --lib --all-features --locked --cargo-profile model --run-ignored only \
             -E 'test(every_three_task_graph_keeps_the_model_invariants)'
 
   # Formatting, guards, clippy, and generated docs; beside the test jobs, fmt first.
@@ -495,7 +495,7 @@ jobs:
       - name: Test (default features)
         run: |
           cargo nextest run $DEFAULT_PACKAGES --locked \
-            -E 'not (test(every_three_task_graph_keeps_the_model_invariants) | test(keycloak_e2e::))'
+            -E 'not test(keycloak_e2e::)'
 
       - name: Stop Postgres
         if: always() && env.PG_CONTAINER != ''
