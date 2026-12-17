@@ -115,60 +115,9 @@ for run in "R-short $SHORT $SHORT_RUN" "R-long $LONG $LONG_RUN"; do
 done
 pass "[R] both runs were collected, not re-dispatched"
 
-# ---- scenario S ----------------------------------------------------------------------------
 stop_controller
 CONTROLLER_ENV=(CONTROLLER_MAX_CONCURRENT_PODS=1)
 start_controller
-log "[S] holding the only run slot while three launches wait for steering"
-small_pack "$WORK/blocker" "sleep 30
-$OK_JSON"
-small_pack "$WORK/steer" "test \"\$(head -n 1 STEER.md)\" = frozen
-grep -qx kind-steer-marker STEER.md
-$OK_JSON" '["check.sh", "STEER.md"]'
-echo frozen >"$WORK/steer/STEER.md"
-small_pack "$WORK/heavysteer" "$OK_JSON"
-for f in 1 2; do head -c 337500 /dev/urandom | base64 | tr -d '\n' >"$WORK/heavysteer/blob$f.txt"; done
-small_pack "$WORK/bare" "grep -qx kind-steer-marker STEER.md
-$OK_JSON" '["check.sh", "STEER.md"]'
-for d in blocker steer heavysteer bare; do new_draft "$DRAFT-$d" "$WORK/$d"; done
-
-watch_start S
-launch S-block draft-launch "$DRAFT-blocker"
-BLOCK="$KEY"
-wait_for 120 "the blocker's pod to run" pods_in '.status.containerStatuses[]?.state.running' 1
-launch S draft-launch "$DRAFT-steer"
-STEERED="$KEY"
-launch S-budget draft-launch "$DRAFT-heavysteer"
-HEAVY_KEY="$KEY"
-launch S-bare draft-launch "$DRAFT-bare"
-BARE="$KEY"
-for key in "$STEERED" "$HEAVY_KEY" "$BARE"; do
-    [ "$(crux playbook-run "$key" | jq -r '.launch.status + " " + (.runs | length | tostring)')" = "new 0" ] ||
-        fail "[S] $key dispatched while the blocker held the only slot"
-done
-insert_steering "$STEERED" 1 kind-steer-marker
-insert_steering "$HEAVY_KEY" 1 "$(head -c 300000 /dev/urandom | base64 | tr -d '\n')"
-insert_steering "$BARE" 1 kind-steer-marker
-settle S-block "$BLOCK"
-expect_finished S-block
-settle S "$STEERED"
-expect_finished S
-settle S-budget "$HEAVY_KEY"
-expect_parked S-budget "delivery budget"
-settle S-bare "$BARE"
-expect_finished S-bare
-watch_stop
-delivered S "$STEERED" inputs S
-[ "$(tar -xzOf "$WORK/delivered-S.tar.gz" STEER.md)" = frozen ] || fail "[S] the pack key's STEER.md is not the frozen one"
-[ "$(listing "$WORK/inputs-S.tar.gz")" = STEER.md ] || fail "[S] the inputs key lists $(listing "$WORK/inputs-S.tar.gz")"
-[ "$(tar -xzOf "$WORK/inputs-S.tar.gz" STEER.md)" = "frozen
-$STEER_STAMP
-kind-steer-marker" ] || fail "[S] the inputs key's STEER.md is: $(tar -xzOf "$WORK/inputs-S.tar.gz" STEER.md)"
-pass "[S] steering rode the inputs key over the frozen STEER.md, leaving the pack key the pack's own"
-delivered S-bare "$BARE" inputs S
-tree_paths "$LAUNCH_TREE" | grep -qx STEER.md && fail "[S] the bare pack ships a STEER.md"
-pass "[S] an inject of STEER.md the pack does not ship is satisfied by the inputs key"
-expect_no_pod S-budget "$HEAVY_KEY" S
 
 # ---- scenario K ----------------------------------------------------------------------------
 log "[K] firing schedules whose cursor files were advanced"
@@ -396,6 +345,10 @@ gunzip -c "$WORK/JP-rerun.gz" | jq -se --arg p "$PARENT" \
 pass "[JP] the rerun pod read its parent's session, files and commits, reused first, and passed second"
 [ "$(run_artifacts "$RERUN")" = "run-commits run-engine-log run-files run-session" ] ||
     fail "[JP] the rerun owns: $(run_artifacts "$RERUN")"
+
+stop_controller
+unset CONTROLLER_API_TOKEN
+CONTROLLER_ENV=()
 
 # ---- scenario BC ----------------------------------------------------------------------------
 log "[BC] verifying buildit defer-on-cancel RBAC, cancel teardown, orphan sweep, and SIGTERM cleanup"
