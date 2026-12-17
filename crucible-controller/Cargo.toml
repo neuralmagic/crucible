@@ -43,9 +43,6 @@ clap.workspace = true
 # Parses the cron expressions on `playbook_schedules`; `crate::schedules::cron` drives its field
 # matchers over a jiff calendar walk.
 croner.workspace = true
-# The `crucible-controller` binary's autopilot Ctrl-C handler (the same crate the engine binary
-# uses for its own).
-ctrlc = "3"
 jiff.workspace = true
 # TTL caches: the OIDC-mirror / github-app single-flight refreshes (`future::Cache::get_with`
 # coalesces concurrent inits).
@@ -54,7 +51,7 @@ moka.workspace = true
 nix = { version = "0.31.3", features = ["signal"] }
 # `sync` on top of the workspace feature set: the queue's coalescing state waits on
 # `tokio::sync::Notify`, and the daemon's graceful-shutdown signal is one too. `signal` is the
-# autopilot's SIGTERM handler.
+# autopilot's SIGINT and SIGTERM handlers.
 tokio = { workspace = true, features = ["sync", "process", "signal"] }
 # Async storage: Postgres working state + embedded migrations, compile-time checked queries in
 # offline mode (checked-in `.sqlx/`). The controller is the workspace's only sqlx user.

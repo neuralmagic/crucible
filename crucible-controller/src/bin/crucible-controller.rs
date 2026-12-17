@@ -531,12 +531,15 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     });
-    ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst))
-        .context("installing the autopilot ctrl-c handler")?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("installing the autopilot SIGINT handler")?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing the autopilot SIGTERM handler")?;
     tokio::spawn(async move {
-        sigterm.recv().await;
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
         STOP.store(true, Ordering::SeqCst);
     });
 
