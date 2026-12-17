@@ -5,7 +5,6 @@ use crate::metrics::Metrics;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-/// Build a [`kube::Client`] wrapped with request-level Prometheus telemetry.
 pub fn client(config: kube::Config, metrics: Option<&Metrics>) -> anyhow::Result<kube::Client> {
     let layer = KubeTelemetryLayer {
         metrics: metrics.cloned(),

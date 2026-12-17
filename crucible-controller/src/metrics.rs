@@ -46,12 +46,10 @@ struct Inner {
     reconcile_started: Mutex<Option<Instant>>,
     ingest_failures_total: IntCounter,
 
-    // --- leadership, policy, standing triggers -------------------------------------------------
     leader: IntGauge,
     policy_fallback: IntGauge,
     trigger_fires_total: IntCounterVec,
 
-    // --- per-cluster kube API requests --------------------------------------------------------
     kube_requests_total: IntCounterVec,
     kube_request_duration_seconds: HistogramVec,
 

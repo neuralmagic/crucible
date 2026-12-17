@@ -971,7 +971,6 @@ impl KueueMcp {
         }
     }
 
-    /// Attach a Prometheus metrics registry for recording tool call counts and durations.
     pub fn with_metrics(mut self, metrics: Option<crate::metrics::Metrics>) -> Self {
         self.metrics = metrics;
         self

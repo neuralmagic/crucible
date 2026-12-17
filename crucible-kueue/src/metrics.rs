@@ -8,7 +8,6 @@ use prometheus::{
 };
 use std::sync::Arc;
 
-/// Prometheus text exposition content type returned by `GET /metrics`.
 pub(crate) const TEXT_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 
 /// Metric registry and families for one `crucible-kueue` server instance.
@@ -30,7 +29,6 @@ struct Inner {
 }
 
 impl Metrics {
-    /// Build a fresh registry with every `crucible_kueue_*` family registered.
     pub fn new() -> Result<Self> {
         let registry = Registry::new();
 
@@ -196,7 +194,6 @@ impl Metrics {
         }
     }
 
-    /// Encode the registry in the Prometheus text exposition format.
     pub fn gather(&self) -> Result<String> {
         let mut buf = Vec::new();
         let encoder = TextEncoder::new();
