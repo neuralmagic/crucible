@@ -696,4 +696,3 @@ Present alongside the dependency entries, never wrapped in one.
 | `outcome` | `object` | How a graph ended and what each of its tasks settled as, as `{"exit": str, "tasks": {name: {"status", "note", "output", "files"}}}`, in an epilogue task, and in a task directly in a block's catch or ensure, where it also carries the body's `status`: each entry is what a `finished` join receives, `per_instance` included for a mapped task. `files` says whether that task's declared files, passing or failing, are staged under `inputs/<name>/`. |
 | `params` | `object` | Every declared parameter's bound value under its name, in its declared type, and `{}` where the source declares none, in a command or evaluate task only. |
 | `revision` | `object` | The verdict that sent this task back, as `{"round": int, "max_rounds": int, "reviewer": str, "review": {"status", "note", "output", "files"}}`, from the second round of a revise loop on. |
-

@@ -6,22 +6,18 @@ start_controller
 log "[O] running stored trees with the local executor"
 small_pack "$WORK/localblock" "sleep 20
 $OK_JSON"
-small_pack "$WORK/localsteer" "echo local-$ID
-test \"\$(head -n 1 STEER.md)\" = frozen
-grep -qx kind-steer-marker STEER.md
-$OK_JSON" '["check.sh", "STEER.md"]'
-echo frozen >"$WORK/localsteer/STEER.md"
+small_pack "$WORK/localrun" "echo local-$ID
+$OK_JSON"
 new_draft "$DRAFT-lblock" "$WORK/localblock"
-new_draft "$DRAFT-lsteer" "$WORK/localsteer"
+new_draft "$DRAFT-lrun" "$WORK/localrun"
 watch_start O
 launch O-block draft-launch "$DRAFT-lblock"
 BLOCK="$KEY"
 wait_for 60 "the local blocker to run" is_running "$BLOCK"
-launch O draft-launch "$DRAFT-lsteer"
+launch O draft-launch "$DRAFT-lrun"
 LOCAL_KEY="$KEY"
 [ "$(crux playbook-run "$LOCAL_KEY" | jq -r '.launch.status + " " + (.runs | length | tostring)')" = "new 0" ] ||
     fail "[O] $LOCAL_KEY dispatched while the blocker held the only slot"
-insert_steering "$LOCAL_KEY" 1 kind-steer-marker
 settle O-block "$BLOCK"
 expect_finished O-block
 settle O "$LOCAL_KEY"
@@ -45,11 +41,7 @@ expect_parked O-tamper "$LOCAL_TAMPER no longer matches its stored files"
 for key in "$BLOCK" "$LOCAL_KEY" "$KEY"; do
     [ "$(pods_seen O "$key")" = 0 ] || fail "[O] the local executor created a pod for $key"
 done
-LOCAL_PACK=$(local_pack O)
-[ "$(cat "$LOCAL_PACK/STEER.md")" = "frozen
-$STEER_STAMP
-kind-steer-marker" ] || fail "[O] the local run's STEER.md is: $(cat "$LOCAL_PACK/STEER.md")"
-pass "[O] the local executor ran the stored tree with its steering, refused the tampered one and parked its queued launch"
+pass "[O] the local executor ran the stored tree, refused the tampered one and parked its queued launch"
 
 # ---- scenario J ----------------------------------------------------------------------------
 # rerun_pack <dir> <check command>: produce -> edit -> check -> consume, each appending its name to

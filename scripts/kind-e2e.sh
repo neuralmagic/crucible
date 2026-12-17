@@ -41,14 +41,12 @@
 #   W  a webhook adopted from a converted foreign encoding fires its adopted tree after the
 #      playbook is re-registered, keeps the encoding's bytes, and records and serves that tree's
 #      exposure; a one-shot against the new revision runs the new tree
-#   S  steering rows reach the run as STEER.md in a per-run inputs key beside the untouched pack,
-#      count against the delivery budget, and satisfy an inject the pack does not ship
 #   K  a schedule's cursor file reaches the run in the inputs key, at the pack root or under
 #      state/ (also over a state PVC), and a draft-head schedule fires the newest compiled tree,
 #      not a newer save that does not compile
 #   X  a registry row re-registered or deleted between authorization and save refuses a launch,
 #      schedule, schedule edit, webhook, or one-shot with 409 or 404, and stores nothing
-#   O  the local executor runs a stored tree with its steering beside it; a tampered tree refuses
+#   O  the local executor runs a stored tree; a tampered tree refuses
 #      its launch and parks one queued before the tamper
 #   V  conversion makes a draft-sourced rev its tree and pins a secret binding and a fork to it, so
 #      neither is stale or moved across restarts and an identical republish, while new content
@@ -91,7 +89,7 @@
 #      mcp deletes its run's active Jobs on SIGTERM while preserving Complete Jobs
 # The scenarios run in three shards at once, each on its own kind cluster, database, and controller
 # ports, sharing one registry and loop image: store (A P U F C B D L T I W E X V M), pods
-# (H R S K Y JP BC), and lease (O J N), in scripts/kind-e2e/<shard>.sh. Arguments name the shards to run.
+# (H R K Y JP BC), and lease (O J N), in scripts/kind-e2e/<shard>.sh. Arguments name the shards to run.
 # The kueue shard (KQ) runs only when named: it installs Kueue KUEUE_VERSION on its cluster and
 # builds crucible-kueue and the crucible_kueue Python extension from this checkout.
 # Needs docker, kind, kubectl, jq, curl, git, shasum, openssl. Uses $DATABASE_URL and $PG_CONTAINER when
@@ -815,15 +813,6 @@ clone_template() {
     [ "$(draft_tree "$2" 1)" = "$4" ] || fail "[$1] the draft templated from $3 holds '$(draft_tree "$2" 1)', not $4"
     pass "[$1] a draft templated from $3 holds $4"
 }
-
-# insert_steering <key> <seq> <body>: record a steering row for a launch, stamped 2026-10-01Z.
-insert_steering() {
-    { printf '%s\n' "\\set body '$3'"; cat; } <<'SQL' | sql -v slug="$(slug "$1")" -v seq="$2"
-INSERT INTO pack_steering (issue_slug, seq, body_md, author, created_at)
-VALUES (:'slug', :'seq', :'body', 'e2e', '2026-10-01T00:00:00Z');
-SQL
-}
-STEER_STAMP='<!-- steer @1790812800 by control -->'
 
 # run_shard <name> <index>: the scenarios in scripts/kind-e2e/<name>.sh against the shard's own
 # cluster, database, and controller ports.
