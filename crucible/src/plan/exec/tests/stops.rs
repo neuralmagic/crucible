@@ -88,6 +88,8 @@ thread_local! {
     static STOPPED: Cell<bool> = const { Cell::new(false) };
 }
 
+type Scripted = fn() -> AttemptOutcome;
+
 fn pass_then_stop() -> AttemptOutcome {
     STOPPED.set(true);
     AttemptOutcome::Pass(json!({}))
@@ -136,9 +138,9 @@ fn a_fan_out_stopped_between_items_leaves_its_node_unsettled() {
 
 #[test]
 fn a_revise_loop_stopped_before_approval_leaves_its_tasks_unsettled() {
-    let rejected: fn() -> AttemptOutcome = || AttemptOutcome::fail("rejected");
-    let drafted: fn() -> AttemptOutcome = || AttemptOutcome::Pass(json!({}));
-    let cases: [(&[fn() -> AttemptOutcome], &[fn() -> AttemptOutcome], usize); 3] = [
+    let rejected: Scripted = || AttemptOutcome::fail("rejected");
+    let drafted: Scripted = || AttemptOutcome::Pass(json!({}));
+    let cases: [(&[Scripted], &[Scripted], usize); 3] = [
         (&[pass_then_stop], &[], 1),
         (&[drafted], &[fail_then_stop], 2),
         (&[drafted, drafted], &[rejected, fail_then_stop], 4),
