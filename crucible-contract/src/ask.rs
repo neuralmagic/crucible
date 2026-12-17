@@ -17,7 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::admission::MAX_KEY_LEN;
+/// Keys index an in-memory map for the life of the run, so they are bounded at the door.
+pub const MAX_KEY_LEN: usize = 256;
 
 /// Why a key or a workflow name was refused. Carries the offending value so a compile-time
 /// diagnostic can quote it back to the pack author.
