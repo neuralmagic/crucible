@@ -90,9 +90,6 @@ mod tests {
         let base = r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [agent]
             backend = "openshell"
             goal = "g"

@@ -65,7 +65,6 @@ impl DeployCfg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::CompositeManifest;
 
     #[test]
     fn deploy_cfg_projects_forge_and_passes_hook_env_through() {
@@ -94,35 +93,6 @@ mod tests {
             get("VLLM_BASE_REF"),
             Some("quay.io/acme/base:v1"),
             "hook env passed through"
-        );
-    }
-
-    #[test]
-    fn composite_deploy_overlay_overrides_component_default() {
-        // `[deploy.<component>]` on the composite wins over the component's own `[deploy]`; an unlisted
-        // component falls back to its base manifest's. Mirrors an issue overlay owning the
-        // issue-specific candidate repos without forking the base domain manifests.
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/domains/gamma");
-        let m = CompositeManifest::load(&dir.join("crucible.delta.toml")).unwrap();
-        let comps = m.resolve_components(&dir).unwrap();
-        let alpha = comps.iter().find(|c| c.name == "alpha").unwrap();
-        let beta = comps.iter().find(|c| c.name == "beta").unwrap();
-        let alpha_env = m.deploy_for(alpha).expect("alpha deploy").broker_env();
-        let beta_env = m.deploy_for(beta).expect("beta deploy").broker_env();
-        // alpha's base manifest names registry.example.com/alpha-default; the overlay must win.
-        assert!(
-            alpha_env
-                .iter()
-                .any(|(k, v)| k == "FORGE_REGISTRY" && v == "registry.example.com/alpha-candidate"),
-            "alpha build target from overlay, not the component default"
-        );
-        assert!(
-            beta_env
-                .iter()
-                .any(|(k, v)| k == "BETA_CANDIDATE_REPO"
-                    && v == "registry.example.com/beta-candidate"),
-            "beta build target from overlay (the base ref is derived in the apply hook, not pinned here)"
         );
     }
 }

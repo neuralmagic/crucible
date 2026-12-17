@@ -45,7 +45,7 @@ fn scratch(name: &str) -> tempfile::TempDir {
 
 #[test]
 fn deploy_render_matches_render_yaml() {
-    let manifest = fixture("domains/gamma/crucible.delta.toml");
+    let manifest = fixture("domains/alpha/crucible.toml");
     let profile = delta_profile();
     let from_cli = cli(&[
         "deploy",

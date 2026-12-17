@@ -43,7 +43,7 @@ fn linked_renders_open_spans_carrying_their_inputs() {
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(spans.clone()))
         .expect("no other subscriber in this binary");
 
-    let manifest = crate_dir().join("tests/fixtures/domains/gamma/crucible.delta.toml");
+    let manifest = crate_dir().join("tests/fixtures/domains/alpha/crucible.toml");
     let profile = crate_dir().join("tests/fixtures/deploy/gamma/delta/profile.toml");
     render_yaml(
         &manifest,
@@ -74,7 +74,7 @@ fn linked_renders_open_spans_carrying_their_inputs() {
         .iter()
         .find(|s| s.starts_with("render_yaml"))
         .unwrap_or_else(|| panic!("no render_yaml span: {seen:?}"));
-    assert!(render.contains("crucible.delta.toml"), "{render}");
+    assert!(render.contains("crucible.toml"), "{render}");
     assert!(render.contains("pinned=false"), "{render}");
 
     let params = seen

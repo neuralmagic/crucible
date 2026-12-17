@@ -775,10 +775,6 @@ mod tests {
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            objective = "v"
             [agent]
             backend = "openshell"
             goal = "g"
@@ -821,10 +817,6 @@ mod tests {
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            objective = "v"
             [agent]
             backend = "openshell"
             goal = "g"
@@ -965,9 +957,6 @@ mod tests {
             [agent]
             backend = "openshell"
             goal = "g"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [outputs.tracker-comment]
             count = 3
             target = { open = { scope = "PROJ-*", param = "issue_key" } }

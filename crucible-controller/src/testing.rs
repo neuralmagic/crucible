@@ -377,7 +377,7 @@ pub mod fixtures {
     }
 
     /// The smallest single-domain loop manifest `deploy render` accepts: an openshell agent with a
-    /// sandbox image, a judge, and the `[deploy]` target a single domain must name.
+    /// sandbox image, and the `[deploy]` target a single domain must name.
     pub const LOOP_PACK_MANIFEST: &str = concat!(
         "[repo]\n",
         "url = \"https://github.com/owner/repo.git\"\n",
@@ -386,11 +386,6 @@ pub mod fixtures {
         "backend = \"openshell\"\n",
         "goal = \"make it faster\"\n",
         "sandbox_image = \"ghcr.io/org/sandbox:latest\"\n",
-        "\n",
-        "[judge]\n",
-        "measure_cmd = \"bench\"\n",
-        "direction = \"higher\"\n",
-        "objective = \"score\"\n",
         "\n",
         "[deploy]\n",
     );

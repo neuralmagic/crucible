@@ -5,7 +5,7 @@
 //! github workflow-input introspection only, then exits. This is the exact code path the
 //! controller dispatches, one implementation, two callers.
 
-use crate::manifest::{CompositeManifest, Manifest, OutputsCfg, is_composite};
+use crate::manifest::{Manifest, OutputsCfg};
 use crate::outputs::{OutputTally, RunBounds};
 use anyhow::{Context, Result};
 use crucible_contract::outputs::{ENV_SESSION_LOG, OutputKind};
@@ -336,9 +336,8 @@ fn default_authfile() -> Option<PathBuf> {
 /// The manifest's clonable default repo: `(url, ref)` when `[repo]` names a url, else `None`.
 type DefaultRepo = Option<(String, String)>;
 
-/// What a dispatch reads out of the manifest: the declared builds, the clonable default repo (a
-/// composite has no single `[repo]`, so `--context-ref` is required there), and the pack's
-/// `[outputs]` declaration.
+/// What a dispatch reads out of the manifest: the declared builds, the clonable default repo, and
+/// the pack's `[outputs]` declaration.
 struct LoadedBuilds {
     builds: BTreeMap<String, BuildSpec>,
     default_repo: DefaultRepo,
@@ -346,30 +345,21 @@ struct LoadedBuilds {
 }
 
 fn load_builds(path: &Path) -> Result<LoadedBuilds> {
-    if is_composite(path) {
-        let m = CompositeManifest::load(path)?;
-        Ok(LoadedBuilds {
-            builds: m.build,
-            default_repo: None,
-            outputs: m.outputs,
-        })
-    } else {
-        let m = Manifest::load(path)?;
-        let default_repo = m.repo.url.clone().map(|url| {
-            (
-                url,
-                m.repo
-                    .git_ref
-                    .as_ref()
-                    .map_or_else(|| "main".to_string(), ToString::to_string),
-            )
-        });
-        Ok(LoadedBuilds {
-            builds: m.build,
-            default_repo,
-            outputs: m.outputs,
-        })
-    }
+    let m = Manifest::load(path)?;
+    let default_repo = m.repo.url.clone().map(|url| {
+        (
+            url,
+            m.repo
+                .git_ref
+                .as_ref()
+                .map_or_else(|| "main".to_string(), ToString::to_string),
+        )
+    });
+    Ok(LoadedBuilds {
+        builds: m.build,
+        default_repo,
+        outputs: m.outputs,
+    })
 }
 
 /// The mediation point a refused dispatch is recorded against on the session log.
@@ -577,9 +567,6 @@ mod tests {
             path = "."
             [agent]
             goal = "g"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [build.epp]
             backend = "github-actions"
             image = "ghcr.io/o/epp"

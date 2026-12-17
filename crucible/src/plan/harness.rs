@@ -1213,7 +1213,7 @@ mod tests {
         manifest.resolve_workflow(dir).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
         workflow
-            .admit(&crate::plan::workflow::WorkflowCaps::playbook_engine())
+            .admit(&crucible::plan::workflow::WorkflowCaps::playbook_engine())
             .unwrap();
         let plan = crate::plan::ir::Plan {
             version: 1,
@@ -1951,9 +1951,6 @@ workflow(type = "playbook", tasks = [prod, cons, serial_stranger, isolated_stran
             agent_cmd = "./bump.sh"
             goal = "raise the value"
             toolbox_dir = "toolbox"
-            [judge]
-            measure_cmd = "cat value.txt"
-            direction = "higher"
             "#,
         )
         .unwrap();
@@ -2115,7 +2112,6 @@ workflow(type = "playbook", tasks = [draft, shape, polish, audit_a, audit_b, rou
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("a playbook workflow");
-        assert!(manifest.is_task(), "a playbook carries no judge");
 
         let plan = workflow.playbook_plan().unwrap();
 
@@ -2954,9 +2950,6 @@ workflow(type = "playbook", tasks = [analyze, implement, report])
             backend = "command"
             agent_cmd = "./quiet.sh"
             goal = "say nothing"
-            [judge]
-            measure_cmd = "echo 0"
-            direction = "higher"
             "#,
         )
         .unwrap();

@@ -203,36 +203,6 @@ fn sandboxes(agent: &crate::manifest::AgentCfg) -> impl Iterator<Item = Capabili
     })
 }
 
-/// The credential and relay half of the disclosure, for a shape that is not a single-repo
-/// manifest. A composite's egress and broker reach are its components'; what it grants directly is
-/// what its own `[agent]` carries.
-pub fn composite_capabilities(
-    agent: &crate::manifest::AgentCfg,
-    declared: &CapabilitiesCfg,
-    mcp: &std::collections::BTreeMap<String, crate::manifest::McpCfg>,
-) -> Vec<Capability> {
-    let mut out = credentials(&agent.env, declared);
-    out.extend(agent.relay.iter().map(|r| Capability::Relay {
-        path: r.dest.clone(),
-        sources: relay_sources(r),
-    }));
-    out.extend(mcp_servers(mcp));
-    out.extend(sandboxes(agent));
-    out
-}
-
-/// The exposure of a composite pack. Its output bounds resolve the same way; its disclosure names
-/// only what the composite itself grants, since the egress and broker reach belong to the
-/// components.
-pub fn compute_composite(m: &crate::manifest::CompositeManifest) -> Exposure {
-    let defaults = crate::manifest::outputs::default_targets(None, &m.build);
-    Exposure {
-        version: EXPOSURE_VERSION,
-        outputs: exposed_outputs(&m.outputs, &defaults),
-        capabilities: composite_capabilities(&m.agent, &m.capabilities, &m.mcp),
-    }
-}
-
 /// The resolved egress allowlist, each entry classified as built-in or manifest reach. With
 /// `inherit_defaults = false` every entry the manifest names is manifest reach, built-in
 /// lookalikes included.
@@ -363,33 +333,13 @@ pub fn inherits_engine_env(m: &Manifest) -> bool {
 /// Each manifest table that can run commands outside the sandbox, with what it declares for
 /// them and whether it runs any.
 fn host_tables(m: &Manifest) -> impl Iterator<Item = (&'static str, Option<&DeclaredEnv>, bool)> {
-    let world = [
-        m.world.apply_cmd.as_ref(),
-        m.world.snapshot_cmd.as_ref(),
-        m.world.restore_cmd.as_ref(),
-    ];
-    [
-        (
-            "[judge]",
-            m.judge.as_ref().map(|j| &j.env),
-            m.judge
-                .as_ref()
-                .is_some_and(|j| !j.measure_cmd.trim().is_empty()),
-        ),
-        (
-            "[world]",
-            Some(&m.world.env),
-            world.into_iter().flatten().any(|c| !c.trim().is_empty()),
-        ),
-        (
-            "[workflow]",
-            m.workflow.as_ref().map(|w| &w.env),
-            m.workflow
-                .as_ref()
-                .is_some_and(crate::plan::workflow::WorkflowCfg::runs_host_commands),
-        ),
-    ]
-    .into_iter()
+    std::iter::once((
+        "[workflow]",
+        m.workflow.as_ref().map(|w| &w.env),
+        m.workflow
+            .as_ref()
+            .is_some_and(crate::plan::workflow::WorkflowCfg::runs_host_commands),
+    ))
 }
 
 /// What each manifest table's host commands hold of the engine's environment: under edition 1,
@@ -617,9 +567,6 @@ mod tests {
         [agent]
         backend = "openshell"
         goal = "g"
-        [judge]
-        measure_cmd = "./m"
-        direction = "higher"
     "#;
 
     #[test]
@@ -849,27 +796,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_judge_or_world_hook_states_that_commands_run_outside_the_sandbox() {
-        let m = manifest(OPENSHELL);
-        assert!(capabilities(&m).contains(&Capability::ExternalCommands { present: true }));
-        let no_hooks = manifest(
-            r#"
-            [repo]
-            path = "."
-            [agent]
-            backend = "openshell"
-            goal = "g"
-        "#,
-        );
-        assert!(
-            !capabilities(&no_hooks)
-                .iter()
-                .any(|c| matches!(c, Capability::ExternalCommands { .. })),
-            "a pack with no host-side commands makes no such statement"
-        );
-    }
-
     fn host_env_of(m: &Manifest) -> Vec<Capability> {
         capabilities(m)
             .into_iter()
@@ -902,21 +828,15 @@ mod tests {
             table: table.into(),
             reach: HostReach::Inherited,
         };
-        assert_eq!(inherited, [entry("[judge]"), entry("[workflow]")]);
+        assert_eq!(inherited, [entry("[workflow]")]);
         assert_eq!(
             render_capability(&inherited[0]),
-            "host-env    [judge] commands inherit the engine's whole environment"
+            "host-env    [workflow] commands inherit the engine's whole environment"
         );
         assert_eq!(
-            serde_json::to_value(&inherited[1]).unwrap(),
+            serde_json::to_value(&inherited[0]).unwrap(),
             serde_json::json!({"kind": "host-env", "table": "[workflow]", "env": "inherited"})
         );
-
-        let world = manifest(
-            "[repo]\npath = \".\"\n[agent]\nbackend = \"openshell\"\ngoal = \"g\"\n[world]\n\
-             apply_cmd = \"./apply.sh\"\n",
-        );
-        assert_eq!(host_env_of(&world), [entry("[world]")]);
 
         let no_hooks =
             manifest("[repo]\npath = \".\"\n[agent]\nbackend = \"openshell\"\ngoal = \"g\"\n");
@@ -932,25 +852,29 @@ mod tests {
     #[test]
     fn declared_host_variables_are_disclosed_by_table() {
         let m = manifest(&format!(
-            "edition = 2\n{OPENSHELL}\n[world]\napply_cmd = \"./apply.sh\"\nenv = [\"KUBECONFIG\", \
-             \"KUBE_NAMESPACE\"]\n"
+            "edition = 2\n{OPENSHELL}\n[workflow]\ntype = \"playbook\"\nfile = \"graph.star\"\nenv = \
+             [\"KUBECONFIG\", \"KUBE_NAMESPACE\"]\n"
         ));
         assert!(!inherits_engine_env(&m));
         let declared_env = host_env_of(&m);
         assert_eq!(
             declared_env,
-            [declared("[world]", &["KUBECONFIG", "KUBE_NAMESPACE"], &[])]
+            [declared(
+                "[workflow]",
+                &["KUBECONFIG", "KUBE_NAMESPACE"],
+                &[]
+            )]
         );
         assert_eq!(
             render_capability(&declared_env[0]),
-            "host-env    [world] commands receive KUBECONFIG, KUBE_NAMESPACE besides PATH, HOME, \
+            "host-env    [workflow] commands receive KUBECONFIG, KUBE_NAMESPACE besides PATH, HOME, \
              LANG, TMPDIR, CRUCIBLE_RUN_NAME, CRUCIBLE_RUN_DISPLAY_NAME, CRUCIBLE_UI_BASE_URL"
         );
         assert_eq!(
             serde_json::to_value(&declared_env[0]).unwrap(),
             serde_json::json!({
                 "kind": "host-env",
-                "table": "[world]",
+                "table": "[workflow]",
                 "env": "declared",
                 "names": ["KUBECONFIG", "KUBE_NAMESPACE"],
             })
@@ -962,33 +886,25 @@ mod tests {
     #[test]
     fn optional_host_variables_are_disclosed_and_marked_optional() {
         let m = manifest(&format!(
-            "edition = 2\n{OPENSHELL}\nenv = [\"KUBECONFIG\", \"EPP_ENDPOINT?\"]\n[workflow]\ntype \
-             = \"playbook\"\nfile = \"graph.star\"\nenv = [\"GPUS?\"]\n"
+            "edition = 2\n{OPENSHELL}\n[workflow]\ntype = \"playbook\"\nfile = \"graph.star\"\nenv = \
+             [\"KUBECONFIG\", \"EPP_ENDPOINT?\"]\n"
         ));
         let declared_env = host_env_of(&m);
         assert_eq!(
             declared_env,
-            [
-                declared("[judge]", &["KUBECONFIG"], &["EPP_ENDPOINT"]),
-                declared("[workflow]", &[], &["GPUS"]),
-            ]
+            [declared("[workflow]", &["KUBECONFIG"], &["EPP_ENDPOINT"])]
         );
         assert_eq!(
             render_capability(&declared_env[0]),
-            "host-env    [judge] commands receive KUBECONFIG, EPP_ENDPOINT (optional) besides \
+            "host-env    [workflow] commands receive KUBECONFIG, EPP_ENDPOINT (optional) besides \
              PATH, HOME, LANG, TMPDIR, CRUCIBLE_RUN_NAME, CRUCIBLE_RUN_DISPLAY_NAME, \
              CRUCIBLE_UI_BASE_URL"
-        );
-        assert_eq!(
-            render_capability(&declared_env[1]),
-            "host-env    [workflow] commands receive GPUS (optional) besides PATH, HOME, LANG, \
-             TMPDIR, CRUCIBLE_RUN_NAME, CRUCIBLE_RUN_DISPLAY_NAME, CRUCIBLE_UI_BASE_URL"
         );
         assert_eq!(
             serde_json::to_value(&declared_env[0]).unwrap(),
             serde_json::json!({
                 "kind": "host-env",
-                "table": "[judge]",
+                "table": "[workflow]",
                 "env": "declared",
                 "names": ["KUBECONFIG"],
                 "optional": ["EPP_ENDPOINT"],

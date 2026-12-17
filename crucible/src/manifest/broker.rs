@@ -282,10 +282,6 @@ mod tests {
             [agent.broker]
             enabled = true
             bin = "my-broker"
-            [judge]
-            measure_cmd = "./m"
-            direction = "higher"
-            objective = "x"
         "#;
         let m: Manifest = toml::from_str(toml_str).expect("parses");
         assert!(m.agent.broker.url.is_none());
@@ -305,10 +301,6 @@ mod tests {
             enabled = true
             bin = "my-broker"
             log = "info"
-            [judge]
-            measure_cmd = "./m"
-            direction = "higher"
-            objective = "x"
         "#;
         let m: Manifest = toml::from_str(toml_str).expect("parses");
         assert_eq!(m.agent.broker.log, crate::manifest::McpLog::Info);
@@ -327,10 +319,6 @@ mod tests {
             enabled = true
             bin = "my-broker"
             url = "http://custom:9999/mcp"
-            [judge]
-            measure_cmd = "./m"
-            direction = "higher"
-            objective = "x"
         "#;
         let m: Manifest = toml::from_str(toml_str).expect("parses");
         assert_eq!(

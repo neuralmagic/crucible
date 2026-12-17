@@ -193,25 +193,6 @@ pub(crate) struct Args {
     /// or GITHUB_TOKEN. Opening the PR is v2.
     #[arg(long, default_value = "")]
     pub pr_repo: String,
-    /// Publish-on-keep (composite only): per-component `(name, owner/repo)` fork map, populated from the
-    /// composite manifest's `[[component]].pr_repo`, not a CLI flag. Each touched component opens one
-    /// cross-linked draft PR against its fork.
-    #[allow(dead_code)]
-    #[arg(skip)]
-    pub component_pr_repos: Vec<(String, String)>,
-    /// Declared pipeline artifacts (from `[[workspace.artifact]]`), for the publish layer:
-    /// each `embed` match lands in the PR body and the S3 run record. No CLI flag.
-    #[allow(dead_code)]
-    #[arg(skip)]
-    pub artifacts: Vec<manifest::Artifact>,
-    /// Wide-round search config (from `[search]`). No CLI flag, set by `run_from_manifest`.
-    #[allow(dead_code)]
-    #[arg(skip)]
-    pub search: Option<manifest::SearchCfg>,
-    /// Manifest-only authored workflow.
-    #[allow(dead_code)]
-    #[arg(skip)]
-    pub workflow: Option<crate::plan::workflow::WorkflowCfg>,
     /// Manifest injects restored in each task workspace.
     #[arg(skip)]
     pub workflow_frozen_injects: Vec<(PathBuf, PathBuf)>,

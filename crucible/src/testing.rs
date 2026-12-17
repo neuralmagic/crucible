@@ -9,10 +9,6 @@ pub(crate) fn manifest_toml(effort_line: &str) -> String {
         r#"
         [repo]
         path = "."
-        [judge]
-        measure_cmd = "m"
-        direction = "higher"
-        objective = "v"
         [agent]
         backend = "command"
         agent_cmd = "a"

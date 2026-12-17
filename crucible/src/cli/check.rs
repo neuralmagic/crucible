@@ -4,9 +4,9 @@
 //! (docs/crucible-contract.md §3), and warn when the gate is reachable by the agent's own edits (frozen-
 //! judge wall, applied here as a lint rather than a block).
 
-use crate::manifest::edition::{Edition, INHERITED_ENV_WARNING};
+use crate::manifest::edition::INHERITED_ENV_WARNING;
 use crate::manifest::variant::{self, VariantName};
-use crate::manifest::{self, AgentCfg, CompositeManifest, Manifest, WorldCfg};
+use crate::manifest::{self, AgentCfg, Manifest};
 use crate::openshell;
 use crate::plan::history::HistoryLimit;
 use crate::plan::ir::TaskKind;
@@ -24,9 +24,6 @@ pub struct CheckOutcome {
     /// parse-only path too, since computing it executes no pack content.
     pub exposure: Vec<String>,
 }
-
-const SCORED_LOOP_GONE: &str =
-    "scored [judge] and composite manifests no longer run; express the loop as a playbook";
 
 impl CheckOutcome {
     pub fn ok(&self) -> bool {
@@ -66,56 +63,31 @@ impl Engine {
     }
 }
 
-/// Check `manifest_path` for `engine`: composite or single, picked the same way
-/// [`crate::cli::run::dispatch`] does.
 pub fn run(
     engine: Engine,
     manifest_path: &Path,
     variant: Option<&VariantName>,
 ) -> Result<CheckOutcome> {
-    if manifest::is_composite(manifest_path) {
-        if let Some(variant) = variant {
-            return Ok(CheckOutcome::fail(composite_variant(variant)));
-        }
-        Ok(check_composite())
-    } else {
-        check_single(engine, manifest_path, variant)
-    }
+    check_single(engine, manifest_path, variant)
 }
 
-fn composite_variant(variant: &VariantName) -> String {
-    format!("--variant {variant}: a composite manifest declares no variants")
-}
-
-/// The parse-only slice of the check: parse the manifest (composite or single, the same
+/// The parse-only slice of the check: parse the manifest (the same
 /// `deny_unknown_fields` + validate path a run takes) and stop. No referenced-file resolution,
 /// shipped packs may inject files that deliberately never land in the repo (`_controls/` answer
 /// keys), and no workspace setup, measure probe, or self-test. Needs nothing but the manifest
 /// itself, so CI sweeps it over every shipped domain manifest.
 pub fn run_parse_only(manifest_path: &Path, variant: Option<&VariantName>) -> Result<CheckOutcome> {
-    let result = if let (true, Some(variant)) = (manifest::is_composite(manifest_path), variant) {
-        Err(composite_variant(variant))
-    } else if manifest::is_composite(manifest_path) {
-        CompositeManifest::load(manifest_path)
-            .map(|m| CheckOutcome {
-                exposure: crate::exposure::render(&crate::exposure::compute_composite(&m)),
-                warnings: composite_inherited_env_warning(&m).into_iter().collect(),
+    let result = Manifest::load_variant(manifest_path, variant)
+        .map_err(|e| format!("manifest parse failed: {e:#}"))
+        .and_then(|m| {
+            let mut exposure = crate::exposure::render(&crate::exposure::compute(&m, None));
+            exposure.extend(history_limit_line(&m, operator_history_limit().as_deref())?);
+            Ok(CheckOutcome {
+                exposure,
+                warnings: inherited_env_warning(&m).into_iter().collect(),
                 ..CheckOutcome::default()
             })
-            .map_err(|e| format!("composite manifest parse failed: {e:#}"))
-    } else {
-        Manifest::load_variant(manifest_path, variant)
-            .map_err(|e| format!("manifest parse failed: {e:#}"))
-            .and_then(|m| {
-                let mut exposure = crate::exposure::render(&crate::exposure::compute(&m, None));
-                exposure.extend(history_limit_line(&m, operator_history_limit().as_deref())?);
-                Ok(CheckOutcome {
-                    exposure,
-                    warnings: inherited_env_warning(&m).into_iter().collect(),
-                    ..CheckOutcome::default()
-                })
-            })
-    };
+        });
     Ok(result.unwrap_or_else(CheckOutcome::fail))
 }
 
@@ -179,11 +151,6 @@ pub fn check_profile(
 /// The edition-1 warning, for a pack whose host commands inherit the engine's environment.
 fn inherited_env_warning(m: &Manifest) -> Option<String> {
     crate::exposure::inherits_engine_env(m).then(|| INHERITED_ENV_WARNING.to_owned())
-}
-
-/// [`inherited_env_warning`] for a composite, whose required `[judge]` always runs a host command.
-fn composite_inherited_env_warning(m: &CompositeManifest) -> Option<String> {
-    (m.edition == Edition::One).then(|| INHERITED_ENV_WARNING.to_owned())
 }
 
 /// One warning naming every `[agent].env` credential with no `[[capabilities.secret]]` entry
@@ -268,9 +235,6 @@ fn check_single(
         Ok(m) => m,
         Err(e) => return Ok(CheckOutcome::fail(format!("manifest parse failed: {e:#}"))),
     };
-    if m.judge.is_some() {
-        return Ok(CheckOutcome::fail(SCORED_LOOP_GONE));
-    }
     let manifest_dir = crate::manifest::manifest_dir(manifest_path);
     let workspace = manifest_dir.join(&m.workspace.dir);
 
@@ -325,7 +289,7 @@ fn check_single(
         return Ok(out);
     }
 
-    // The contract's frozen-inject rule: re-established before EVERY scored measurement, so the
+    // The contract's frozen-inject rule: re-established before every task, so the
     // probe must apply them too, a pre-existing workspace may predate an inject added since.
     let frozen = frozen_injects(&m, &manifest_dir, &workspace)?;
     for (src, dst) in &frozen {
@@ -344,9 +308,6 @@ fn check_single(
     if !has_goal {
         out.findings
             .push("task manifest has no [agent].goal or goal_file".to_string());
-    }
-    if let Some(f) = unfenced_rig_toolbox_finding(&m.world, &m.agent) {
-        out.findings.push(f);
     }
     Ok(out)
 }
@@ -395,10 +356,6 @@ fn frozen_injects(
         .filter(|(_, _, frozen)| *frozen)
         .map(|(src, dst, _)| (src, dst))
         .collect())
-}
-
-fn check_composite() -> CheckOutcome {
-    CheckOutcome::fail(SCORED_LOOP_GONE)
 }
 
 fn check_file_exists(label: &str, manifest_dir: &Path, rel: &str, out: &mut CheckOutcome) {
@@ -500,27 +457,6 @@ fn pack_files_named(command: &str, manifest_dir: &Path) -> Vec<String> {
         .filter(|tok| manifest_dir.join(tok).is_file())
         .map(str::to_string)
         .collect()
-}
-
-/// A domain with `[world].snapshot_cmd`/`restore_cmd` has a live, externally-mutable deployment on top of
-/// the git tree, the evaluation surface the gate is scored against. A loop toolbox is a flat
-/// directory of skills copied in wholesale unless the manifest names which ones are setup-only (see
-/// [`AgentCfg::toolbox_exclude`]); an empty list on a domain that clearly has a deployment worth protecting
-/// means every skill, including any that can move that deployment instead of acting on the candidate under
-/// test, reaches the loop agent. A hard failure, not a warning: this is the exact reward-hack shape
-/// where the agent reaches an axis the gate assumed was nailed down.
-fn unfenced_rig_toolbox_finding(world: &WorldCfg, agent: &AgentCfg) -> Option<String> {
-    let has_live_rig = world.snapshot_cmd.is_some() || world.restore_cmd.is_some();
-    if has_live_rig && agent.toolbox_dir.is_some() && agent.toolbox_exclude.is_empty() {
-        return Some(
-            "[world] snapshot_cmd/restore_cmd is set (a live rig on top of the git tree) but \
-             [agent].toolbox_exclude is empty — every skill in the loop toolbox is reachable, \
-             including any that mutate the rig/workload instead of the candidate under test; \
-             name the setup-only skills in toolbox_exclude"
-                .to_string(),
-        );
-    }
-    None
 }
 
 #[cfg(test)]
@@ -674,7 +610,7 @@ mod tests {
         let dir = tempdir("parse-only-bad");
         fs::write(
             dir.join(MANIFEST),
-            "[repo]\npath = \".\"\ntypo_field = 3\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\n[agent]\nbackend=\"command\"\nagent_cmd=\"x\"\ngoal=\"g\"\n",
+            "[repo]\npath = \".\"\ntypo_field = 3\n[agent]\nbackend=\"command\"\nagent_cmd=\"x\"\ngoal=\"g\"\n",
         )
         .unwrap();
         let outcome = run_parse_only(&dir.join(MANIFEST), None).expect("check runs");
@@ -685,7 +621,7 @@ mod tests {
         // that deliberately never land in the repo (_controls/ answer keys).
         fs::write(
             dir.join(MANIFEST),
-            "[repo]\npath = \".\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\n[agent]\nbackend=\"command\"\nagent_cmd=\"x\"\ngoal_file=\"missing.md\"\n",
+            "[repo]\npath = \".\"\n[agent]\nbackend=\"command\"\nagent_cmd=\"x\"\ngoal_file=\"missing.md\"\n",
         )
         .unwrap();
         let outcome = run_parse_only(&dir.join(MANIFEST), None).expect("check runs");
@@ -694,30 +630,11 @@ mod tests {
     }
 
     #[test]
-    fn a_scored_manifest_is_a_finding_pointing_at_playbooks() {
-        let dir = tempdir("scored");
-        fs::write(
-            dir.join(MANIFEST),
-            "[repo]\npath = \".\"\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\n[agent]\nbackend=\"command\"\nagent_cmd=\"x\"\ngoal=\"g\"\n",
-        )
-        .unwrap();
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        assert_eq!(outcome.findings, [SCORED_LOOP_GONE]);
-        assert!(!dir.join("workspace").exists(), "no workspace set up");
-        let _ = fs::remove_dir_all(&dir);
-
-        let composite = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/domains/gamma/crucible.toml");
-        let outcome = run(Engine::Full, &composite, None).expect("check runs");
-        assert_eq!(outcome.findings, [SCORED_LOOP_GONE]);
-    }
-
-    #[test]
     fn check_fails_on_bad_manifest_parse() {
         let dir = tempdir("bad-parse");
         fs::write(
             dir.join(MANIFEST),
-            "[repo]\npath = \".\"\ntypo_field = 3\n[judge]\nmeasure_cmd = \"m\"\ndirection = \"higher\"\n[agent]\nbackend=\"command\"\nagent_cmd=\"x\"\ngoal=\"g\"\n",
+            "[repo]\npath = \".\"\ntypo_field = 3\n[agent]\nbackend=\"command\"\nagent_cmd=\"x\"\ngoal=\"g\"\n",
         )
         .unwrap();
         let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
@@ -876,32 +793,9 @@ mod tests {
             goal = "goal"
             toolbox_dir = "skills"
             {toolbox_exclude}
-            [world]
-            snapshot_cmd = "echo dG9r"
-            restore_cmd = "true"
             "#
         );
         fs::write(dir.join(MANIFEST), manifest).expect("write manifest");
-    }
-
-    #[test]
-    fn check_fails_when_a_live_rig_has_no_toolbox_exclusions() {
-        let dir = tempdir("rig-unfenced");
-        scaffold_rig_domain(&dir, "");
-        let outcome = run(Engine::Full, &dir.join(MANIFEST), None).expect("check runs");
-        assert!(
-            !outcome.ok(),
-            "an unfenced live-rig toolbox must fail check"
-        );
-        assert!(
-            outcome
-                .findings
-                .iter()
-                .any(|f| f.contains("toolbox_exclude") && f.contains("empty")),
-            "{:?}",
-            outcome.findings
-        );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -921,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_only_prints_the_exposure_for_a_single_and_a_composite_manifest() {
+    fn parse_only_prints_the_exposure() {
         let dir = tempdir("parse-only-exposure");
         scaffold_domain(&dir);
         let outcome = run_parse_only(&dir.join(MANIFEST), None).expect("check runs");
@@ -929,35 +823,6 @@ mod tests {
         assert!(text.contains("output bounds:"), "{text}");
         assert!(text.contains("capability disclosure:"), "{text}");
 
-        let composite = dir.join("composite.toml");
-        fs::write(
-            &composite,
-            r#"
-            [composite]
-            name = "pair"
-            [agent]
-            backend = "openshell"
-            goal = "g"
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
-            [[component]]
-            domain = "alpha"
-            [[component]]
-            domain = "beta"
-            [outputs.image-push]
-            count = 5
-            target = { fixed = "quay.io/aipcc" }
-            "#,
-        )
-        .unwrap();
-        let outcome = run_parse_only(&composite, None).expect("check runs");
-        assert!(outcome.ok(), "findings: {:?}", outcome.findings);
-        let text = outcome.exposure.join("\n");
-        assert!(
-            text.contains("image-push") && text.contains("quay.io/aipcc"),
-            "a composite's declared bounds are printed too: {text}"
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -966,9 +831,6 @@ mod tests {
             r#"
             [repo]
             path = "."
-            [judge]
-            measure_cmd = "m"
-            direction = "higher"
             [agent]
             backend = "openshell"
             goal = "g"
