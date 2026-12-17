@@ -48,8 +48,6 @@ impl DecisionApi {
         }
     }
 
-    /// The form this API is asked a score question in: OpenAI's own score question, or, where the
-    /// API has no ordered question, a choice over the levels. `None` for any other question.
     pub fn asked_as(self, question: &Question) -> Option<AskedAs> {
         match (&question.kind, self) {
             (QuestionKind::Score { .. }, DecisionApi::OpenAi) => Some(AskedAs::Score),
@@ -77,7 +75,6 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// `lookup` reads an environment variable by name.
     pub fn from_binding(
         binding: &InferenceBinding,
         lookup: impl Fn(&str) -> Option<String>,
@@ -121,9 +118,7 @@ impl Endpoint {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecideError {
-    /// The endpoint could not be reached or is temporarily failing; worth a retry.
     Transport(String),
-    /// The request or the response is wrong; a retry would repeat it.
     Invalid(String),
 }
 
@@ -140,8 +135,6 @@ impl std::error::Error for DecideError {}
 /// What an API said about one question, before it is checked against the question.
 enum Reply {
     Answered(WireAnswer),
-    /// The API declined to answer. It is recorded as `uncertain`, which every route already has to
-    /// route somewhere.
     Refused,
 }
 
@@ -577,7 +570,6 @@ mod tests {
         "area":{"type":"choice","choice":"scheduler","probabilities":{"scheduler":0.6,"frontend":0.4},"confidence":0.6}
     },"usage":{"input_tokens":120}}"#;
 
-    /// Serve one HTTP response on a real socket and hand back the request it received.
     fn serve_once(
         path: &'static str,
         status: &'static str,
@@ -1141,8 +1133,6 @@ mod tests {
         );
     }
 
-    /// Either way the engine computes the score from the distribution and records the form it
-    /// asked in, ignoring the score and confidence the API reports.
     #[test]
     fn a_score_answer_records_the_engines_score_and_the_form_it_was_asked_in() {
         let openai = r#"{"answers":[{"type":"score","name":"risk","score":0.1,"probabilities":[{"value":0,"label":"low","probability":0.1},{"value":1,"label":"medium","probability":0.3},{"value":2,"label":"high","probability":0.6}],"confidence":0.9}]}"#;

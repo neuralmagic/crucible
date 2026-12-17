@@ -9,7 +9,6 @@ use openshell_core::proto::{
     UpdateProviderProfilesRequest, UpdateProviderRequest, WorkspaceSelector, workspace_selector,
 };
 
-/// The gateway's default workspace: crucible's gateway is single-tenant, one per loop pod.
 pub const WORKSPACE: &str = "default";
 
 /// A public gateway request that names the workspace it acts in.
@@ -45,16 +44,11 @@ workspace_scoped!(
     UpdateProviderRequest,
 );
 
-/// `request` addressed to [`WORKSPACE`].
 pub fn scoped<R: WorkspaceScoped>(mut request: R) -> R {
     *request.workspace_scope_mut() = Some(workspace_selector(WORKSPACE));
     request
 }
 
-/// The request struct literals in `source` (outside its trailing `mod tests`) that are not built
-/// inside a [`scoped`] call. Return types are not literals. `HealthRequest` is exempt: health is
-/// not workspace-scoped. Lets each crate's tests prove its gateway client cannot send an unscoped
-/// request.
 pub fn unscoped_request_literals(source: &str) -> Vec<String> {
     let body = source
         .split("\n#[cfg(test)]\nmod tests {")

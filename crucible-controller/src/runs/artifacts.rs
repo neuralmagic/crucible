@@ -438,7 +438,6 @@ pub(crate) async fn serve_live_session(
     resp
 }
 
-/// Materialize a store-backed run session to a temp file (the proxy streams a file). Only `session.jsonl` exists under a `db://` prefix.
 async fn fetch_db_session(
     blobs: &crate::runs::blob_store::BlobStore,
     run_id: &str,

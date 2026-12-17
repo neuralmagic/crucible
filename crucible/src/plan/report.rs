@@ -247,8 +247,6 @@ fn render(
 ) -> Result<String, ReportError> {
     let mut env = minijinja::Environment::new();
     env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
-    // Every inserted value is escaped here, after filters run, so neither `|safe` nor a
-    // string-building filter can emit Slack control sequences.
     env.set_formatter(|out, _state, value| {
         out.write_str(&slack_escape(&value.to_string()))
             .map_err(minijinja::Error::from)
@@ -421,8 +419,6 @@ fn card_value(field: &str, value: &serde_json::Value) -> Result<String, ReportEr
     Ok(escaped)
 }
 
-/// Deliver the engine-authored snapshot. Public so the workflow executor can enforce a
-/// first-class `report()` task without routing it through an agent-controlled MCP call.
 pub fn deliver(
     template: Option<&str>,
     selection: Option<Selection<'_>>,
