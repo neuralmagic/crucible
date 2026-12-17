@@ -7,9 +7,10 @@ use serde_json::Value;
 use crate::args::Args;
 use crate::knobs::{Harness, ReasoningEffort};
 use crate::plan::STAGED_INPUTS;
-use crate::plan::harness::RESULT_FILE;
 use crate::plan::ir::{Task, TaskKind, TaskName};
 use crate::plan::workspace_runner::{confined, engine_mode};
+
+pub(crate) const RESULT_FILE: &str = "PLAN_TASK_RESULT.json";
 
 /// Upstream results larger than this reach an agent as a file instead of inline in its prompt.
 const MAX_INLINE_INPUTS_BYTES: usize = 64 * 1024;

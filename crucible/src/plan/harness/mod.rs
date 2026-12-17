@@ -15,7 +15,7 @@ mod turn;
 use crate::args::{Args, Paths};
 use crate::plan::attempt::Attempt;
 use crate::plan::harness::prepare::{
-    agent_knobs, agent_prompt, enter_sandbox, resolved_agent, task_tokens,
+    RESULT_FILE, agent_knobs, agent_prompt, enter_sandbox, resolved_agent, task_tokens,
 };
 use crate::plan::harness::turn::{TurnCx, agent_turn, repaired};
 use crate::plan::ir::{Isolation, Task, TaskKind};
@@ -23,8 +23,6 @@ use crate::plan::runner::ShellRunner;
 use crate::plan::task_runner::TaskRunner;
 use crate::plan::workspace_runner::{Dispatch, Job, WorkspaceRunner};
 use crucible_contract::TransportCause;
-
-const RESULT_FILE: &str = "PLAN_TASK_RESULT.json";
 
 /// The full engine's runner: `Agent` tasks through the harness, the rest through the shell.
 pub type HarnessRunner = WorkspaceRunner<Args>;

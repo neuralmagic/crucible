@@ -9,7 +9,7 @@ use crate::agent::turn::{TurnCost, TurnFailure};
 use crate::args::{Args, Paths};
 use crate::plan::admission::Lane;
 use crate::plan::attempt::{Attempt, AttemptOutcome, TransportFailure};
-use crate::plan::harness::RESULT_FILE;
+use crate::plan::harness::prepare::RESULT_FILE;
 use crate::plan::ir::Task;
 use crate::plan::transcript::Transcript;
 use crate::plan::turn_log::{Heartbeat, TurnLog};
