@@ -359,19 +359,13 @@ pub(crate) fn check_placement(t: &Task, scope: &Scope<'_, '_>) -> Result<(), Pla
     if t.isolation == Some(Isolation::Block) && t.block().is_none() {
         return Err(PlanError::BlockIsolationOnTask { task: task() });
     }
-    if let Some(block) = scope.enclosing_worktree() {
-        if t.isolation.is_some() {
-            return Err(PlanError::IsolatedInBlockWorktree {
-                task: task(),
-                block,
-            });
-        }
-        if t.over.is_some() {
-            return Err(PlanError::MappedInBlockWorktree {
-                task: task(),
-                block,
-            });
-        }
+    if t.isolation.is_some()
+        && let Some(block) = scope.enclosing_worktree()
+    {
+        return Err(PlanError::IsolatedInBlockWorktree {
+            task: task(),
+            block,
+        });
     }
     if let Some(session) = &t.session
         && scope.isolated()
@@ -754,16 +748,6 @@ pub(crate) mod tests {
             )]))])),
             PlanError::IsolatedInBlockWorktree {
                 task: "rel/inner/a".into(),
-                block: "rel".into()
-            }
-        );
-        assert_eq!(
-            refused(json!([worktree(json!([with(
-                command("a", &[]),
-                json!({"over": ["x", "y"]})
-            )]))])),
-            PlanError::MappedInBlockWorktree {
-                task: "rel/a".into(),
                 block: "rel".into()
             }
         );

@@ -311,7 +311,8 @@ its tasks share until it settles:
 - Only declared files leave it. The clone is removed once the execution settles. The rounds of
   a looping block are one execution and share it.
 
-A task inside such a block cannot itself be isolated or mapped.
+A task inside such a block cannot itself be isolated. A mapped task inside one runs its instances one
+at a time in the execution's clone.
 
 ### `join`
 

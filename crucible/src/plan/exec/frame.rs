@@ -126,9 +126,8 @@ impl<'p> Frame<'p> {
         })
     }
 
-    /// Whether `t` runs apart from the shared workspace, so it may batch with other such tasks.
     pub(crate) fn isolated(&self, t: &Task) -> bool {
-        t.isolation.or(self.isolation).is_some() || self.worktree.is_some()
+        t.isolation.or(self.isolation).is_some()
     }
 
     pub(crate) fn template(&self, name: &TaskName) -> String {

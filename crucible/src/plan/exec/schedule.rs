@@ -328,8 +328,8 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
             return Ok(Walk::On);
         }
-        let isolated = ledger.frame(f)?.isolated(t);
         let worktree = ledger.frame(f)?.worktree.as_ref();
+        let isolated = ledger.frame(f)?.isolated(t) || worktree.is_some();
         if worktree.is_some() && !dispatch.is_empty() {
             let mut shared = false;
             for (g, _) in dispatch.iter() {

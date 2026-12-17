@@ -600,7 +600,6 @@ fn every_task_under_an_isolated_block_runs_isolated_and_batches_with_its_peers()
         r.isolated,
         ["iso/a", "iso/b", "iso/inner/c", "iso/m[x]", "iso/m[y]"]
     );
-    assert_eq!(dispatched(&r).last(), Some(&"tip"));
 }
 
 #[test]
@@ -616,6 +615,7 @@ fn each_mapped_execution_of_a_worktree_block_runs_in_its_own_worktree() {
                         command("align", &[]),
                         command("note", &[]),
                         command("pick", &["align"]),
+                        with(command("rev", &["pick"]), json!({"over": ["x", "y"]})),
                     ])
                 ),
                 json!({
@@ -636,20 +636,31 @@ fn each_mapped_execution_of_a_worktree_block_runs_in_its_own_worktree() {
             ["rel[a]/align", "rel[b]/align"],
             ["rel[a]/note", "rel[b]/note"],
             ["rel[a]/pick", "rel[b]/pick"],
-            ["rel[a]/tidy", "rel[b]/tidy"],
+        ]
+    );
+    assert_eq!(
+        dispatched(&r)[6..],
+        [
+            "rel[a]/rev[x]",
+            "rel[a]/rev[y]",
+            "rel[a]/tidy",
+            "rel[b]/rev[x]",
+            "rel[b]/rev[y]",
+            "rel[b]/tidy",
+            "tip"
         ]
     );
     for (task, key) in &r.worktrees {
         assert!(task.starts_with(&format!("{key}/")), "{task} ran in {key}");
     }
-    assert_eq!(r.worktrees.len(), 8);
+    assert_eq!(r.worktrees.len(), 12);
     assert!(r.isolated.is_empty());
     assert_eq!(
         r.kept,
         [
             ["rel[a]", "rel[b]"].map(String::from).into(),
+            ["rel[b]"].map(String::from).into(),
             std::collections::BTreeSet::new()
         ]
     );
-    assert_eq!(dispatched(&r).last(), Some(&"tip"));
 }

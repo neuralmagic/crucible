@@ -714,11 +714,6 @@ pub enum PlanError {
     )]
     IsolatedInBlockWorktree { task: String, block: String },
     #[error(
-        "task {task:?} maps over a list inside block {block:?}, whose execution runs its tasks \
-         in one worktree; its instances would run in that worktree at once. Map the block instead"
-    )]
-    MappedInBlockWorktree { task: String, block: String },
-    #[error(
         "task {task:?} resumes a session inside mapped block {block:?}; items run apart and \
          would interleave one transcript"
     )]
