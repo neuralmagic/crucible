@@ -2,8 +2,6 @@
 
 use std::ops::Range;
 
-use crucible::plan::starlark::idents::declared_lane;
-use crucible::plan::workflow::WorkflowType;
 use starlark_syntax::codemap::Span;
 use starlark_syntax::lexer::TokenInt;
 use starlark_syntax::syntax::AstModule;
@@ -14,16 +12,14 @@ use starlark_syntax::syntax::ast::{
 
 /// Constructors that build a graph task, and so take `name` and may `emits`.
 pub const TASK_CONSTRUCTORS: &[&str] = &[
-    "agent", "apply", "block", "command", "decide", "evaluate", "grade", "measure", "propose",
-    "report", "route", "skill", "top_k",
+    "agent", "block", "command", "evaluate", "report", "route", "skill",
 ];
 
 const MAX_RESULT_HOPS: usize = 16;
 
 #[derive(Debug, Default)]
 pub struct Index {
-    /// The declared lane, when the source calls `workflow()` or `default_autoresearch()`.
-    pub lane: Option<WorkflowType>,
+    pub declares_workflow: bool,
     pub methods: crucible::plan::starlark::combinators::Facts,
     pub bindings: Vec<Binding>,
     pub calls: Vec<Call>,
@@ -165,11 +161,10 @@ impl Index {
         };
         walker.stmt(module.statement());
         index.params = params_block(module.statement());
-        if index.calls.iter().any(|call| {
-            call.canonical() == "workflow" || call.canonical() == "default_autoresearch"
-        }) {
-            index.lane = Some(declared_lane(module));
-        }
+        index.declares_workflow = index
+            .calls
+            .iter()
+            .any(|call| call.canonical() == "workflow");
         index
     }
 
@@ -232,7 +227,7 @@ impl Index {
         if let Some(over) = call.kwarg("over") {
             let list = match over.kind {
                 ValueKind::Call(each) => self.calls.get(each).and_then(|each| {
-                    if self.methods.method(&each.callee, self.lane)
+                    if self.methods.method(&each.callee)
                         == Some(crucible::plan::starlark::combinators::Method::Each)
                     {
                         Some(over)
@@ -679,7 +674,7 @@ mod tests {
                       def make(n):\n    x = n\n    return x\n\
                       workflow(type = \"playbook\", tasks = [review])\n";
         let index = index(source);
-        assert_eq!(index.lane, Some(WorkflowType::Playbook));
+        assert!(index.declares_workflow);
         let review = index.assigned_call("review").expect("call");
         assert_eq!(review.callee, "agent");
         assert_eq!(review.declared_name(), Some("review"));
@@ -714,7 +709,10 @@ mod tests {
             index.resolve("x", outside).map(|b| &b.kind),
             Some(BindingKind::Assign { .. })
         ));
-        assert_eq!(index.lane, None, "a module with no workflow() is a library");
+        assert!(
+            !index.declares_workflow,
+            "a module with no workflow() is a library"
+        );
     }
 
     #[test]
@@ -745,18 +743,5 @@ mod tests {
             index.calls.iter().filter(|c| c.callee == "agent").count(),
             1
         );
-    }
-
-    #[test]
-    fn workflow_members_select_the_indexed_lane() {
-        for (member, lane) in [
-            ("Playbook", WorkflowType::Playbook),
-            ("Autoresearch", WorkflowType::Autoresearch),
-            ("Custom", WorkflowType::Custom),
-        ] {
-            let index = index(&format!("workflow.{member}(tasks = [])"));
-            assert_eq!(index.lane, Some(lane));
-            assert_eq!(index.calls[0].canonical(), "workflow");
-        }
     }
 }

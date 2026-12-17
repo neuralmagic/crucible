@@ -382,26 +382,6 @@ pub enum ReportDestination {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlackDestination {}
 
-/// Authorable operations that require orchestrator capabilities to execute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EngineOp {
-    /// Run the loop's candidate-producing turn.
-    Propose,
-    /// `World::apply`: make the candidate live (a failure = unscoreable, discard).
-    Apply,
-    /// `Judge::measure`: score the live candidate.
-    Measure,
-    /// Fold evaluation evidence into a measurement; `source` supplies its score.
-    Grade,
-    /// `Judge::decide`: rule keep/discard against the run's best.
-    Decide,
-    /// The wide tournament's scoring stage: apply an upstream candidate diff to the main
-    /// workspace, `World::apply`, measure with the frozen judge, restore. Serialized by
-    /// construction (never isolation-marked), because candidates share one deployment.
-    MeasureDiff,
-}
-
 /// Where a task executes. Authorable (`isolation = "worktree"`); a runner that cannot
 /// honor it must refuse the task loudly rather than silently ignore it: see
 /// [`crate::plan::runner::ShellRunner`].
@@ -512,8 +492,6 @@ pub enum ModelAsk {
     AgentTurn,
     /// A route task's decision model.
     DecisionRoute,
-    /// The scored loop's propose turn.
-    ProposeTurn,
 }
 
 impl std::fmt::Display for ModelAsk {
@@ -521,7 +499,6 @@ impl std::fmt::Display for ModelAsk {
         f.write_str(match self {
             ModelAsk::AgentTurn => "an agent turn",
             ModelAsk::DecisionRoute => "a decision model",
-            ModelAsk::ProposeTurn => "the scored loop's propose turn",
         })
     }
 }

@@ -3,10 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crucible::manifest::edition::Edition;
+use crucible::plan::starlark::edition_globals;
 use crucible::plan::starlark::params::ParamSpec;
-use crucible::plan::starlark::reference::{self, Function, Kwarg, Lane};
-use crucible::plan::starlark::{edition_globals, lane_globals};
-use crucible::plan::workflow::WorkflowType;
+use crucible::plan::starlark::reference::{self, Function, Kwarg};
 use starlark::docs::markdown::render_doc_item_no_link;
 use starlark::docs::{DocItem, DocMember};
 use starlark::environment::GlobalsBuilder;
@@ -18,16 +17,14 @@ use tower_lsp_server::ls_types::{
 pub struct Reference {
     pub functions: Vec<Function>,
     modern_functions: Vec<Function>,
-    modern_globals: [HashSet<String>; 3],
+    modern_globals: HashSet<String>,
     pub methods: Vec<Function>,
     pub modules: Vec<reference::modules::Module>,
     /// Starlark's standard globals and their rendered documentation.
     builtins: BTreeMap<String, String>,
     /// The callable ones: everything but `True`, `False`, and `None`.
     functions_builtin: BTreeSet<String>,
-    autoresearch: HashSet<String>,
-    custom: HashSet<String>,
-    playbook: HashSet<String>,
+    globals: HashSet<String>,
 }
 
 impl Default for Reference {
@@ -48,8 +45,8 @@ impl Reference {
             .filter(|(_, item)| !matches!(item, DocItem::Member(DocMember::Property(_))))
             .map(|(name, _)| name.clone())
             .collect();
-        let names = |lane| {
-            lane_globals(lane)
+        let names = |edition| {
+            edition_globals(edition)
                 .names()
                 .map(|name| name.as_str().to_owned())
                 .collect()
@@ -60,17 +57,7 @@ impl Reference {
         }
         Reference {
             modern_functions,
-            modern_globals: [
-                WorkflowType::Autoresearch,
-                WorkflowType::Custom,
-                WorkflowType::Playbook,
-            ]
-            .map(|lane| {
-                edition_globals(lane, Edition::Three)
-                    .names()
-                    .map(|name| name.as_str().to_owned())
-                    .collect()
-            }),
+            modern_globals: names(Edition::Three),
             functions: reference::functions()
                 .into_iter()
                 .chain(reference::namespaced_functions())
@@ -79,9 +66,7 @@ impl Reference {
             modules: reference::modules::modules(),
             builtins,
             functions_builtin,
-            autoresearch: names(WorkflowType::Autoresearch),
-            custom: names(WorkflowType::Custom),
-            playbook: names(WorkflowType::Playbook),
+            globals: names(Edition::One),
         }
     }
 
@@ -112,12 +97,9 @@ impl Reference {
         index: Option<&crate::index::Index>,
         callee: &str,
         offset: usize,
-        lane: Option<WorkflowType>,
         edition: Option<Edition>,
     ) -> Option<&Function> {
-        if let Some(method) =
-            index.and_then(|index| index.methods.method(callee, lane.or(index.lane)))
-        {
+        if let Some(method) = index.and_then(|index| index.methods.method(callee)) {
             return self.methods.iter().find(|function| {
                 function
                     .name
@@ -144,19 +126,11 @@ impl Reference {
         }
     }
 
-    /// Every name a source in `lane` can use without binding it.
-    pub fn globals(&self, lane: WorkflowType, edition: Option<Edition>) -> &HashSet<String> {
+    pub fn globals(&self, edition: Option<Edition>) -> &HashSet<String> {
         if edition == Some(Edition::Three) {
-            return &self.modern_globals[match lane {
-                WorkflowType::Autoresearch => 0,
-                WorkflowType::Custom => 1,
-                WorkflowType::Playbook => 2,
-            }];
-        }
-        match lane {
-            WorkflowType::Autoresearch => &self.autoresearch,
-            WorkflowType::Custom => &self.custom,
-            WorkflowType::Playbook => &self.playbook,
+            &self.modern_globals
+        } else {
+            &self.globals
         }
     }
 
@@ -167,15 +141,6 @@ impl Reference {
     /// The callable builtins.
     pub fn builtin_names(&self) -> impl Iterator<Item = &str> {
         self.functions_builtin.iter().map(String::as_str)
-    }
-}
-
-pub fn lanes(lane: Lane) -> &'static str {
-    match lane {
-        Lane::Common => "every lane",
-        Lane::Scored => "autoresearch and custom lanes",
-        Lane::Routed => "playbook and custom lanes",
-        Lane::Playbook => "playbooks only",
     }
 }
 
@@ -199,10 +164,9 @@ fn markdown(value: String) -> Documentation {
 
 pub fn function_markdown(function: &Function) -> String {
     let mut out = format!(
-        "```python\n{}\n```\n\n{}\n\n*{}*",
+        "```python\n{}\n```\n\n{}",
         signature_label(function).0,
         function.purpose,
-        lanes(function.lane)
     );
     if !function.kwargs.is_empty() {
         out.push_str("\n\n");
@@ -230,11 +194,7 @@ pub fn kwarg_documentation(kwarg: &Kwarg) -> Documentation {
 }
 
 pub fn function_documentation(function: &Function) -> Documentation {
-    markdown(format!(
-        "{}\n\n*{}*",
-        function.purpose,
-        lanes(function.lane)
-    ))
+    markdown(function.purpose.to_owned())
 }
 
 pub fn param_markdown(spec: &ParamSpec) -> String {
@@ -380,52 +340,6 @@ mod tests {
         let prompt_file = reference.function("prompt_file").expect("prompt_file");
         assert_eq!(signature_help(prompt_file, None).active_parameter, Some(0));
         assert_eq!(signature_label(prompt_file).0, "prompt_file(path)");
-    }
-
-    #[test]
-    fn lane_globals_include_the_lane_constructors_and_the_builtins() {
-        let reference = Reference::new();
-        let playbook = reference.globals(WorkflowType::Playbook, None);
-        assert!(playbook.contains("route") && playbook.contains("len"));
-        assert!(!playbook.contains("measure"));
-        assert!(
-            reference
-                .globals(WorkflowType::Autoresearch, None)
-                .contains("measure")
-        );
-        assert!(reference.builtin("len").is_some_and(|doc| !doc.is_empty()));
-        assert!(reference.builtin("agent").is_none());
-    }
-
-    #[test]
-    fn inherited_lanes_control_optional_method_resolution() {
-        let source = "plain = task.Command(\"plain\", run = \"true\")\nx = plain.optional()\n";
-        let module = crate::check::parse(source, std::path::Path::new("helper.star")).unwrap();
-        let index = crate::index::Index::build(&module);
-        assert_eq!(index.lane, None);
-        let reference = Reference::new();
-        assert!(
-            reference
-                .resolve(
-                    Some(&index),
-                    "plain.optional",
-                    source.len(),
-                    Some(WorkflowType::Autoresearch),
-                    None,
-                )
-                .is_none()
-        );
-        assert!(
-            reference
-                .resolve(
-                    Some(&index),
-                    "plain.optional",
-                    source.len(),
-                    Some(WorkflowType::Playbook),
-                    None,
-                )
-                .is_some()
-        );
     }
 
     #[test]

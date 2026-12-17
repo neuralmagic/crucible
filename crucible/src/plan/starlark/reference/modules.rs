@@ -1,6 +1,6 @@
 //! The built-in modules a source imports with `load("@crucible//<name>", ...)`.
 
-use crate::plan::starlark::reference::{Function, Kwarg, Lane};
+use crate::plan::starlark::reference::{Function, Kwarg};
 
 /// A built-in module and the names it exports.
 pub struct Module {
@@ -37,7 +37,6 @@ pub fn modules() -> Vec<Module> {
         functions: vec![
             Function {
                 name: "playbook",
-                lane: Lane::Routed,
                 purpose: "Another playbook, run as a child of this one.",
                 positional: Some("ref"),
                 kwargs: vec![Kwarg::new(
@@ -48,7 +47,6 @@ pub fn modules() -> Vec<Module> {
             },
             Function {
                 name: "github_workflow",
-                lane: Lane::Routed,
                 purpose: "A GitHub Actions workflow, dispatched with its inputs.",
                 positional: None,
                 kwargs: vec![
@@ -68,7 +66,6 @@ pub fn modules() -> Vec<Module> {
             },
             Function {
                 name: "gitlab_pipeline",
-                lane: Lane::Routed,
                 purpose: "A GitLab pipeline, created with typed `spec:inputs`.",
                 positional: None,
                 kwargs: vec![
@@ -93,7 +90,6 @@ pub fn modules() -> Vec<Module> {
             },
             Function {
                 name: "tekton",
-                lane: Lane::Routed,
                 purpose: "Pipelines-as-Code runs on a Tekton cluster, for `watch()` only.",
                 positional: None,
                 kwargs: vec![
@@ -127,14 +123,12 @@ pub fn modules() -> Vec<Module> {
             },
             Function {
                 name: "artifact_outputs",
-                lane: Lane::Routed,
                 purpose: "A GitHub run's result: an uploaded artifact holding `result.json`.",
                 positional: None,
                 kwargs: outputs_kwargs(Kwarg::new("artifact", "str", "The artifact name.")),
             },
             Function {
                 name: "job_outputs",
-                lane: Lane::Routed,
                 purpose: "A GitLab pipeline's result: a job's artifacts holding `result.json`.",
                 positional: None,
                 kwargs: outputs_kwargs(Kwarg::new(
@@ -145,7 +139,6 @@ pub fn modules() -> Vec<Module> {
             },
             Function {
                 name: "pipeline_run",
-                lane: Lane::Routed,
                 purpose: "One PipelineRun a Tekton watch waits for.",
                 positional: Some("name"),
                 kwargs: vec![

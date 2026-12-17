@@ -234,23 +234,11 @@ pub struct RunQuery {
     pub(crate) status: Option<String>,
     pub(crate) repo: Option<String>,
     pub(crate) dispatch_target: Option<String>,
-    pub(crate) kind: Option<RunKindFilter>,
     pub(crate) sort: RunSort,
     pub(crate) dir: SortDir,
     pub(crate) limit: i64,
     pub(crate) offset: i64,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
-pub enum RunKindFilter {
-    Autoresearch,
-    Playbook,
-}
-
-wire_enum!(RunKindFilter, "run kind", both, {
-    RunKindFilter::Autoresearch => "autoresearch",
-    RunKindFilter::Playbook => "playbook",
-});
 
 /// One leaderboard row: a `runs` row joined out to the issue key + repo it belongs to.
 #[derive(Debug, Clone, PartialEq)]

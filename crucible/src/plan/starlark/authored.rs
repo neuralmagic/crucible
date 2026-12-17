@@ -3,11 +3,10 @@
 use crate::plan::ir::{Join, Stage};
 use crate::plan::starlark::error::{CompileError, WarningKind};
 use crate::plan::starlark::state::{CompileState, Result};
-use crate::plan::workflow::WorkflowType;
 
 pub(crate) fn authored_stage(value: &str, state: &CompileState) -> Result<Stage> {
     let stage = parse_stage(value)?;
-    if stage == Stage::Epilogue && state.inner.borrow().lane == WorkflowType::Playbook {
+    if stage == Stage::Epilogue {
         state.warn(WarningKind::EpilogueStage);
     }
     Ok(stage)

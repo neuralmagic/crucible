@@ -390,11 +390,6 @@ impl ShellRunner {
                 // The executor owns reducers; reaching the runner is an executor bug.
                 return Attempt::failed(0.0, "reducer task reached the runner".to_string());
             }
-            TaskKind::Engine { .. } => {
-                // Engine ops only exist in the loop's canonical template; its runner
-                // handles them, this one can't.
-                return Attempt::failed(0.0, "engine task reached a non-loop runner".to_string());
-            }
         }
         let record = |output: Output| {
             if let Some(lane) = lane {

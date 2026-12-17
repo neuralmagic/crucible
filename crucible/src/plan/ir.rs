@@ -13,12 +13,12 @@ pub use crate::plan::ir::error::declared_questions;
 pub use crate::plan::ir::task::{Plan, ReviseLoop, Task, TaskKind, aligned};
 pub(crate) use crate::plan::ir::task::{may_settle_not_taken, typed_answers};
 pub use crate::plan::ir::types::{
-    ANY_OPTION, Binding, COMPLETE_FIELD, Decider, Declared, Emits, EngineOp, FILES_INPUT,
-    HISTORY_INPUT, ITEM_INPUT, Isolation, ItemKey, ItemKeyError, Join, KEPT_INPUT,
-    MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, ModelAsk, NEEDS_ANY,
-    NEEDS_DECISION, NEEDS_HUMAN, NOTE_FIELD, OUTCOME_INPUT, OutputField, OutputRef, PARAMS_INPUT,
-    PlanBudget, REASON_FIELD, RESERVED_INPUTS, RESERVED_OUTPUTS, REVISION_INPUT, ReportDestination,
-    Revise, SlackDestination, Stage, TaskName, TaskNameError, TimeoutPastCeiling, When,
+    ANY_OPTION, Binding, COMPLETE_FIELD, Decider, Declared, Emits, FILES_INPUT, HISTORY_INPUT,
+    ITEM_INPUT, Isolation, ItemKey, ItemKeyError, Join, KEPT_INPUT, MAX_FANOUT_CEILING,
+    MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, ModelAsk, NEEDS_ANY, NEEDS_DECISION, NEEDS_HUMAN,
+    NOTE_FIELD, OUTCOME_INPUT, OutputField, OutputRef, PARAMS_INPUT, PlanBudget, REASON_FIELD,
+    RESERVED_INPUTS, RESERVED_OUTPUTS, REVISION_INPUT, ReportDestination, Revise, SlackDestination,
+    Stage, TaskName, TaskNameError, TimeoutPastCeiling, When,
 };
 
 pub mod block;
@@ -169,10 +169,6 @@ fn one(task: String, error: PlanError) -> Located {
 fn sandbox_of(t: &Task) -> Option<Option<&str>> {
     match &t.task {
         TaskKind::Agent { sandbox, .. } => Some(sandbox.as_deref()),
-        TaskKind::Engine {
-            op: EngineOp::Propose,
-            ..
-        } => Some(None),
         _ => None,
     }
 }
@@ -946,18 +942,9 @@ mod tests {
 
     /// One task of every kind that differs on whether it asks a model.
     fn every_kind() -> Vec<Task> {
-        let propose = Task {
-            task: TaskKind::Engine {
-                op: EngineOp::Propose,
-                source: None,
-                tiebreak: None,
-            },
-            ..agent("propose", &[])
-        };
         vec![
             agent("scan", &[]),
             model_route("gate", &["scan"], &[]),
-            propose,
             human_route(
                 "human",
                 &[],
@@ -979,7 +966,6 @@ mod tests {
             [
                 ("scan", ModelAsk::AgentTurn),
                 ("gate", ModelAsk::DecisionRoute),
-                ("propose", ModelAsk::ProposeTurn),
             ]
         );
     }
@@ -1501,41 +1487,6 @@ mod tests {
     }
 
     #[test]
-    fn a_propose_session_runs_in_the_default_sandbox() {
-        let propose = || {
-            let mut task = agent("propose", &[]);
-            task.task = TaskKind::Engine {
-                op: EngineOp::Propose,
-                source: None,
-                tiebreak: None,
-            };
-            task.session = Some("s".into());
-            task
-        };
-        let review = |sandbox: Option<&str>| {
-            let mut task = agent("review", &["propose"]);
-            if let TaskKind::Agent { sandbox: slot, .. } = &mut task.task {
-                *slot = sandbox.map(str::to_string);
-            }
-            task.session = Some("s".into());
-            task
-        };
-        plan(vec![propose(), review(None)])
-            .validate()
-            .expect("both in the default sandbox");
-        assert_eq!(
-            plan(vec![propose(), review(Some("bare"))])
-                .validate()
-                .unwrap_err(),
-            PlanError::SessionSpansSandboxes {
-                session: "s".into(),
-                first: "propose".into(),
-                second: "review".into(),
-            }
-        );
-    }
-
-    #[test]
     fn shared_sessions_must_be_serial_and_nonisolated() {
         let mut first = agent("first", &[]);
         first.session = Some("solver".into());
@@ -1612,30 +1563,6 @@ mod tests {
                 task: "pick".to_owned()
             }
         );
-    }
-
-    #[test]
-    fn engine_tasks_are_authorable_data_but_legacy_kind_aliases_are_rejected() {
-        let authored = "version = 1\n[budget]\nusd = 1.0\n[[task]]\nname = \"score\"\nkind = \"engine\"\nop = \"measure\"\n";
-        let plan = Plan::from_toml_str(authored).unwrap();
-        assert!(matches!(
-            plan.tasks[0].task,
-            TaskKind::Engine {
-                op: EngineOp::Measure,
-                source: None,
-                tiebreak: None
-            }
-        ));
-
-        for kind in ["engine_apply", "engine_measure", "engine_decide"] {
-            let src = format!(
-                "version = 1\n[budget]\nusd = 1.0\n[[task]]\nname = \"x\"\nkind = \"{kind}\"\n"
-            );
-            assert!(
-                Plan::from_toml_str(&src).is_err(),
-                "legacy kind alias {kind:?} must not parse"
-            );
-        }
     }
 
     #[test]
@@ -1792,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn emits_is_rejected_on_top_k_and_engine_tasks() {
+    fn emits_is_rejected_on_top_k() {
         let mut pick = top_k("pick", &["a"]);
         pick.emits = fields(&["kept"]);
         let err = plan(vec![agent("a", &[]), pick]).validate().unwrap_err();
@@ -1803,16 +1730,6 @@ mod tests {
                 kind: "top_k",
             }
         );
-
-        let mut measure = agent("measure", &[]);
-        measure.task = TaskKind::Engine {
-            op: EngineOp::Measure,
-            source: None,
-            tiebreak: None,
-        };
-        measure.emits = fields(&["score"]);
-        let err = plan(vec![measure]).validate().unwrap_err();
-        assert!(matches!(err, PlanError::EmitsOnEngineTask { .. }), "{err}");
     }
 
     #[test]
@@ -1841,62 +1758,6 @@ mod tests {
             plan(vec![agent("m", &[]), top_k("pick", &["m"])])
                 .validate()
                 .is_ok()
-        );
-    }
-
-    #[test]
-    fn top_k_dependency_on_an_engine_task_without_a_score_is_rejected() {
-        let engine = |name: &str, op: EngineOp| {
-            let mut t = agent(name, &[]);
-            t.task = TaskKind::Engine {
-                op,
-                source: None,
-                tiebreak: None,
-            };
-            t
-        };
-        for op in [EngineOp::Propose, EngineOp::Apply] {
-            let err = plan(vec![engine("e", op), top_k("pick", &["e"])])
-                .validate()
-                .unwrap_err();
-            assert_eq!(
-                err,
-                PlanError::TopKSourceOmitsScore {
-                    task: "pick".to_owned(),
-                    dependency: "e".to_owned(),
-                },
-                "{op:?}"
-            );
-        }
-        // Measure reports a score, so it stays a valid top_k input.
-        assert!(
-            plan(vec![engine("e", EngineOp::Measure), top_k("pick", &["e"])])
-                .validate()
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn grade_source_declaring_emits_must_include_score() {
-        let mut source = emitting("score", &[], &["latency_ms"]);
-        source.task = TaskKind::Evaluate {
-            command: "./x.sh".into(),
-            threshold: None,
-            direction: None,
-        };
-        let mut grade = agent("grade", &["score"]);
-        grade.task = TaskKind::Engine {
-            op: EngineOp::Grade,
-            source: Some("score".into()),
-            tiebreak: None,
-        };
-        let err = plan(vec![source, grade]).validate().unwrap_err();
-        assert_eq!(
-            err,
-            PlanError::GradeSourceOmitsScore {
-                task: "grade".to_owned(),
-                from: "score".to_owned(),
-            }
         );
     }
 
@@ -2052,44 +1913,6 @@ emits = ["lines"]
             e.emits = emits;
             e
         };
-        let mut grade = agent("grade", &["e"]);
-        grade.task = TaskKind::Engine {
-            op: EngineOp::Grade,
-            source: Some("e".into()),
-            tiebreak: None,
-        };
-        assert_eq!(
-            plan(vec![
-                evaluate(typed(&[("score", FieldType::Boolean)])),
-                grade.clone()
-            ])
-            .validate()
-            .unwrap_err(),
-            PlanError::ScoreNotNumeric {
-                task: "grade".into(),
-                source_task: "e".into(),
-                declared: FieldType::Boolean,
-            }
-        );
-        assert_eq!(
-            plan(vec![
-                evaluate(typed(&[("pass", FieldType::Boolean)])),
-                grade.clone()
-            ])
-            .validate()
-            .unwrap_err(),
-            PlanError::GradeSourceOmitsScore {
-                task: "grade".into(),
-                from: "e".into(),
-            }
-        );
-        plan(vec![
-            evaluate(typed(&[("score", FieldType::Integer)])),
-            grade,
-        ])
-        .validate()
-        .unwrap();
-
         let mut thresholded = evaluate(typed(&[("score", FieldType::String)]));
         thresholded.task = TaskKind::Evaluate {
             command: "./x.sh".into(),
@@ -2111,55 +1934,6 @@ emits = ["lines"]
         );
         thresholded.emits = typed(&[("score", FieldType::Number)]);
         plan(vec![thresholded]).validate().unwrap();
-    }
-
-    #[test]
-    fn a_grade_tiebreak_that_declares_emits_must_declare_a_numeric_score() {
-        let evaluate = |name: &str, emits: Emits| {
-            let mut e = agent(name, &[]);
-            e.task = TaskKind::Evaluate {
-                command: "./x.sh".into(),
-                threshold: None,
-                direction: None,
-            };
-            e.emits = emits;
-            e
-        };
-        let mut grade = agent("grade", &["e", "tb"]);
-        grade.task = TaskKind::Engine {
-            op: EngineOp::Grade,
-            source: Some("e".into()),
-            tiebreak: Some("tb".into()),
-        };
-        let with = |tiebreak: Emits| {
-            plan(vec![
-                evaluate("e", typed(&[("score", FieldType::Number)])),
-                evaluate("tb", tiebreak),
-                grade.clone(),
-            ])
-            .validate()
-        };
-        with(Emits::default()).unwrap();
-        with(fields(&["score"])).unwrap();
-        with(typed(&[("score", FieldType::Integer)])).unwrap();
-        with(typed(&[("score", FieldType::Number)])).unwrap();
-        assert_eq!(
-            with(typed(&[("score", FieldType::String)])).unwrap_err(),
-            PlanError::ScoreNotNumeric {
-                task: "grade".into(),
-                source_task: "tb".into(),
-                declared: FieldType::String,
-            }
-        );
-        for omitted in [fields(&["pass"]), typed(&[("pass", FieldType::Boolean)])] {
-            assert_eq!(
-                with(omitted).unwrap_err(),
-                PlanError::GradeSourceOmitsScore {
-                    task: "grade".into(),
-                    from: "tb".into(),
-                }
-            );
-        }
     }
 
     fn noul_route(name: &str, source: &str) -> Task {
@@ -2740,14 +2514,6 @@ emits = ["lines"]
                     severity_field: None,
                 },
                 "report",
-            ),
-            (
-                TaskKind::Engine {
-                    op: EngineOp::Grade,
-                    source: None,
-                    tiebreak: None,
-                },
-                "engine_grade",
             ),
         ] {
             assert_eq!(

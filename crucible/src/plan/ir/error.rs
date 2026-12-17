@@ -124,8 +124,6 @@ pub enum PlanError {
         "task {task:?}: top_k ranks by `score`, but dependency {dependency:?} declares emits without it"
     )]
     TopKSourceOmitsScore { task: String, dependency: String },
-    #[error("task {task:?}: grade reads `score` from {from:?}, which declares emits without it")]
-    GradeSourceOmitsScore { task: String, from: String },
     #[error("task {task:?}: a thresholded evaluate grades `score`, but its emits omits it")]
     ThresholdedEvaluateOmitsScore { task: String },
     #[error("task {task:?} declares output field {field:?} with an invalid type: {error}")]

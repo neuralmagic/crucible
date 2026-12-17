@@ -560,8 +560,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             | TaskKind::Command { .. }
             | TaskKind::Evaluate { .. }
             | TaskKind::Report { .. }
-            | TaskKind::Call { .. }
-            | TaskKind::Engine { .. } => {
+            | TaskKind::Call { .. } => {
                 let held = ledger.held(f, t, t.task.spends());
                 let dispatched = run_one(&run, inputs, cfg, runner, ledger, held);
                 if dispatched.0.attempts > 0 {

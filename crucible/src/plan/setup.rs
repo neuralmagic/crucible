@@ -108,8 +108,7 @@ impl Loaded {
     pub fn buildit_socket(&self) -> crate::openshell::buildit::RunSocket {
         let mut socket = self.paths.buildit_socket();
         if self.manifest.workflow.as_ref().is_some_and(|w| {
-            w.workflow_type == crate::plan::workflow::WorkflowType::Playbook
-                && w.servers.is_empty()
+            w.servers.is_empty()
                 && !w.is_unresolved()
                 && crate::plan::ir::block::every_task(&w.tasks)
                     .into_iter()
@@ -136,11 +135,7 @@ impl Loaded {
         let frozen_injects = self.manifest.frozen_inject_pairs(&self.manifest_dir)?;
         // A playbook's git memory is per task; the scored loop owns the same repository for
         // keep/discard of whole candidates and must not find per-task commits inside an iteration.
-        let commit_per_task = self
-            .manifest
-            .workflow
-            .as_ref()
-            .is_some_and(|w| w.workflow_type == crate::plan::workflow::WorkflowType::Playbook);
+        let commit_per_task = self.manifest.workflow.is_some();
         Ok((
             WorkspaceRunner {
                 dispatch,

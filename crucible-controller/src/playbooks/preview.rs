@@ -119,24 +119,7 @@ pub fn preview_pack(
     unvalued: Unvalued,
     variant: Option<&crucible::manifest::variant::VariantName>,
 ) -> Result<PackPreview, RegisterError> {
-    preview_pack_for(
-        pack_root,
-        crate::playbooks::registry::PackWorkflowKind::Playbook,
-        params,
-        unvalued,
-        variant,
-    )
-}
-
-/// Preview a pack at a door that explicitly accepts a non-registry workflow family.
-pub(crate) fn preview_pack_for(
-    pack_root: &Path,
-    kind: crate::playbooks::registry::PackWorkflowKind,
-    params: &BTreeMap<String, String>,
-    unvalued: Unvalued,
-    variant: Option<&crucible::manifest::variant::VariantName>,
-) -> Result<PackPreview, RegisterError> {
-    let workflow = crate::playbooks::registry::workflow_source_for(pack_root, kind, variant)?;
+    let workflow = crate::playbooks::registry::workflow_source(pack_root, variant)?;
     let source = workflow.path;
     let mut preview = PackPreview {
         agent: crate::playbooks::dispatch::pack_agent(pack_root, variant).ok(),

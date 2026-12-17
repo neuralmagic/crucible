@@ -19,7 +19,6 @@ use crate::plan::rerun::ParentRef;
 use crate::plan::resume::RunStart;
 use crate::plan::setup::Start;
 use crate::plan::task_runner::TaskRunner;
-use crate::plan::workflow::WorkflowType;
 use crate::plan::workspace_runner::{Dispatch, WorkspaceRunner};
 
 #[derive(Debug, thiserror::Error)]
@@ -387,10 +386,7 @@ pub fn run<E: Engine>(
                 let (mut prepared, loaded) = engine.prepare(m, variant.as_ref(), params, start)?;
                 let session_log = prepared.paths.session_log.clone();
                 evidence = Some(prepared.paths.clone());
-                playbook = loaded
-                    .workflow
-                    .as_ref()
-                    .is_some_and(|w| w.workflow_type == WorkflowType::Playbook);
+                playbook = loaded.workflow.is_some();
                 if resume && !playbook {
                     return Err(ResumeNeedsPlaybook {
                         manifest: m.display().to_string(),
@@ -432,16 +428,8 @@ pub fn run<E: Engine>(
                         let workflow = loaded.workflow.as_ref().ok_or_else(|| NoGraph {
                             manifest: m.display().to_string(),
                         })?;
-                        if workflow.workflow_type == WorkflowType::Playbook {
-                            series_entry = Some(workflow.history_record.clone());
-                            workflow.playbook_plan()?
-                        } else {
-                            let caps = crate::plan::workflow::WorkflowCaps::for_lane(
-                                workflow.workflow_type,
-                            )
-                            .with_persistent_sessions();
-                            crate::plan::template::iteration_template(Some(workflow), &caps)?
-                        }
+                        series_entry = Some(workflow.history_record.clone());
+                        workflow.playbook_plan()?
                     }
                 };
                 if let Some(usd) = ceilings.usd {

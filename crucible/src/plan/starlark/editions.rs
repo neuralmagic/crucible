@@ -203,30 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn a_library_edition_does_not_widen_the_consuming_lane() {
-        let dir = tempfile::tempdir().unwrap();
-        let pack = dir.path();
-        std::fs::create_dir_all(pack.join("deps/old")).unwrap();
-        std::fs::write(pack.join("deps/old/crucible.toml"), "edition = 1\n").unwrap();
-        std::fs::write(
-            pack.join("deps/old/helper.star"),
-            "t = route(name = \"gate\")\n",
-        )
-        .unwrap();
-        pin(pack, "edition = 2\n", &["old"]);
-        let error = compile_source(
-            "load(\"@old//helper.star\", \"t\")\nworkflow.Autoresearch([])\n",
-            &pack.join("workflow.star"),
-            pack,
-        )
-        .unwrap_err();
-        let shown = crate::errors::report(&error);
-        assert!(shown.contains("helper.star:1:"), "{shown}");
-        assert!(shown.contains("route"), "{shown}");
-        assert!(shown.contains("unknown workflow DSL function"), "{shown}");
-    }
-
-    #[test]
     fn an_explicit_manifest_edition_controls_launches_instead_of_the_conventional_file() {
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path();

@@ -26,7 +26,7 @@ use crate::plan::ir::{
     Decider, Declared, Emits, OutputField, OutputRef, Revise, Task, TaskKind, TaskName,
 };
 use crate::plan::starlark::error::CompileError;
-use crate::plan::workflow::{WorkflowCfg, WorkflowType};
+use crate::plan::workflow::WorkflowCfg;
 
 /// A `session(...)` declaration: a durable conversation name plus optional agent
 /// defaults that materialize onto the agent tasks bound to it.
@@ -36,12 +36,6 @@ pub(crate) struct SessionDecl {
     pub(crate) harness: Option<Harness>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<ReasoningEffort>,
-}
-
-impl SessionDecl {
-    pub(crate) fn has_defaults(&self) -> bool {
-        self.harness.is_some() || self.model.is_some() || self.effort.is_some()
-    }
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
@@ -61,7 +55,7 @@ impl Display for TaskValue {
 #[starlark_value(type = "task")]
 impl<'v> StarlarkValue<'v> for TaskValue {
     fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-        if attribute == "optional" && self.1.lane != WorkflowType::Autoresearch {
+        if attribute == "optional" {
             let declared = match &self.0.task {
                 TaskKind::Route { questions, .. } => {
                     questions.keys().any(|id| id.as_str() == attribute)
@@ -257,7 +251,6 @@ impl<'v> StarlarkValue<'v> for OutputRefValue {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MethodContext {
-    pub(crate) lane: WorkflowType,
     pub(crate) invoke: for<'v> fn(
         &MethodSubject,
         MethodContext,
@@ -1071,17 +1064,6 @@ workflow.Playbook([read, gate, branch, fan, join])
     }
 
     #[test]
-    fn optional_methods_are_absent_from_the_autoresearch_lane() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("workflow.star");
-        let source =
-            "x = task.Command(\"x\", run = \"true\")\nx.optional()\nworkflow.Autoresearch([x])\n";
-        let error = crate::errors::report(&compile_source(source, &file, dir.path()).unwrap_err());
-        assert!(error.contains("not callable"), "{error}");
-        assert!(error.contains("workflow.star:2:"), "{error}");
-    }
-
-    #[test]
     fn method_arguments_keep_validation_and_precise_typo_hints() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("workflow.star");
@@ -1202,16 +1184,6 @@ workflow.Playbook([seed, gate, fan])
                 .unwrap()
                 .canonical_json,
         );
-    }
-
-    #[test]
-    fn autoresearch_collision_errors_do_not_suggest_routed_helpers() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("workflow.star");
-        let source = "x = task.Command(\"x\", run = \"true\", emits = [\"optional\"])\nx.optional()\nworkflow.Autoresearch([x])\n";
-        let error = crate::errors::report(&compile_source(source, &file, dir.path()).unwrap_err());
-        assert!(error.contains("not callable"), "{error}");
-        assert!(!error.contains("use optional"), "{error}");
     }
 
     #[test]

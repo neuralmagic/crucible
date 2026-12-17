@@ -190,12 +190,6 @@ pub(crate) fn resolved_agent(
             effort,
             ..
         } => (*harness, model.as_ref(), *effort),
-        // The loop's candidate turn is the only engine op that runs an agent, and it runs on the
-        // run's knobs with none of its own.
-        TaskKind::Engine {
-            op: crate::plan::ir::EngineOp::Propose,
-            ..
-        } => (None, None, None),
         _ => return None,
     };
     let args = agent_knobs(args, knobs.0, knobs.1, knobs.2);
@@ -368,9 +362,6 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
         }
         TaskKind::TopK { .. } => {
             return Attempt::failed(0.0, "reducer task reached the runner".to_string());
-        }
-        TaskKind::Engine { .. } => {
-            return Attempt::failed(0.0, "engine task reached a non-loop runner".to_string());
         }
         TaskKind::Block(_) => {
             return Attempt::failed(0.0, "block task reached the runner".to_string());
@@ -1119,33 +1110,6 @@ mod tests {
             "the harness's own model slot is what it hands the turn"
         );
 
-        let propose = crate::plan::ir::Task {
-            task: TaskKind::Engine {
-                op: crate::plan::ir::EngineOp::Propose,
-                source: None,
-                tiebreak: None,
-            },
-            ..emitting("a", &[])
-        };
-        assert_eq!(
-            resolved_agent(&args, &propose).map(|a| a.model),
-            Some("opus".to_string()),
-            "the loop's candidate turn runs on the run's knobs"
-        );
-        let measure = crate::plan::ir::Task {
-            task: TaskKind::Engine {
-                op: crate::plan::ir::EngineOp::Measure,
-                source: None,
-                tiebreak: None,
-            },
-            ..emitting("a", &[])
-        };
-        assert_eq!(
-            resolved_agent(&args, &measure),
-            None,
-            "measure runs no agent"
-        );
-
         assert_eq!(resolved_agent(&args, &emitting("a", &[])), None);
     }
 
@@ -1249,9 +1213,7 @@ mod tests {
         manifest.resolve_workflow(dir).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
         workflow
-            .admit(&crate::plan::workflow::WorkflowCaps::for_lane(
-                workflow.workflow_type,
-            ))
+            .admit(&crate::plan::workflow::WorkflowCaps::playbook_engine())
             .unwrap();
         let plan = crate::plan::ir::Plan {
             version: 1,
@@ -2153,18 +2115,9 @@ workflow(type = "playbook", tasks = [draft, shape, polish, audit_a, audit_b, rou
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("a playbook workflow");
-        assert_eq!(
-            workflow.workflow_type,
-            crate::plan::workflow::WorkflowType::Playbook
-        );
         assert!(manifest.is_task(), "a playbook carries no judge");
 
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type)
-                .with_persistent_sessions(),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
 
         let mut settled: Vec<(String, &'static str)> = Vec::new();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
@@ -2301,11 +2254,7 @@ workflow(type = "playbook", tasks = [discover, audit, roundup])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("workflow");
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
         // Three nodes, before anything runs and whatever `discover` finds.
         assert_eq!(plan.plan().tasks.len(), 3);
 
@@ -2377,13 +2326,7 @@ workflow(type = "playbook", tasks = [discover, audit, roundup])
         .unwrap();
         let mut narrow = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         narrow.resolve_workflow(&dir).unwrap();
-        let plan = crate::plan::template::iteration_template(
-            Some(narrow.workflow.as_ref().unwrap()),
-            &crate::plan::workflow::WorkflowCaps::for_lane(
-                crate::plan::workflow::WorkflowType::Playbook,
-            ),
-        )
-        .unwrap();
+        let plan = narrow.workflow.as_ref().unwrap().playbook_plan().unwrap();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
             .unwrap()
             .0;
@@ -2489,11 +2432,7 @@ workflow(type = "playbook", tasks = [discover, audit, tally])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("workflow");
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
 
         let mut rows: Vec<(String, &'static str, String)> = Vec::new();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
@@ -2610,11 +2549,7 @@ workflow(type = "playbook", tasks = [good, bad, after])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
             .unwrap()
             .0;
@@ -3517,11 +3452,7 @@ workflow(type = "playbook", tasks = [discover, audit, roundup])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(dir).unwrap();
         let workflow = manifest.workflow.as_ref().expect("workflow");
-        crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap()
+        workflow.playbook_plan().unwrap()
     }
 
     /// A scratch pack directory with `crucible.toml`, an empty fake-agent script, and the
@@ -4481,11 +4412,7 @@ workflow(type = "playbook", tasks = [echo])
         let mut manifest = crate::manifest::Manifest::load(&manifest_path).unwrap();
         manifest.resolve_workflow_with(&dir, &supplied).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
         let mut runner = crate::cli::setup::prep_plan_runner_with_params(
             &manifest_path,
             None,
@@ -4783,12 +4710,7 @@ workflow(type = "playbook", tasks = [author, repro])
         let mut manifest = crate::manifest::Manifest::load(&dir.join("crucible.toml")).unwrap();
         manifest.resolve_workflow(&dir).unwrap();
         let workflow = manifest.workflow.as_ref().unwrap();
-        let plan = crate::plan::template::iteration_template(
-            Some(workflow),
-            &crate::plan::workflow::WorkflowCaps::for_lane(workflow.workflow_type)
-                .with_persistent_sessions(),
-        )
-        .unwrap();
+        let plan = workflow.playbook_plan().unwrap();
         let mut runner = crate::cli::setup::prep_plan_runner(&dir.join("crucible.toml"))
             .unwrap()
             .0;

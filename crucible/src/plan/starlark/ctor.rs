@@ -11,8 +11,7 @@ use crate::crucible::Direction;
 use crate::knobs::{Harness, ReasoningEffort};
 use crate::plan::ir::execution::{ContainerImage, Execution};
 use crate::plan::ir::{
-    Decider, Emits, EngineOp, Join, MAX_REPAIR_CEILING, OutputField, Revise, Stage, Task, TaskKind,
-    TaskName,
+    Decider, Emits, Join, MAX_REPAIR_CEILING, OutputField, Revise, Stage, Task, TaskKind, TaskName,
 };
 use crate::plan::starlark::authored::{authored_join, authored_stage};
 use crate::plan::starlark::block;
@@ -22,19 +21,19 @@ use crate::plan::starlark::fanout::{self, check_fanout, take_fanout, take_keyed}
 use crate::plan::starlark::idents;
 use crate::plan::starlark::passes;
 use crate::plan::starlark::state::{
-    CompileState, Result, Value, at_task, check_task_count, each_list_mut, each_task_mut, engine,
-    engine_task, imply_dependencies, is_valid_session_name, isolation, no_unknown_kwargs,
-    note_explicit_knobs, replacement, revise_rounds, skill_prompt, take_bool_default, take_bound,
-    take_choice, take_decider, take_declared_name, take_dependencies, take_described,
-    take_emitted_files, take_int, take_labels, take_named_task_names, take_optional_history,
-    take_optional_number, take_optional_string, take_optional_task_name, take_output_fields,
-    take_pick_source, take_prompt, take_questions, take_repair, take_report_destination,
-    take_revise, take_route_files, take_session, take_string, take_string_default, take_task_name,
-    take_task_names, take_timeout, take_value, task_list, task_name_entry, task_names, wrong_type,
+    CompileState, Result, Value, at_task, check_task_count, each_list_mut, each_task_mut,
+    imply_dependencies, is_valid_session_name, isolation, no_unknown_kwargs, note_explicit_knobs,
+    replacement, revise_rounds, skill_prompt, take_bool_default, take_bound, take_choice,
+    take_decider, take_declared_name, take_dependencies, take_described, take_emitted_files,
+    take_labels, take_optional_history, take_optional_number, take_optional_string,
+    take_optional_task_name, take_output_fields, take_pick_source, take_prompt, take_questions,
+    take_repair, take_report_destination, take_revise, take_route_files, take_session, take_string,
+    take_string_default, take_task_name, take_timeout, take_value, task_list, task_name_entry,
+    task_names, wrong_type,
 };
 use crate::plan::starlark::values::{Bound, DeciderSpec, SessionDecl, TaskDefaults};
 use crate::plan::starlark::when::{self, take_when};
-use crate::plan::workflow::{WorkflowCfg, WorkflowType};
+use crate::plan::workflow::WorkflowCfg;
 
 fn typed_literal<T: serde::de::DeserializeOwned>(
     value: Value,
@@ -101,17 +100,10 @@ pub(crate) fn constructor(
         _ => call::refuse_param_refs(&named, &[])?,
     }
     if function == "workflow" {
-        let workflow_type = match take_string_default(&mut named, "type", "autoresearch")?.as_str()
-        {
-            "autoresearch" => WorkflowType::Autoresearch,
-            "custom" => WorkflowType::Custom,
-            "playbook" => WorkflowType::Playbook,
-            other => {
-                return Err(CompileError::UnknownWorkflowType {
-                    got: other.to_owned(),
-                });
-            }
-        };
+        let declared = take_string_default(&mut named, "type", "playbook")?;
+        if declared != "playbook" {
+            return Err(CompileError::UnknownWorkflowType { got: declared });
+        }
         let defaults = match named.remove("defaults") {
             None | Some(Value::None) => TaskDefaults::default(),
             Some(Value::Defaults(defaults)) => defaults,
@@ -120,20 +112,13 @@ pub(crate) fn constructor(
         let result = take_optional_task_name(&mut named, "result")?;
         let tasks = match named.remove("tasks") {
             Some(Value::List(tasks)) => assemble(task_list("workflow", tasks)?, defaults, state)?,
-            None if workflow_type == WorkflowType::Playbook => {
-                infer_tasks(result.as_ref(), defaults, state)?
-            }
-            None => {
-                return Err(CompileError::MissingArgument {
-                    argument: "tasks".to_owned(),
-                });
-            }
+            None => infer_tasks(result.as_ref(), defaults, state)?,
             Some(_) => return Err(CompileError::TasksNotList),
         };
         let history_record = take_optional_task_name(&mut named, "history_record")?;
         no_unknown_kwargs(function, &named)?;
         let workflow = WorkflowCfg {
-            workflow_type,
+            declared_type: (),
             result,
             tasks,
             file: None,
@@ -227,7 +212,7 @@ pub(crate) fn constructor(
     }
     if matches!(
         function,
-        "prompt_file" | "schema_file" | "param" | "optional" | "default_autoresearch"
+        "prompt_file" | "schema_file" | "param" | "optional"
     ) {
         return Err(CompileError::NotOnePositional {
             function: function.to_owned(),
@@ -362,53 +347,6 @@ pub(crate) fn constructor(
             repair: 0,
             optional: Vec::new(),
         },
-        "top_k" => {
-            let k = take_int(&mut named, "k")?;
-            if k <= 0 {
-                return Err(CompileError::TopKZero);
-            }
-            let direction = match take_string(&mut named, "direction")?.as_str() {
-                "lower" => Direction::Lower,
-                "higher" => Direction::Higher,
-                other => {
-                    return Err(CompileError::UnknownTopKDirection {
-                        got: other.to_owned(),
-                    });
-                }
-            };
-            let depends_on = take_task_names(&mut named)?;
-            if depends_on.is_empty() {
-                return Err(CompileError::TopKWithoutDependencies);
-            }
-            Task {
-                inputs: Default::default(),
-                bounded_outputs: false,
-                name: take_declared_name(&mut named, "name")?,
-                task: TaskKind::TopK {
-                    k: k as u32,
-                    direction,
-                },
-                depends_on,
-                session: None,
-                needs: "any".to_owned(),
-                required: take_bool_default(&mut named, "required", true)?,
-                execution: None,
-                isolation: None,
-                join: Join::Passed,
-                stage: Stage::Iteration,
-                emits: Emits::default(),
-                emits_files: Vec::new(),
-                over: None,
-                max_fanout: None,
-                keyed: Vec::new(),
-                revise: None,
-                timeout: None,
-                when: None,
-                history: None,
-                repair: 0,
-                optional: Vec::new(),
-            }
-        }
         "route" => {
             let name = take_declared_name(&mut named, "name")?;
             let questions = take_questions(&mut named)?;
@@ -452,62 +390,6 @@ pub(crate) fn constructor(
             imply_dependencies(&mut task, state);
             check_fanout(&task)?;
             task
-        }
-        "propose" => {
-            let session = take_session(&mut named, state, at)?;
-            if let Some(decl) = &session
-                && decl.has_defaults()
-            {
-                return Err(CompileError::ProposeSessionDefaults {
-                    name: decl.name.clone(),
-                });
-            }
-            let mut task = engine_task(&mut named, EngineOp::Propose, None)?;
-            task.session = session.map(|decl| decl.name);
-            task
-        }
-        "apply" => engine_task(&mut named, EngineOp::Apply, None)?,
-        "measure" => engine_task(&mut named, EngineOp::Measure, None)?,
-        "grade" => {
-            let source = take_task_name(&mut named, "score")?;
-            let tiebreak = take_optional_task_name(&mut named, "tiebreak")?;
-            let mut evidence = take_named_task_names(&mut named, "evidence")?;
-            if !evidence.contains(&source) {
-                evidence.push(source.clone());
-            }
-            if let Some(t) = &tiebreak
-                && !evidence.contains(t)
-            {
-                evidence.push(t.clone());
-            }
-            let mut task = engine(
-                &take_string(&mut named, "name")?,
-                EngineOp::Grade,
-                Some(source),
-                evidence,
-            );
-            if let TaskKind::Engine { tiebreak: slot, .. } = &mut task.task {
-                *slot = tiebreak;
-            }
-            task.join =
-                match authored_join(&take_string_default(&mut named, "join", "passed")?, state)? {
-                    Join::Settled => return Err(CompileError::SettledJoinOnGrade),
-                    join => join,
-                };
-            task
-        }
-        "decide" => {
-            let source = take_task_name(&mut named, "measurement")?;
-            let depends_on = match named.remove("depends_on") {
-                None => vec![source.clone()],
-                Some(value) => task_names("depends_on", value)?,
-            };
-            engine(
-                &take_string(&mut named, "name")?,
-                EngineOp::Decide,
-                Some(source),
-                depends_on,
-            )
         }
         _ => {
             return Err(CompileError::UnknownFunction {

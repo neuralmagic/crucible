@@ -893,7 +893,7 @@ mod tests {
     #[test]
     fn edition_one_host_commands_are_disclosed_as_inheriting_the_engines_environment() {
         let m = manifest(&format!(
-            "{OPENSHELL}\n[workflow]\ntype = \"custom\"\nresult = \"t\"\n[[workflow.task]]\nname \
+            "{OPENSHELL}\n[workflow]\ntype = \"playbook\"\nresult = \"t\"\n[[workflow.task]]\nname \
              = \"t\"\nkind = \"evaluate\"\ncommand = \"true\"\n"
         ));
         assert!(inherits_engine_env(&m));

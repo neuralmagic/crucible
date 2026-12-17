@@ -1,4 +1,4 @@
-//! The DSL's own description of itself: every constructor, its lane, and its keyword arguments.
+//! The DSL's own description of itself: every constructor and its keyword arguments.
 //!
 //! This table is the source the published reference is generated from
 //! (`crucible plan dsl-reference`). Tests below tie it to the registered globals and to
@@ -14,8 +14,6 @@ use crate::plan::ir::{HISTORY_INPUT, ITEM_INPUT, OUTCOME_INPUT, PARAMS_INPUT, RE
 use crate::plan::ir::{MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
 use crucible_contract::decision::MAX_DYNAMIC_OPTIONS;
 use crucible_contract::history::MAX_HISTORY_DEPTH;
-
-pub use crate::plan::starlark::namespaces::Lane;
 
 pub struct Kwarg {
     pub name: &'static str,
@@ -47,7 +45,6 @@ impl Kwarg {
 
 pub struct Function {
     pub name: &'static str,
-    pub lane: Lane,
     pub purpose: &'static str,
     /// The single positional argument a historically-positional constructor takes.
     pub positional: Option<&'static str>,
@@ -251,7 +248,6 @@ pub fn functions() -> Vec<Function> {
     let mut all = vec![
         Function {
             name: "agent",
-            lane: Lane::Common,
             purpose: "An agent turn driven by a prompt.",
             positional: Some("name"),
             kwargs: with(
@@ -267,7 +263,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "skill",
-            lane: Lane::Common,
             purpose: "An agent turn whose prompt is a skill's instructions plus its arguments.",
             positional: Some("name"),
             kwargs: with(
@@ -288,7 +283,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "command",
-            lane: Lane::Common,
             purpose: "A deterministic shell task in the candidate workspace.",
             positional: Some("name"),
             kwargs: with(
@@ -315,7 +309,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "evaluate",
-            lane: Lane::Common,
             purpose: "A measurement command. Its last non-empty stdout line is a JSON object; \
                       `pass = false` vetoes the result and numeric `score` feeds `grade()` and \
                       `top_k()`.",
@@ -355,7 +348,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "others",
-            lane: Lane::Common,
             purpose: "An entry of `depends_on` that stands for every main-graph task no \
                       `others()` task feeds. With `join = \"finished\"` the task reads how each of \
                       them settled. Not in the epilogue, where `outcome` already carries that.",
@@ -364,7 +356,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "task_defaults",
-            lane: Lane::Common,
             purpose: "Defaults for `workflow(defaults = ...)`.",
             positional: None,
             kwargs: vec![
@@ -406,7 +397,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "send_back",
-            lane: Lane::Common,
             purpose: "A bounded send-back for `revise`: the tasks a failing reviewer runs again \
                       and how many rounds the loop may take.",
             positional: Some("tasks"),
@@ -429,21 +419,18 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "at_least",
-            lane: Lane::Common,
             purpose: "A bound for `evaluate(threshold = ...)` that a score at or above passes.",
             positional: Some("bound"),
             kwargs: vec![Kwarg::new("bound", "number", "The bound.")],
         },
         Function {
             name: "at_most",
-            lane: Lane::Common,
             purpose: "A bound for `evaluate(threshold = ...)` that a score at or below passes.",
             positional: Some("bound"),
             kwargs: vec![Kwarg::new("bound", "number", "The bound.")],
         },
         Function {
             name: "report",
-            lane: Lane::Common,
             purpose: "Publish a rendered template to a controller-configured destination. The \
                       workflow selects a destination key, never an endpoint or a credential.",
             positional: Some("name"),
@@ -479,7 +466,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "session",
-            lane: Lane::Common,
             purpose: "Declare a durable agent conversation. Tasks that share one run serially \
                       under one agent config, across dependency order and loop iterations.",
             positional: Some("name"),
@@ -500,7 +486,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "param",
-            lane: Lane::Common,
             purpose: "Read a launch parameter. The `params` block must come before every \
                       statement but `calls`, and a source that declares one compiles per run. A supplied \
                       value may reach a prompt, with `+` and inside a region marked as external \
@@ -516,7 +501,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "prompt_file",
-            lane: Lane::Common,
             purpose: "Embed a UTF-8 file below the pack directory. Absolute paths, `..`, \
                       symlinks, non-files, and oversized inputs are refused.",
             positional: Some("path"),
@@ -524,7 +508,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "schema_file",
-            lane: Lane::Common,
             purpose: "Read a JSON Schema (draft 2020-12) below the pack directory, for a field \
                       type in `emits` or a file in `emits_files`. Its content, not its path, is \
                       compiled into the plan. Paths are confined as for `prompt_file`; a file \
@@ -535,15 +518,14 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "workflow",
-            lane: Lane::Common,
-            purpose: "The source's final expression: the lane, the tasks that ship, and the \
-                      result. A task constructed but not listed is a compile error.",
+            purpose: "The source's final expression: the tasks that ship and the result. A task \
+                      constructed but not listed is a compile error.",
             positional: Some("tasks"),
             kwargs: vec![
                 Kwarg::new(
                     "type",
-                    "\"autoresearch\" | \"custom\" | \"playbook\"",
-                    "The lane, which decides which constructors exist.",
+                    "\"playbook\"",
+                    "Optional; every workflow is a playbook.",
                 ),
                 Kwarg::new("tasks", "list[task]", "Every task that ships."),
                 Kwarg::new(
@@ -568,99 +550,7 @@ pub fn functions() -> Vec<Function> {
             ],
         },
         Function {
-            name: "propose",
-            lane: Lane::Scored,
-            purpose: "The loop's candidate-producing agent turn.",
-            positional: Some("name"),
-            kwargs: vec![
-                name_kwarg(),
-                Kwarg::new(
-                    "session",
-                    "session | str",
-                    "The conversation the turn belongs to.",
-                ),
-                Kwarg::new("depends_on", "list[task]", "Dependencies."),
-            ],
-        },
-        Function {
-            name: "apply",
-            lane: Lane::Scored,
-            purpose: "Make the candidate live through the configured world. A failure means \
-                      unscoreable, not worse.",
-            positional: Some("name"),
-            kwargs: vec![
-                name_kwarg(),
-                Kwarg::new("depends_on", "list[task]", "Dependencies."),
-            ],
-        },
-        Function {
-            name: "measure",
-            lane: Lane::Scored,
-            purpose: "Run the manifest's frozen judge as one opaque measurement task.",
-            positional: Some("name"),
-            kwargs: vec![
-                name_kwarg(),
-                Kwarg::new("depends_on", "list[task]", "Dependencies."),
-            ],
-        },
-        Function {
-            name: "grade",
-            lane: Lane::Scored,
-            purpose: "Fold evaluation evidence into a measurement. Evidence includes tasks that \
-                      failed or never ran, which is what the score source alone cannot see.",
-            positional: Some("name"),
-            kwargs: vec![
-                name_kwarg(),
-                Kwarg::new("score", "task", "The task whose score the decision uses."),
-                Kwarg::new(
-                    "tiebreak",
-                    "task",
-                    "Secondary score that breaks primary-score ties.",
-                ),
-                Kwarg::new(
-                    "evidence",
-                    "list[task]",
-                    "Tasks folded into the measurement.",
-                ),
-                Kwarg::new(
-                    "join",
-                    "\"all\" | \"passed\"",
-                    "Which evidence must have passed.",
-                ),
-            ],
-        },
-        Function {
-            name: "decide",
-            lane: Lane::Scored,
-            purpose: "Apply the engine's keep-or-discard rule to a measurement. An `autoresearch` \
-                      workflow must end here.",
-            positional: Some("name"),
-            kwargs: vec![
-                name_kwarg(),
-                Kwarg::new("measurement", "task", "The measurement being ruled on."),
-                Kwarg::new(
-                    "depends_on",
-                    "list[task]",
-                    "Dependencies, defaulting to the measurement.",
-                ),
-            ],
-        },
-        Function {
-            name: "top_k",
-            lane: Lane::Scored,
-            purpose: "Engine-owned reducer: the best `k` dependency outputs by numeric score.",
-            positional: Some("name"),
-            kwargs: vec![
-                name_kwarg(),
-                Kwarg::new("k", "int", "How many dependencies survive."),
-                Kwarg::new("direction", "\"lower\" | \"higher\"", "Which score wins."),
-                Kwarg::new("depends_on", "list[task]", "The candidates being reduced."),
-                Kwarg::new("required", "bool", "False makes the reducer advisory."),
-            ],
-        },
-        Function {
             name: "route",
-            lane: Lane::Routed,
             purpose: "Engine-owned decision: answers typed questions about its dependencies' \
                       outputs and records one label per question, which other tasks branch on \
                       with `when`. Every label of a question some `when` refers to, \
@@ -718,7 +608,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "call",
-            lane: Lane::Routed,
             purpose: "Engine-owned dispatch of a target from `@crucible//calls`, as a run of its \
                       own, compiled against the pack's `calls.lock`. The call waits for the target \
                       run and \
@@ -771,7 +660,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "watch",
-            lane: Lane::Routed,
             purpose: "Engine-owned wait for the runs a commit started on a target's system, such \
                       as the Pipelines-as-Code PipelineRuns a push or pull request triggered. The \
                       target is a `tekton(...)` from `@crucible//calls`. The watch adds every run that appears within `appear`, passes once every \
@@ -815,7 +703,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "budget",
-            lane: Lane::Routed,
             purpose: "A call's ceilings for its target run.",
             positional: None,
             kwargs: vec![
@@ -833,14 +720,12 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "item",
-            lane: Lane::Routed,
             purpose: "A mapped call's own item, as a value in `params`.",
             positional: None,
             kwargs: vec![],
         },
         Function {
             name: "model",
-            lane: Lane::Routed,
             purpose: "A route decider: a decision model answers, through the broker's `decision` \
                       capability.",
             positional: None,
@@ -862,7 +747,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "human",
-            lane: Lane::Routed,
             purpose: "A route decider: a person allowed to approve the run answers, from the \
                       controller UI, after seeing the dependencies' declared outputs and files. \
                       Needs the `human` capability. Tasks that do not depend on the route keep \
@@ -886,7 +770,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "output",
-            lane: Lane::Routed,
             purpose: "A route decider: a dependency's output answers. It emits one declared label \
                       (or a boolean, for a noul) under each question id. Deterministic, free, and \
                       needs no capability. Any other value fails the route. When the dependency \
@@ -901,7 +784,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "noul",
-            lane: Lane::Routed,
             purpose: "A yes/no question for `route()`. It answers `\"yes\"` or `\"no\"`.",
             positional: None,
             kwargs: vec![
@@ -915,7 +797,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "choice",
-            lane: Lane::Routed,
             purpose: "A one-of-N question for `route()`.",
             positional: None,
             kwargs: vec![
@@ -949,7 +830,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "pick",
-            lane: Lane::Routed,
             purpose: "A question for a route decided by `human(...)` whose options are a list a \
                       dependency produced. The route's output holds the picked values under the \
                       question id, so `over = gate.question` fans out over them. No `when` \
@@ -972,7 +852,6 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "score",
-            lane: Lane::Routed,
             purpose: "An ordinal question for `route()`. It answers its most probable level, the \
                       lowest on a tie, and records a score in [0, 1]: the expected level \
                       position over the normalized distribution, 0 for the lowest level and 1 \
@@ -997,21 +876,12 @@ pub fn functions() -> Vec<Function> {
         },
         Function {
             name: "optional",
-            lane: Lane::Routed,
             purpose: "Mark an entry of `depends_on` that may settle `not_taken`. Under \
                       `join = \"all\"` the task dispatches past it as though it passed, and its \
                       inputs carry no entry for it; one that failed or was blocked still blocks. \
                       Refused under another join, on a dependency that can never settle \
                       `not_taken`, and on a task the reviewer revises.",
             positional: Some("task"),
-            kwargs: vec![],
-        },
-        Function {
-            name: "default_autoresearch",
-            lane: Lane::Scored,
-            purpose: "Expand the built-in propose/apply/measure/decide loop into visible nodes, \
-                      plus the tasks passed to it.",
-            positional: Some("extra_tasks"),
             kwargs: vec![],
         },
     ];
@@ -1169,7 +1039,6 @@ pub fn method_functions() -> Vec<Function> {
     vec![
         Function {
             name: "output.each",
-            lane: Lane::Common,
             purpose: "Map over this declared output field, with the same bounds and IR as each(field, max = ...).",
             positional: None,
             kwargs: vec![Kwarg::new(
@@ -1180,7 +1049,6 @@ pub fn method_functions() -> Vec<Function> {
         },
         Function {
             name: "task.optional",
-            lane: Lane::Routed,
             purpose: "Mark this dependency optional under an all join. Declared fields and route questions named optional take precedence; use optional(task) in that case.",
             positional: None,
             kwargs: vec![],
@@ -1195,7 +1063,6 @@ pub fn namespaced_functions() -> Vec<Function> {
             if crate::plan::starlark::params::constructor_type(alias.name).is_some() {
                 return Some(Function {
                     name: alias.name,
-                    lane: Lane::Common,
                     purpose: "Declare a parameter in the leading params dictionary. All options must be literals; the declaration is read without executing source.",
                     positional: (alias.name == "param.Enum").then_some("choices"),
                     kwargs: crate::plan::starlark::params::FIELDS.iter().filter(|field| **field != "type").map(|field| Kwarg::new(field, "literal", "The corresponding parameter declaration constraint.")).collect(),
@@ -1203,7 +1070,7 @@ pub fn namespaced_functions() -> Vec<Function> {
             }
             if alias.namespace == "condition" {
                 return Some(Function {
-                    name: alias.name, lane: Lane::Routed,
+                    name: alias.name,
                     purpose: "Combine 2 to 32 predicates. All requires every operand; Any requires one. Dependencies and join policy still apply. Use explicit selections instead of otherwise inside a compound.",
                     positional: Some("conditions..."), kwargs: vec![],
                 });
@@ -1211,7 +1078,6 @@ pub fn namespaced_functions() -> Vec<Function> {
             if alias.name == "report.Slack" {
                 return Some(Function {
                     name: "report.Slack",
-                    lane: Lane::Common,
                     purpose: "Select the operator-configured Slack destination. Takes no credentials, channels, or payload arguments.",
                     positional: None,
                     kwargs: vec![],
@@ -1221,13 +1087,9 @@ pub fn namespaced_functions() -> Vec<Function> {
                 .into_iter()
                 .find(|function| function.name == alias.target.function())?;
             function.name = alias.name;
-            if let Some(lane) = alias.target.workflow_type() {
+            if alias.target == crate::plan::starlark::namespaces::Target::Workflow {
                 function.kwargs.retain(|kwarg| kwarg.name != "type");
-                function.purpose = match lane {
-                    crate::plan::workflow::WorkflowType::Playbook => "Declare a playbook: one pass through the graph, with no judge.",
-                    crate::plan::workflow::WorkflowType::Autoresearch => "Declare an autoresearch graph with a candidate, application, measurement, and decision.",
-                    crate::plan::workflow::WorkflowType::Custom => "Declare an arbitrary graph that requires custom-workflow capability admission.",
-                };
+                function.purpose = "Declare a playbook: the graph one run executes.";
             }
             Some(function)
         })
@@ -1244,22 +1106,16 @@ pub fn markdown() -> String {
     );
     out.push_str(&dialect_sentence());
     out.push_str("\n\n## Editions\n\nEdition 3 requires the namespaced surface, value methods, typed report destinations, and imported call helpers. Flat constructors and deprecated keyword aliases are available only in editions 1 and 2. `task.Each(items, max = N)`, `task.Optional(value)`, and `task.Repeat(times = N)` preserve literal lists, field collisions, opaque receivers, and repeated fan-out. The tables below document all supported editions; deprecated argument rows apply only to editions 1 and 2.\n\nUse `crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3 --write` to migrate an Edition 1 or 2 pack after canonical-IR verification. Without `--write`, it previews changes; `--check` fails when changes remain. Edition 1 migrates directly with a warning that undeclared host environment variables will no longer be inherited; declare needed variables in `[workflow].env`, `[judge].env`, or `[world].env`. Pinned libraries retain their own source editions and are never rewritten.\n");
-    out.push_str("\n\n## Namespaced constructors\n\nThese names work in existing editions and preserve the compiled graph and lane restrictions. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane before evaluation, accept tasks positionally or by name plus the remaining workflow options, and reject an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available in editions 1 and 2. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.\n\n| Namespaced form | Flat form | Availability |\n| --- | --- | --- |\n");
+    out.push_str("\n\n## Namespaced constructors\n\nThese names work in existing editions and preserve the compiled graph. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook` accepts tasks positionally or by name plus the remaining workflow options, and rejects an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available in editions 1 and 2. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.\n\n| Namespaced form | Flat form |\n| --- | --- |\n");
     for alias in crate::plan::starlark::namespaces::ALIASES {
-        let flat = match alias.target.workflow_type() {
-            Some(lane) => format!(
-                "workflow(type = {:?}, ...)",
-                crate::plan::starlark::namespaces::workflow_name(lane)
-            ),
-            None if alias.name == "report.Slack" => "{\"kind\": \"slack\"}".to_owned(),
-            None if alias.namespace == "param" => "literal parameter declaration".to_owned(),
-            None if alias.namespace == "condition" => "—".to_owned(),
-            None => alias.target.function().to_owned(),
+        let flat = match alias.target {
+            crate::plan::starlark::namespaces::Target::Workflow => "workflow(...)".to_owned(),
+            _ if alias.name == "report.Slack" => "{\"kind\": \"slack\"}".to_owned(),
+            _ if alias.namespace == "param" => "literal parameter declaration".to_owned(),
+            _ if alias.namespace == "condition" => "—".to_owned(),
+            _ => alias.target.function().to_owned(),
         };
-        out.push_str(&format!(
-            "| `{}` | `{flat}` | {:?} |\n",
-            alias.name, alias.lane
-        ));
+        out.push_str(&format!("| `{}` | `{flat}` |\n", alias.name));
     }
 
     out.push_str(
@@ -1270,10 +1126,10 @@ pub fn markdown() -> String {
          for the normative rules, see the [implementation contract](./crucible-contract.md).\n\n",
     );
 
-    out.push_str("## Parameters, conditions, and inferred playbooks\n\nA leading `params` dictionary accepts `param.String`, `param.Int`, `param.Number`, `param.Bool`, `param.StringList`, `param.Json`, `param.File`, and `param.Enum`. These declarations are read without evaluating source and require literal options. For example: `params = {\"attempts\": param.Int(default = 3, min = 1, max = 10), \"mode\": param.Enum([\"quick\", \"thorough\"], default = \"quick\")}`. Dictionary declarations remain supported with identical schemas and bindings. Read a bound value with `pack.param(\"attempts\")`.\n\n`condition.All(a.ready, b.ready)` requires every predicate; `condition.Any(a.ready, b.ready)` requires one. They accept 2 to 32 operands and may nest within 64 total nodes and depth 8. Every source becomes a dependency, and normal joins still apply: `Any` does not bypass a failed `all`-join dependency. Failed or absent sources contribute false. Use explicit answer selections inside compounds; `otherwise()` is refused there. Route label coverage still applies to every leaf, without asserting exhaustive coverage of every combination of independent questions.\n\n`workflow.Playbook(result = final)` infers `final` and its transitive dependencies in construction order. It retains complete blocks, including their cleanup. Disconnected constructed tasks remain errors. Use an explicit `tasks` list for independent reports or cleanup, `task.Others()`, or repeated names in separate scopes. Other workflow lanes still require their task lists.\n\n");
-    out.push_str("## Report destinations and call helpers\n\nUse `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{\"kind\": \"slack\"}` destinations remain valid in editions 1 and 2.\n\nLoad `Budget` and `Item` from `@crucible//calls`: `load(\"@crucible//calls\", \"Budget\", \"Item\")`. Use `Budget(cost = 2, wall_clock = \"30m\")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in editions 1 and 2.\n\nNamespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.\n\n");
+    out.push_str("## Parameters, conditions, and inferred playbooks\n\nA leading `params` dictionary accepts `param.String`, `param.Int`, `param.Number`, `param.Bool`, `param.StringList`, `param.Json`, `param.File`, and `param.Enum`. These declarations are read without evaluating source and require literal options. For example: `params = {\"attempts\": param.Int(default = 3, min = 1, max = 10), \"mode\": param.Enum([\"quick\", \"thorough\"], default = \"quick\")}`. Dictionary declarations remain supported with identical schemas and bindings. Read a bound value with `pack.param(\"attempts\")`.\n\n`condition.All(a.ready, b.ready)` requires every predicate; `condition.Any(a.ready, b.ready)` requires one. They accept 2 to 32 operands and may nest within 64 total nodes and depth 8. Every source becomes a dependency, and normal joins still apply: `Any` does not bypass a failed `all`-join dependency. Failed or absent sources contribute false. Use explicit answer selections inside compounds; `otherwise()` is refused there. Route label coverage still applies to every leaf, without asserting exhaustive coverage of every combination of independent questions.\n\n`workflow.Playbook(result = final)` infers `final` and its transitive dependencies in construction order. It retains complete blocks, including their cleanup. Disconnected constructed tasks remain errors. Use an explicit `tasks` list for independent reports or cleanup, `task.Others()`, or repeated names in separate scopes.\n\n");
+    out.push_str("## Report destinations and call helpers\n\nUse `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{\"kind\": \"slack\"}` destinations remain valid in editions 1 and 2.\n\nLoad `Budget` and `Item` from `@crucible//calls`: `load(\"@crucible//calls\", \"Budget\", \"Item\")`. Use `Budget(cost = 2, wall_clock = \"30m\")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation. Flat `budget()` and `item()` remain available in editions 1 and 2.\n\nNamespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.\n\n");
 
-    out.push_str("## Value methods\n\n`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists use `task.Each([...], max = 4)` in edition 3. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.\n\nDeclared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `task.Optional(task)` in edition 3 or `optional(task)` in earlier editions to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.\n\n`crucible plan migrate --file workflow.star --namespaces --write` also adopts these methods when the receiver and collision safety can be proven. Ambiguous bindings, dynamic output declarations, argument spreads, literal lists, and string task names retain the flat form. The rewrite must preserve canonical IR.\n\n");
+    out.push_str("## Value methods\n\n`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists use `task.Each([...], max = 4)` in edition 3. `branch.optional()` is equivalent to `optional(branch)`. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.\n\nDeclared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `task.Optional(task)` in edition 3 or `optional(task)` in earlier editions to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.\n\n`crucible plan migrate --file workflow.star --namespaces --write` also adopts these methods when the receiver and collision safety can be proven. Ambiguous bindings, dynamic output declarations, argument spreads, literal lists, and string task names retain the flat form. The rewrite must preserve canonical IR.\n\n");
     for method in method_functions() {
         out.push_str(&format!(
             "### `{}()`\n\n{}\n\n",
@@ -1293,33 +1149,9 @@ pub fn markdown() -> String {
         }
     }
 
-    for (lane, heading, blurb) in [
-        (
-            Lane::Common,
-            "Every lane",
-            "Available in every workflow type, playbooks included.",
-        ),
-        (
-            Lane::Scored,
-            "Scored lanes only",
-            "Available to `type = \"autoresearch\"` and `type = \"custom\"`. A playbook does not \
-             have these in scope at all, so naming one is an unknown-name error and a \
-             did-you-mean never offers one.",
-        ),
-        (
-            Lane::Playbook,
-            "Playbooks only",
-            "Available to `type = \"playbook\"` alone.",
-        ),
-        (
-            Lane::Routed,
-            "Playbook and custom lanes only",
-            "Available to `type = \"playbook\"` and `type = \"custom\"`. An autoresearch \
-             workflow keeps or discards on a frozen measure, so it has neither these nor `when`.",
-        ),
-    ] {
-        out.push_str(&format!("## {heading}\n\n{blurb}\n\n"));
-        for function in functions().iter().filter(|f| f.lane == lane) {
+    {
+        out.push_str("## Constructors\n\n");
+        for function in functions().iter() {
             out.push_str(&format!(
                 "### `{}()`\n\n{}\n\n",
                 function.name, function.purpose
@@ -1384,14 +1216,14 @@ pub fn json() -> serde_json::Value {
     serde_json::json!({
         "editions": [1, 2, 3],
         "methods": method_functions().iter().map(|method| serde_json::json!({
-            "name": method.name, "purpose": method.purpose, "lane": match method.lane { Lane::Common => "common", Lane::Routed => "routed", Lane::Scored => "scored", Lane::Playbook => "playbook" },
+            "name": method.name, "purpose": method.purpose,
             "kwargs": method.kwargs.iter().map(|kwarg| serde_json::json!({"name": kwarg.name, "type": kwarg.ty})).collect::<Vec<_>>(),
             "editions": [1, 2, 3],
             "collision_policy": "declared fields and route questions take precedence; task.Optional(value) is available in every edition",
         })).collect::<Vec<_>>(),
         "aliases": crate::plan::starlark::namespaces::ALIASES.iter().map(|alias| serde_json::json!({
             "editions": [1, 2, 3],
-            "name": alias.name, "namespace": alias.namespace, "member": alias.member, "function": alias.target.function(), "workflow_type": alias.target.workflow_type().map(crate::plan::starlark::namespaces::workflow_name),
+            "name": alias.name, "namespace": alias.namespace, "member": alias.member, "function": alias.target.function(),
         })).collect::<Vec<_>>(),
         "functions": functions()
             .into_iter()
@@ -1399,12 +1231,6 @@ pub fn json() -> serde_json::Value {
             .map(|function| serde_json::json!({
                 "name": function.name,
                 "editions": if function.name.contains('.') { vec![1, 2, 3] } else { vec![1, 2] },
-                "lane": match function.lane {
-                    Lane::Common => "common",
-                    Lane::Scored => "scored",
-                    Lane::Routed => "routed",
-                    Lane::Playbook => "playbook",
-                },
                 "purpose": function.purpose,
                 "positional": function.positional,
                 "kwargs": function.kwargs
@@ -1442,38 +1268,24 @@ mod tests {
 
     use crate::plan::attempt::DeclaredStatus;
     use crate::plan::starlark::reference::functions;
-    use crate::plan::starlark::{dsl_functions, known_kwargs, lane_globals, replacement};
-    use crate::plan::workflow::WorkflowType;
+    use crate::plan::starlark::{dsl_functions, edition_globals, known_kwargs, replacement};
     use crucible_contract::session::TaskStatus;
 
-    /// The reference is the global surface, per lane, in both directions: a constructor the
-    /// evaluator registers but the table omits is undocumented, and one the table names but the
-    /// evaluator does not register is a ghost nobody can call.
     #[test]
     fn documented_functions_match_the_registered_globals() {
-        for lane in [
-            WorkflowType::Autoresearch,
-            WorkflowType::Custom,
-            WorkflowType::Playbook,
-        ] {
-            let documented: BTreeSet<&str> = functions()
-                .iter()
-                .filter(|function| function.lane.includes(lane))
-                .map(|function| function.name)
-                .collect();
-            let callable: BTreeSet<&str> = dsl_functions(lane).into_iter().collect();
-            assert_eq!(documented, callable, "lane {lane:?}");
+        let documented: BTreeSet<&str> = functions().iter().map(|function| function.name).collect();
+        let callable: BTreeSet<&str> = dsl_functions().into_iter().collect();
+        assert_eq!(documented, callable);
 
-            let registered: BTreeSet<String> = lane_globals(lane)
-                .names()
-                .map(|name| name.as_str().to_owned())
-                .collect();
-            for function in &documented {
-                assert!(
-                    registered.contains(*function),
-                    "{function} is documented but not registered for {lane:?}"
-                );
-            }
+        let registered: BTreeSet<String> = edition_globals(crate::manifest::edition::Edition::One)
+            .names()
+            .map(|name| name.as_str().to_owned())
+            .collect();
+        for function in &documented {
+            assert!(
+                registered.contains(*function),
+                "{function} is documented but not registered"
+            );
         }
     }
 
@@ -1505,18 +1317,20 @@ mod tests {
     }
 
     /// A union type (`"any" | "all"`) carries the character that ends a table cell. Every row
-    /// the page renders has to survive as three cells regardless.
+    /// the page renders has to keep its header's cell count regardless.
     #[test]
-    fn every_rendered_table_row_has_three_cells() {
-        for line in super::markdown().lines() {
+    fn every_rendered_table_row_matches_its_header() {
+        let mut header = None;
+        for line in crate::plan::starlark::reference::markdown().lines() {
             if !line.starts_with('|') {
+                header = None;
                 continue;
             }
             let separators = line
                 .char_indices()
                 .filter(|(i, c)| *c == '|' && (*i == 0 || !line[..*i].ends_with('\\')))
                 .count();
-            assert_eq!(separators, 4, "{line}");
+            assert_eq!(separators, *header.get_or_insert(separators), "{line}");
         }
     }
 
@@ -1524,7 +1338,7 @@ mod tests {
     /// tokens are the ones the engine acts on, and the input names are the constants it writes.
     #[test]
     fn the_reserved_fields_table_names_the_engines_own_constants() {
-        let results = super::reserved_result_fields();
+        let results = crate::plan::starlark::reference::reserved_result_fields();
         assert_eq!(
             results.iter().map(|row| row.name).collect::<Vec<_>>(),
             ["status", crate::plan::ir::NOTE_FIELD]
@@ -1550,7 +1364,7 @@ mod tests {
         }
 
         assert_eq!(
-            super::reserved_inputs()
+            crate::plan::starlark::reference::reserved_inputs()
                 .iter()
                 .map(|row| row.name)
                 .collect::<Vec<_>>(),
@@ -1562,10 +1376,10 @@ mod tests {
     /// The page carries the tables, not just the tables' source.
     #[test]
     fn the_rendered_page_documents_every_reserved_name() {
-        let page = super::markdown();
-        for row in super::reserved_result_fields()
+        let page = crate::plan::starlark::reference::markdown();
+        for row in crate::plan::starlark::reference::reserved_result_fields()
             .iter()
-            .chain(super::reserved_inputs().iter())
+            .chain(crate::plan::starlark::reference::reserved_inputs().iter())
         {
             assert!(
                 page.contains(&format!("| `{}` |", row.name)),

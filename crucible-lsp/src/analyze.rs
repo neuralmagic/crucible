@@ -66,8 +66,11 @@ pub fn analyze(
         }
     };
     let index = Index::build(&module);
-    let pack = pack.or_else(|| index.lane.and(path).map(Pack::standalone));
-    let entry = match (&pack, index.lane.is_some()) {
+    let pack = pack.or_else(|| {
+        path.filter(|_| index.declares_workflow)
+            .map(Pack::standalone)
+    });
+    let entry = match (&pack, index.declares_workflow) {
         (_, true) => path.map(|path| Entry {
             path: path.to_path_buf(),
             source: text.to_owned(),
@@ -87,7 +90,6 @@ pub fn analyze(
     let entry_index = entry.as_ref().map(|e| e.index.as_ref().unwrap_or(&index));
     let context = PackContext {
         sandboxes: pack.as_ref().and_then(Pack::sandboxes),
-        lane: entry_index.and_then(|i| i.lane),
         edition: pack
             .as_ref()
             .and_then(|pack| pack.source_edition(&named, read)),
@@ -110,7 +112,6 @@ pub fn analyze(
                 &index,
                 &LintContext {
                     reference,
-                    lane: context.lane,
                     edition: context.edition,
                     pack,
                     sandboxes: context.sandboxes.as_ref(),
@@ -182,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn a_module_compiles_through_its_packs_entry_and_takes_its_lane() {
+    fn a_module_compiles_through_its_packs_entry() {
         let entry =
             "load(\"lib.star\", \"make\")\nworkflow(type = \"playbook\", tasks = [make()])\n";
         let lib = "def make():\n    return command(name = \"m\", run = \"true\")\n";
@@ -191,10 +192,6 @@ mod tests {
         let compile = analysis.compile.expect("compiles the entry");
         assert_eq!(compile.entry, dir.join("workflow.star"));
         assert_eq!(compile.source, entry);
-        assert_eq!(
-            analysis.context.lane,
-            Some(crucible::plan::workflow::WorkflowType::Playbook)
-        );
     }
 
     #[test]
@@ -278,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vendored_helper_uses_its_edition_and_the_consumers_lane() {
+    fn a_vendored_helper_uses_its_edition_and_the_consumers_entry() {
         use crucible::manifest::edition::Edition;
         let entry = "workflow.Playbook([])\n";
         let (_root, dir) = pack(&[("workflow.star", entry)]);
@@ -292,10 +289,6 @@ mod tests {
         let text = "def make():\n    return command(\"a\", run = \"true\", max_rounds = 2)\n";
         let old = analyze(&Reference::new(), Some(&file), text, &disk);
         assert_eq!(old.context.edition, Some(Edition::One));
-        assert_eq!(
-            old.context.lane,
-            Some(crucible::plan::workflow::WorkflowType::Playbook)
-        );
         assert_eq!(old.context.entry, Some(dir.join("nested/main.star")));
         assert!(
             !old.local

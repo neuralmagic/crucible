@@ -1,7 +1,7 @@
 //! Reference entries for fan-out, blocks, and loops.
 
 use crate::plan::ir::{MAX_FANOUT_CEILING, OUTCOME_INPUT};
-use crate::plan::starlark::reference::{Function, Kwarg, Lane};
+use crate::plan::starlark::reference::{Function, Kwarg};
 
 pub(crate) const JOIN_TYPE: &str = "\"all\" | \"passed\" | \"settled\"";
 
@@ -11,7 +11,6 @@ pub(crate) fn functions() -> Vec<Function> {
     vec![
         Function {
             name: "each",
-            lane: Lane::Common,
             purpose: "A fan-out for `over`: the items to map over and how wide it may get.",
             positional: Some("list"),
             kwargs: vec![
@@ -35,14 +34,12 @@ pub(crate) fn functions() -> Vec<Function> {
         },
         Function {
             name: "repeat",
-            lane: Lane::Common,
             purpose: "A fan-out for `over` whose items are `\"1\"` through `\"N\"`.",
             positional: Some("times"),
             kwargs: vec![Kwarg::new("times", "int", "N, a positive integer.")],
         },
         Function {
             name: "block",
-            lane: Lane::Playbook,
             purpose: "A task that runs lists of tasks as a scope of its own: once, once per item \
                       with `over`, or round after round with `loop`. A task in a block depends \
                       on tasks of its own list or on the block's dependencies; a task outside \
@@ -127,7 +124,6 @@ pub(crate) fn functions() -> Vec<Function> {
         },
         Function {
             name: "loop",
-            lane: Lane::Playbook,
             purpose: "A block's loop. Round 1 runs when the block dispatches; after a round \
                       passes, the next begins while `again` holds and neither bound is spent. \
                       From round 2 every task in the loop reads the block's output from the round \

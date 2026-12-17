@@ -678,37 +678,26 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
             call,
             source: &migration.source,
         };
-        let workflow_type = if call.callee == "workflow" {
-            if call.dynamic {
-                continue;
-            }
-            let lane = match site.arg("type") {
-                Some((_, argument)) => {
-                    str_lit(&argument.value).and_then(crate::plan::workflow::WorkflowType::parse)
-                }
-                None => Some(crate::plan::workflow::WorkflowType::Autoresearch),
-            };
-            let Some(lane) = lane else {
-                continue;
-            };
-            Some(lane)
-        } else {
-            None
-        };
+        let declares_workflow = call.callee == "workflow";
+        if declares_workflow
+            && (call.dynamic
+                || site
+                    .arg("type")
+                    .is_some_and(|(_, argument)| str_lit(&argument.value) != Some("playbook")))
+        {
+            continue;
+        }
         let Some(alias) = namespaces::ALIASES.iter().find(|alias| {
             alias.name != call.written
                 && !["task.Optional", "task.Each"].contains(&alias.name)
                 && alias.target.function() == call.callee
-                && alias.target.workflow_type() == workflow_type
         }) else {
             continue;
         };
         if call.shadowed.contains(alias.namespace) {
             continue;
         }
-        if workflow_type.is_some()
-            && let Some((index, _)) = site.arg("type")
-        {
+        if declares_workflow && let Some((index, _)) = site.arg("type") {
             edits.extend(site.remove_argument(index));
         }
         edits.push((call.callee_span.clone(), alias.name.to_owned()));
@@ -892,7 +881,6 @@ pub(crate) fn validate_migration_arguments(
 
 pub(crate) fn validate_edition_three(
     module: &AstModule,
-    lane: crate::plan::workflow::WorkflowType,
 ) -> Result<(), crate::plan::starlark::error::CompileError> {
     use crate::plan::starlark::error::CompileError;
     let mut collected = Collected::default();
@@ -906,7 +894,7 @@ pub(crate) fn validate_edition_three(
             continue;
         }
         let error = if call.written == call.callee {
-            namespaces::modern_name(&call.written, lane)
+            namespaces::modern_name(&call.written)
                 .filter(|replacement| *replacement != call.written)
                 .map(|replacement| CompileError::EditionSyntax {
                     syntax: call.written.clone(),
@@ -1108,7 +1096,7 @@ fn migrate_methods(mut migration: Migration, filename: &Path) -> Result<Migratio
         let Some(path) = combinators::path(&receiver.value.node) else {
             continue;
         };
-        if facts.method(&format!("{path}.{}", method.name()), None) != Some(method) {
+        if facts.method(&format!("{path}.{}", method.name())) != Some(method) {
             continue;
         }
         let site = Site {
@@ -1478,11 +1466,7 @@ workflow(type = "playbook", tasks = [scan, fan])
             &crate::plan::starlark::dialect(),
         )
         .unwrap();
-        let error = crate::plan::starlark::migrate::validate_edition_three(
-            &module,
-            crate::plan::workflow::WorkflowType::Playbook,
-        )
-        .unwrap_err();
+        let error = crate::plan::starlark::migrate::validate_edition_three(&module).unwrap_err();
         assert!(error.to_string().contains("workflow.star:4:"));
     }
 }

@@ -10,7 +10,6 @@ use crate::manifest::{self, AgentCfg, CompositeManifest, Manifest, WorldCfg};
 use crate::openshell;
 use crate::plan::history::HistoryLimit;
 use crate::plan::ir::TaskKind;
-use crate::plan::workflow::WorkflowType;
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -211,11 +210,7 @@ fn undeclared_credential_warnings(m: &Manifest) -> Vec<String> {
 /// The bound a playbook's run puts on the history one task receives, as the operator set it for
 /// this environment. A malformed bound is a finding: the run would refuse it before dispatch.
 fn history_limit_line(m: &Manifest, raw: Option<&str>) -> Result<Option<String>, String> {
-    let playbook = m
-        .workflow
-        .as_ref()
-        .is_some_and(|w| w.workflow_type == WorkflowType::Playbook);
-    if !playbook {
+    if m.workflow.is_none() {
         return Ok(None);
     }
     HistoryLimit::parse(raw)

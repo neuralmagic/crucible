@@ -20,8 +20,3 @@ goal    = "Review the implementation in solution.py."
 CLAUDE_CODE_USE_VERTEX      = "1"
 CLOUD_ML_REGION             = "global"
 ANTHROPIC_VERTEX_PROJECT_ID = "itpc-gcp-ai-eng-claude"
-
-[judge]
-measure_cmd = "./verify.sh"
-direction   = "higher"
-objective   = "cases_passed"

@@ -60,7 +60,7 @@ build-loop:
     cd crucible-controller/ui && bun install --frozen-lockfile && bun run build
     cargo build --release
 
-# Score the agent-stream decoder (examples/selfhost's gate): ns/line over the synthetic corpus.
+# Score the agent-stream decoder: ns/line over the synthetic corpus.
 bench-stream:
     cargo bench -p crucible-harness --bench stream_json -q
 

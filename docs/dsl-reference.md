@@ -13,60 +13,51 @@ Use `crucible plan migrate --file workflow.star --manifest crucible.toml --editi
 
 ## Namespaced constructors
 
-These names work in existing editions and preserve the compiled graph and lane restrictions. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane before evaluation, accept tasks positionally or by name plus the remaining workflow options, and reject an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available in editions 1 and 2. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.
+These names work in existing editions and preserve the compiled graph. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook` accepts tasks positionally or by name plus the remaining workflow options, and rejects an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available in editions 1 and 2. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.
 
-| Namespaced form | Flat form | Availability |
-| --- | --- | --- |
-| `condition.All` | `—` | Routed |
-| `condition.Any` | `—` | Routed |
-| `param.String` | `literal parameter declaration` | Common |
-| `param.Int` | `literal parameter declaration` | Common |
-| `param.Number` | `literal parameter declaration` | Common |
-| `param.Bool` | `literal parameter declaration` | Common |
-| `param.StringList` | `literal parameter declaration` | Common |
-| `param.Json` | `literal parameter declaration` | Common |
-| `param.File` | `literal parameter declaration` | Common |
-| `param.Enum` | `literal parameter declaration` | Common |
-| `task.Each` | `each` | Common |
-| `task.Optional` | `optional` | Routed |
-| `task.Repeat` | `repeat` | Common |
-| `report.Slack` | `{"kind": "slack"}` | Common |
-| `task.Agent` | `agent` | Common |
-| `task.Skill` | `skill` | Common |
-| `task.Command` | `command` | Common |
-| `task.Evaluate` | `evaluate` | Common |
-| `task.Report` | `report` | Common |
-| `task.Session` | `session` | Common |
-| `task.Defaults` | `task_defaults` | Common |
-| `task.Others` | `others` | Common |
-| `task.SendBack` | `send_back` | Common |
-| `task.Route` | `route` | Routed |
-| `task.Call` | `call` | Routed |
-| `task.Watch` | `watch` | Routed |
-| `task.Block` | `block` | Playbook |
-| `task.Loop` | `loop` | Playbook |
-| `pack.prompt` | `prompt_file` | Common |
-| `pack.schema` | `schema_file` | Common |
-| `pack.param` | `param` | Common |
-| `scored.Propose` | `propose` | Scored |
-| `scored.Apply` | `apply` | Scored |
-| `scored.Measure` | `measure` | Scored |
-| `scored.Grade` | `grade` | Scored |
-| `scored.Decide` | `decide` | Scored |
-| `scored.TopK` | `top_k` | Scored |
-| `scored.Default` | `default_autoresearch` | Scored |
-| `bound.AtLeast` | `at_least` | Common |
-| `bound.AtMost` | `at_most` | Common |
-| `route.Model` | `model` | Routed |
-| `route.Human` | `human` | Routed |
-| `route.Output` | `output` | Routed |
-| `route.Noul` | `noul` | Routed |
-| `route.Choice` | `choice` | Routed |
-| `route.Pick` | `pick` | Routed |
-| `route.Score` | `score` | Routed |
-| `workflow.Playbook` | `workflow(type = "playbook", ...)` | Common |
-| `workflow.Autoresearch` | `workflow(type = "autoresearch", ...)` | Common |
-| `workflow.Custom` | `workflow(type = "custom", ...)` | Common |
+| Namespaced form | Flat form |
+| --- | --- |
+| `condition.All` | `—` |
+| `condition.Any` | `—` |
+| `param.String` | `literal parameter declaration` |
+| `param.Int` | `literal parameter declaration` |
+| `param.Number` | `literal parameter declaration` |
+| `param.Bool` | `literal parameter declaration` |
+| `param.StringList` | `literal parameter declaration` |
+| `param.Json` | `literal parameter declaration` |
+| `param.File` | `literal parameter declaration` |
+| `param.Enum` | `literal parameter declaration` |
+| `task.Each` | `each` |
+| `task.Optional` | `optional` |
+| `task.Repeat` | `repeat` |
+| `report.Slack` | `{"kind": "slack"}` |
+| `task.Agent` | `agent` |
+| `task.Skill` | `skill` |
+| `task.Command` | `command` |
+| `task.Evaluate` | `evaluate` |
+| `task.Report` | `report` |
+| `task.Session` | `session` |
+| `task.Defaults` | `task_defaults` |
+| `task.Others` | `others` |
+| `task.SendBack` | `send_back` |
+| `task.Route` | `route` |
+| `task.Call` | `call` |
+| `task.Watch` | `watch` |
+| `task.Block` | `block` |
+| `task.Loop` | `loop` |
+| `pack.prompt` | `prompt_file` |
+| `pack.schema` | `schema_file` |
+| `pack.param` | `param` |
+| `bound.AtLeast` | `at_least` |
+| `bound.AtMost` | `at_most` |
+| `route.Model` | `model` |
+| `route.Human` | `human` |
+| `route.Output` | `output` |
+| `route.Noul` | `noul` |
+| `route.Choice` | `choice` |
+| `route.Pick` | `pick` |
+| `route.Score` | `score` |
+| `workflow.Playbook` | `workflow(...)` |
 
 
 `prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no processes, network access, clock, or randomness.
@@ -79,19 +70,19 @@ A leading `params` dictionary accepts `param.String`, `param.Int`, `param.Number
 
 `condition.All(a.ready, b.ready)` requires every predicate; `condition.Any(a.ready, b.ready)` requires one. They accept 2 to 32 operands and may nest within 64 total nodes and depth 8. Every source becomes a dependency, and normal joins still apply: `Any` does not bypass a failed `all`-join dependency. Failed or absent sources contribute false. Use explicit answer selections inside compounds; `otherwise()` is refused there. Route label coverage still applies to every leaf, without asserting exhaustive coverage of every combination of independent questions.
 
-`workflow.Playbook(result = final)` infers `final` and its transitive dependencies in construction order. It retains complete blocks, including their cleanup. Disconnected constructed tasks remain errors. Use an explicit `tasks` list for independent reports or cleanup, `task.Others()`, or repeated names in separate scopes. Other workflow lanes still require their task lists.
+`workflow.Playbook(result = final)` infers `final` and its transitive dependencies in construction order. It retains complete blocks, including their cleanup. Disconnected constructed tasks remain errors. Use an explicit `tasks` list for independent reports or cleanup, `task.Others()`, or repeated names in separate scopes.
 
 ## Report destinations and call helpers
 
 Use `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{"kind": "slack"}` destinations remain valid in editions 1 and 2.
 
-Load `Budget` and `Item` from `@crucible//calls`: `load("@crucible//calls", "Budget", "Item")`. Use `Budget(cost = 2, wall_clock = "30m")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in editions 1 and 2.
+Load `Budget` and `Item` from `@crucible//calls`: `load("@crucible//calls", "Budget", "Item")`. Use `Budget(cost = 2, wall_clock = "30m")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation. Flat `budget()` and `item()` remain available in editions 1 and 2.
 
 Namespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.
 
 ## Value methods
 
-`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists use `task.Each([...], max = 4)` in edition 3. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.
+`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists use `task.Each([...], max = 4)` in edition 3. `branch.optional()` is equivalent to `optional(branch)`. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.
 
 Declared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `task.Optional(task)` in edition 3 or `optional(task)` in earlier editions to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.
 
@@ -109,9 +100,7 @@ Map over this declared output field, with the same bounds and IR as each(field, 
 
 Mark this dependency optional under an all join. Declared fields and route questions named optional take precedence; use optional(task) in that case.
 
-## Every lane
-
-Available in every workflow type, playbooks included.
+## Constructors
 
 ### `agent()`
 
@@ -348,166 +337,17 @@ Takes one positional argument, `path`.
 
 ### `workflow()`
 
-The source's final expression: the lane, the tasks that ship, and the result. A task constructed but not listed is a compile error.
+The source's final expression: the tasks that ship and the result. A task constructed but not listed is a compile error.
 
 Takes one positional argument, `tasks`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
-| `type` | `"autoresearch" \| "custom" \| "playbook"` | The lane, which decides which constructors exist. |
+| `type` | `"playbook"` | Optional; every workflow is a playbook. |
 | `tasks` | `list[task]` | Every task that ships. |
 | `defaults` | `task_defaults(...)` | What each agent, skill, command, evaluate, and route task takes for an argument it does not set. |
 | `result` | `task` | The task whose output is the workflow's result. |
 | `history_record` | `task` | The task each run records for the later runs of its launch series: its status, and the fields it declares in `emits` when it passed. Not a mapped task; an epilogue task records even when the main graph failed. Playbooks only. |
-
-### `each()`
-
-A fan-out for `over`: the items to map over and how wide it may get.
-
-Takes one positional argument, `list`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `list` | `producer.field \| list[str]` | A list field a dependency emits, or the items themselves as a literal list or a list parameter. Each item is one instance's key. A given list's items must be distinct, non-empty, and free of `[` and `]`. |
-| `max` | `int` | Optional instance cap, from 1 to the engine's ceiling of 256. A longer emitted list fails the task; a longer given list is refused. |
-
-### `repeat()`
-
-A fan-out for `over` whose items are `"1"` through `"N"`.
-
-Takes one positional argument, `times`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `times` | `int` | N, a positive integer. |
-
-## Scored lanes only
-
-Available to `type = "autoresearch"` and `type = "custom"`. A playbook does not have these in scope at all, so naming one is an unknown-name error and a did-you-mean never offers one.
-
-### `propose()`
-
-The loop's candidate-producing agent turn.
-
-Takes one positional argument, `name`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `name` | `str` | Task identity, unique within the workflow. |
-| `session` | `session \| str` | The conversation the turn belongs to. |
-| `depends_on` | `list[task]` | Dependencies. |
-
-### `apply()`
-
-Make the candidate live through the configured world. A failure means unscoreable, not worse.
-
-Takes one positional argument, `name`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `name` | `str` | Task identity, unique within the workflow. |
-| `depends_on` | `list[task]` | Dependencies. |
-
-### `measure()`
-
-Run the manifest's frozen judge as one opaque measurement task.
-
-Takes one positional argument, `name`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `name` | `str` | Task identity, unique within the workflow. |
-| `depends_on` | `list[task]` | Dependencies. |
-
-### `grade()`
-
-Fold evaluation evidence into a measurement. Evidence includes tasks that failed or never ran, which is what the score source alone cannot see.
-
-Takes one positional argument, `name`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `name` | `str` | Task identity, unique within the workflow. |
-| `score` | `task` | The task whose score the decision uses. |
-| `tiebreak` | `task` | Secondary score that breaks primary-score ties. |
-| `evidence` | `list[task]` | Tasks folded into the measurement. |
-| `join` | `"all" \| "passed"` | Which evidence must have passed. |
-
-### `decide()`
-
-Apply the engine's keep-or-discard rule to a measurement. An `autoresearch` workflow must end here.
-
-Takes one positional argument, `name`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `name` | `str` | Task identity, unique within the workflow. |
-| `measurement` | `task` | The measurement being ruled on. |
-| `depends_on` | `list[task]` | Dependencies, defaulting to the measurement. |
-
-### `top_k()`
-
-Engine-owned reducer: the best `k` dependency outputs by numeric score.
-
-Takes one positional argument, `name`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `name` | `str` | Task identity, unique within the workflow. |
-| `k` | `int` | How many dependencies survive. |
-| `direction` | `"lower" \| "higher"` | Which score wins. |
-| `depends_on` | `list[task]` | The candidates being reduced. |
-| `required` | `bool` | False makes the reducer advisory. |
-
-### `default_autoresearch()`
-
-Expand the built-in propose/apply/measure/decide loop into visible nodes, plus the tasks passed to it.
-
-Takes one positional argument, `extra_tasks`.
-
-## Playbooks only
-
-Available to `type = "playbook"` alone.
-
-### `block()`
-
-A task that runs lists of tasks as a scope of its own: once, once per item with `over`, or round after round with `loop`. A task in a block depends on tasks of its own list or on the block's dependencies; a task outside depends on the block, never on a task inside it, and reads the block's result as `block.field`. Every task in every list counts toward the 128-task limit.
-
-Takes one positional argument, `name`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `name` | `str` | Block identity, unique within its scope. |
-| `tasks` | `list[task]` | The body. A required task that fails stops the body and fails the block. |
-| `catch` | `list[task]` | Tasks that run after the body failed, with how it settled under `outcome`. A passing catch does not recover the block. |
-| `ensure` | `list[task]` | Tasks that run after the body and any catch, however they settled, with `outcome`. The place for cleanup: a task here that cannot spend still runs, under the ensure grace, after the wall-clock ceiling. |
-| `result` | `task` | A task in the body whose output and files are the block's, so other tasks read `block.field`. A loop's are those of its last round. |
-| `exports` | `dict[str, task.field]` | Typed fields from unmapped body tasks, exposed under these names. Choose exports or result. Missing or non-passing sources fail the block; files require result. |
-| `loop` | `loop(again = task.field, ...)` | Run the body round after round while `again` holds. Not with `over`. |
-| `depends_on` | `list[task \| optional(task)]` | Dependencies. A task in the block may name one of them as its own. |
-| `when` | `task.field \| task.field.any_of(...) \| question.any_of(...)` | Run only when the field or answer holds; otherwise the block and everything in it settles `not_taken`. |
-| `over` | `each(...) \| list[str] \| repeat(N) \| producer.field` | Run the body once per item, each item a frame of its own. |
-| `max_fanout` | `int` | Deprecated. Write `over = each(producer.field, max = N)`. |
-| `keyed` | `list[producer.field]` | Object fields of unmapped dependencies, keyed by item, as on a task. |
-| `required` | `bool` | False makes the block advisory in its enclosing list. |
-| `isolated` | `bool` | Run every task in the block, at any depth, in a disposable worktree. |
-| `join` | `"all" \| "passed" \| "settled"` | As on any task. |
-
-### `loop()`
-
-A block's loop. Round 1 runs when the block dispatches; after a round passes, the next begins while `again` holds and neither bound is spent. From round 2 every task in the loop reads the block's output from the round before under `prev`, and every round under `round`. A loop that ends on a bound is not a failure.
-
-Takes one positional argument, `again`.
-
-| Argument | Type | Purpose |
-| --- | --- | --- |
-| `again` | `task.field \| task.field.any_of(...)` | A field of a task in the body, read after each round: true for a bare boolean field, or one of the listed values. |
-| `rounds` | `int` | The most rounds that may begin. Optional. |
-| `duration` | `str` | How long after round 1 began a round may still begin, as `90m` or `8h`. A round in flight is never cut short. Optional. |
-
-## Playbook and custom lanes only
-
-Available to `type = "playbook"` and `type = "custom"`. An autoresearch workflow keeps or discards on a frozen measure, so it has neither these nor `when`.
 
 ### `route()`
 
@@ -667,6 +507,63 @@ Mark an entry of `depends_on` that may settle `not_taken`. Under `join = "all"` 
 
 Takes one positional argument, `task`.
 
+### `each()`
+
+A fan-out for `over`: the items to map over and how wide it may get.
+
+Takes one positional argument, `list`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `list` | `producer.field \| list[str]` | A list field a dependency emits, or the items themselves as a literal list or a list parameter. Each item is one instance's key. A given list's items must be distinct, non-empty, and free of `[` and `]`. |
+| `max` | `int` | Optional instance cap, from 1 to the engine's ceiling of 256. A longer emitted list fails the task; a longer given list is refused. |
+
+### `repeat()`
+
+A fan-out for `over` whose items are `"1"` through `"N"`.
+
+Takes one positional argument, `times`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `times` | `int` | N, a positive integer. |
+
+### `block()`
+
+A task that runs lists of tasks as a scope of its own: once, once per item with `over`, or round after round with `loop`. A task in a block depends on tasks of its own list or on the block's dependencies; a task outside depends on the block, never on a task inside it, and reads the block's result as `block.field`. Every task in every list counts toward the 128-task limit.
+
+Takes one positional argument, `name`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `name` | `str` | Block identity, unique within its scope. |
+| `tasks` | `list[task]` | The body. A required task that fails stops the body and fails the block. |
+| `catch` | `list[task]` | Tasks that run after the body failed, with how it settled under `outcome`. A passing catch does not recover the block. |
+| `ensure` | `list[task]` | Tasks that run after the body and any catch, however they settled, with `outcome`. The place for cleanup: a task here that cannot spend still runs, under the ensure grace, after the wall-clock ceiling. |
+| `result` | `task` | A task in the body whose output and files are the block's, so other tasks read `block.field`. A loop's are those of its last round. |
+| `exports` | `dict[str, task.field]` | Typed fields from unmapped body tasks, exposed under these names. Choose exports or result. Missing or non-passing sources fail the block; files require result. |
+| `loop` | `loop(again = task.field, ...)` | Run the body round after round while `again` holds. Not with `over`. |
+| `depends_on` | `list[task \| optional(task)]` | Dependencies. A task in the block may name one of them as its own. |
+| `when` | `task.field \| task.field.any_of(...) \| question.any_of(...)` | Run only when the field or answer holds; otherwise the block and everything in it settles `not_taken`. |
+| `over` | `each(...) \| list[str] \| repeat(N) \| producer.field` | Run the body once per item, each item a frame of its own. |
+| `max_fanout` | `int` | Deprecated. Write `over = each(producer.field, max = N)`. |
+| `keyed` | `list[producer.field]` | Object fields of unmapped dependencies, keyed by item, as on a task. |
+| `required` | `bool` | False makes the block advisory in its enclosing list. |
+| `isolated` | `bool` | Run every task in the block, at any depth, in a disposable worktree. |
+| `join` | `"all" \| "passed" \| "settled"` | As on any task. |
+
+### `loop()`
+
+A block's loop. Round 1 runs when the block dispatches; after a round passes, the next begins while `again` holds and neither bound is spent. From round 2 every task in the loop reads the block's output from the round before under `prev`, and every round under `round`. A loop that ends on a bound is not a failure.
+
+Takes one positional argument, `again`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `again` | `task.field \| task.field.any_of(...)` | A field of a task in the body, read after each round: true for a bare boolean field, or one of the listed values. |
+| `rounds` | `int` | The most rounds that may begin. Optional. |
+| `duration` | `str` | How long after round 1 began a round may still begin, as `90m` or `8h`. A round in flight is never cut short. Optional. |
+
 ## Built-in modules
 
 Imported with `load()`, like a pack's own modules. A name a module exports is not in scope until it is loaded, and it can be renamed on import: `load("@crucible//calls", gl = "gitlab_pipeline")`.
@@ -799,3 +696,4 @@ Present alongside the dependency entries, never wrapped in one.
 | `outcome` | `object` | How a graph ended and what each of its tasks settled as, as `{"exit": str, "tasks": {name: {"status", "note", "output", "files"}}}`, in an epilogue task, and in a task directly in a block's catch or ensure, where it also carries the body's `status`: each entry is what a `finished` join receives, `per_instance` included for a mapped task. `files` says whether that task's declared files, passing or failing, are staged under `inputs/<name>/`. |
 | `params` | `object` | Every declared parameter's bound value under its name, in its declared type, and `{}` where the source declares none, in a command or evaluate task only. |
 | `revision` | `object` | The verdict that sent this task back, as `{"round": int, "max_rounds": int, "reviewer": str, "review": {"status", "note", "output", "files"}}`, from the second round of a revise loop on. |
+

@@ -17,7 +17,7 @@ use crate::plan::diag;
 use crate::plan::ir::block::every_task;
 use crate::plan::ir::over::Over;
 use crate::plan::ir::{
-    Decider, Emits, EngineOp, Isolation, Join, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, OutputField,
+    Decider, Emits, Isolation, Join, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, OutputField,
     ReportDestination, Revise, SlackDestination, Stage, Task, TaskKind, TaskName,
 };
 use crate::plan::param::ParamValue;
@@ -32,7 +32,7 @@ use crate::plan::starlark::values::{
     self, AnswerRef, Bound, CallFile, DeciderSpec, DeclaredOutput, Each, ExternalText, SchemaFile,
     Segment, SessionDecl, TaskDefaults, WhenSpec,
 };
-use crate::plan::workflow::{WorkflowCfg, WorkflowType};
+use crate::plan::workflow::WorkflowCfg;
 use crucible_contract::decision::{
     ChoiceOption, CompiledQuestion, IdentError, Label, OptionSource, Question, QuestionId,
 };
@@ -112,16 +112,6 @@ const COMMON_FUNCTIONS: &[&str] = &[
     "workflow",
 ];
 
-pub(crate) const SCORED_FUNCTIONS: &[&str] = &[
-    "apply",
-    "decide",
-    "default_autoresearch",
-    "grade",
-    "measure",
-    "propose",
-    "top_k",
-];
-
 const ROUTED_FUNCTIONS: &[&str] = &[
     "budget", "call", "choice", "human", "item", "model", "noul", "optional", "output", "pick",
     "route", "score", "watch",
@@ -140,7 +130,6 @@ pub(crate) struct CompileContext {
     pub(crate) prompt_files: BTreeSet<PathBuf>,
     pub(crate) schema_files: BTreeSet<PathBuf>,
     pub(crate) total_embedded_bytes: usize,
-    pub(crate) lane: WorkflowType,
     pub(crate) constructed_tasks: BTreeMap<String, FileSpan>,
     pub(crate) otherwise: BTreeSet<String>,
     pub(crate) field_routes: BTreeMap<TaskName, FieldRoute>,
@@ -662,7 +651,6 @@ impl CompileState {
                 prompt_files: BTreeSet::new(),
                 schema_files: BTreeSet::new(),
                 total_embedded_bytes: 0,
-                lane: WorkflowType::default(),
                 constructed_tasks: BTreeMap::new(),
                 otherwise: BTreeSet::new(),
                 field_routes: BTreeMap::new(),
@@ -871,13 +859,41 @@ pub(crate) fn replacement(function: &str, argument: &str) -> Option<(&'static st
         .map(|(_, name, replacement)| (*name, *replacement))
 }
 
-pub(crate) fn placeholder(name: &TaskName) -> Task {
+pub(crate) fn bare_task(name: &str, task: TaskKind) -> Task {
     Task {
-        task: TaskKind::Command {
+        inputs: Default::default(),
+        bounded_outputs: false,
+        name: TaskName(name.to_owned()),
+        task,
+        depends_on: Vec::new(),
+        session: None,
+        needs: "any".to_owned(),
+        required: true,
+        execution: None,
+        isolation: None,
+        join: Join::All,
+        stage: Stage::Iteration,
+        emits: Emits::default(),
+        emits_files: Vec::new(),
+        over: None,
+        max_fanout: None,
+        keyed: Vec::new(),
+        when: None,
+        revise: None,
+        timeout: None,
+        history: None,
+        repair: 0,
+        optional: Vec::new(),
+    }
+}
+
+pub(crate) fn placeholder(name: &TaskName) -> Task {
+    bare_task(
+        &name.0,
+        TaskKind::Command {
             command: Default::default(),
         },
-        ..engine(&name.0, EngineOp::Propose, None, Vec::new())
-    }
+    )
 }
 
 pub(crate) fn safe_relative_path(raw: &str) -> std::result::Result<PathBuf, PathRejection> {
@@ -901,17 +917,10 @@ pub(crate) fn safe_relative_path(raw: &str) -> std::result::Result<PathBuf, Path
     Ok(normalized)
 }
 
-pub(crate) fn dsl_functions(lane: WorkflowType) -> Vec<&'static str> {
+pub(crate) fn dsl_functions() -> Vec<&'static str> {
     let mut names = COMMON_FUNCTIONS.to_vec();
-    if lane != WorkflowType::Playbook {
-        names.extend_from_slice(SCORED_FUNCTIONS);
-    }
-    if lane != WorkflowType::Autoresearch {
-        names.extend_from_slice(ROUTED_FUNCTIONS);
-    }
-    if lane == WorkflowType::Playbook {
-        names.extend_from_slice(PLAYBOOK_FUNCTIONS);
-    }
+    names.extend_from_slice(ROUTED_FUNCTIONS);
+    names.extend_from_slice(PLAYBOOK_FUNCTIONS);
     names.sort_unstable();
     names
 }
@@ -1212,71 +1221,6 @@ pub(crate) fn task_list(function: &str, tasks: Vec<Value>) -> Result<Vec<Task>> 
             }),
         })
         .collect()
-}
-
-pub(crate) fn default_autoresearch(mut extras: Vec<Task>) -> Result<WorkflowCfg> {
-    let propose = engine("propose", EngineOp::Propose, None, Vec::new());
-    for task in &mut extras {
-        if task.stage == Stage::Iteration && task.depends_on.is_empty() {
-            task.depends_on.push(propose.name.clone());
-        }
-    }
-    let mut tasks = vec![propose];
-    tasks.extend(extras);
-    let sinks: Vec<TaskName> = tasks
-        .iter()
-        .filter(|task| {
-            task.stage == Stage::Iteration
-                && !tasks.iter().any(|other| {
-                    other
-                        .depends_on
-                        .iter()
-                        .any(|dependency| dependency == &task.name)
-                })
-        })
-        .map(|task| task.name.clone())
-        .collect();
-    tasks.push(engine("apply", EngineOp::Apply, None, sinks));
-    tasks.push(engine(
-        "measure",
-        EngineOp::Measure,
-        None,
-        vec!["apply".into()],
-    ));
-    tasks.push(engine(
-        "decide",
-        EngineOp::Decide,
-        Some("measure".into()),
-        vec!["measure".into()],
-    ));
-    check_task_count("default_autoresearch", tasks.len())?;
-    let workflow = WorkflowCfg {
-        workflow_type: WorkflowType::Autoresearch,
-        result: Some("decide".into()),
-        tasks,
-        file: None,
-        resolved_from: None,
-        edition: Default::default(),
-        params: BTreeMap::new(),
-        env: crate::host_env::DeclaredEnv::default(),
-        servers: Vec::new(),
-        history_record: None,
-    };
-    workflow.validate()?;
-    Ok(workflow)
-}
-
-pub(crate) fn engine_task(
-    named: &mut BTreeMap<String, Value>,
-    op: EngineOp,
-    source: Option<TaskName>,
-) -> Result<Task> {
-    Ok(engine(
-        &take_declared_name(named, "name")?.0,
-        op,
-        source,
-        take_task_names(named)?,
-    ))
 }
 
 pub(crate) fn note_explicit_knobs(
@@ -1666,43 +1610,6 @@ pub(crate) fn take_decider(
     Ok(DeciderSpec { decider, timeout })
 }
 
-pub(crate) fn engine(
-    name: &str,
-    op: EngineOp,
-    source: Option<TaskName>,
-    depends_on: Vec<TaskName>,
-) -> Task {
-    Task {
-        inputs: Default::default(),
-        bounded_outputs: false,
-        name: TaskName(name.to_owned()),
-        task: TaskKind::Engine {
-            op,
-            source,
-            tiebreak: None,
-        },
-        depends_on,
-        session: None,
-        needs: "any".to_owned(),
-        required: true,
-        execution: None,
-        isolation: None,
-        join: Join::All,
-        stage: Stage::Iteration,
-        emits: Emits::default(),
-        emits_files: Vec::new(),
-        over: None,
-        max_fanout: None,
-        keyed: Vec::new(),
-        when: None,
-        revise: None,
-        timeout: None,
-        history: None,
-        repair: 0,
-        optional: Vec::new(),
-    }
-}
-
 pub(crate) fn take_output_fields(named: &mut BTreeMap<String, Value>) -> Result<Emits> {
     match named.remove("emits").unwrap_or(Value::None) {
         Value::None => Ok(Emits::default()),
@@ -2057,13 +1964,6 @@ pub(crate) fn take_bool_default(
     }
 }
 
-pub(crate) fn take_int(named: &mut BTreeMap<String, Value>, name: &str) -> Result<i32> {
-    match take_value(named, name)? {
-        Value::Int(value) => Ok(value),
-        _ => Err(wrong_type(name, "an integer")),
-    }
-}
-
 pub(crate) fn take_optional_number(
     named: &mut BTreeMap<String, Value>,
     name: &str,
@@ -2090,10 +1990,6 @@ pub(crate) fn take_optional_direction(
         }),
         _ => Err(wrong_type(name, "a string or None")),
     }
-}
-
-pub(crate) fn take_task_names(named: &mut BTreeMap<String, Value>) -> Result<Vec<TaskName>> {
-    take_named_task_names_optional(named, "depends_on")
 }
 
 pub(crate) fn take_dependencies(
@@ -2124,27 +2020,6 @@ pub(crate) fn take_dependencies(
         }
     }
     Ok((depends_on, optional))
-}
-
-pub(crate) fn take_named_task_names(
-    named: &mut BTreeMap<String, Value>,
-    name: &str,
-) -> Result<Vec<TaskName>> {
-    if !named.contains_key(name) {
-        return Err(CompileError::MissingArgument {
-            argument: name.to_owned(),
-        });
-    }
-    take_named_task_names_optional(named, name)
-}
-
-fn take_named_task_names_optional(
-    named: &mut BTreeMap<String, Value>,
-    argument: &str,
-) -> Result<Vec<TaskName>> {
-    named
-        .remove(argument)
-        .map_or(Ok(Vec::new()), |value| task_names(argument, value))
 }
 
 pub(crate) fn task_names(argument: &str, value: Value) -> Result<Vec<TaskName>> {

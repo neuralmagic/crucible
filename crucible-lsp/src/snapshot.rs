@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crucible::plan::starlark::params::ParamSpec;
-use crucible::plan::workflow::WorkflowType;
 
 use crate::index::{Index, ParamDecl};
 use crate::pack::Pack;
@@ -17,7 +16,6 @@ use crate::text::Text;
 #[derive(Debug, Default)]
 pub struct PackContext {
     pub pack: Option<Pack>,
-    pub lane: Option<WorkflowType>,
     pub edition: Option<crucible::manifest::edition::Edition>,
     pub entry: Option<PathBuf>,
     pub params: Vec<ParamSpec>,

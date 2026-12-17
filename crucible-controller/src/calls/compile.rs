@@ -94,12 +94,8 @@ pub(crate) fn compile(
     root: &Path,
     variant: Option<&crucible::manifest::variant::VariantName>,
 ) -> Result<Compiled, String> {
-    let workflow = crate::playbooks::registry::workflow_source_for(
-        root,
-        crate::playbooks::registry::PackWorkflowKind::Playbook,
-        variant,
-    )
-    .map_err(|e| e.to_string())?;
+    let workflow =
+        crate::playbooks::registry::workflow_source(root, variant).map_err(|e| e.to_string())?;
     let source = workflow.path;
     let text = std::fs::read_to_string(&source)
         .map_err(|e| format!("reading {}: {e}", source.display()))?;

@@ -6,9 +6,9 @@ use crucible_contract::decision::{CompiledQuestion, Label, Question, QuestionId}
 
 use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::scope::{Placed, placed, resolve_path};
-use crate::plan::ir::{Decider, EngineOp, Stage, Task, TaskKind, TaskName, When};
+use crate::plan::ir::{Decider, Stage, Task, TaskKind, TaskName, When};
 use crate::plan::starlark::error::CompileError;
-use crate::plan::starlark::state::{CompileState, at_task, each_task_mut, engine};
+use crate::plan::starlark::state::{CompileState, at_task, bare_task, each_task_mut};
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -60,16 +60,16 @@ pub(crate) fn add_field_routes(tasks: &mut Vec<Task>, state: &CompileState) -> R
             ));
         }
         let route = Task {
-            task: TaskKind::Route {
-                questions: BTreeMap::from([(question, CompiledQuestion::Declared(asked))]),
-                decider: Decider::Output {
-                    task: producer.clone(),
-                },
-            },
-            depends_on: vec![producer],
+            depends_on: vec![producer.clone()],
             required: tasks[at].required,
             stage: tasks[at].stage,
-            ..engine(&name.0, EngineOp::Propose, None, Vec::new())
+            ..bare_task(
+                &name.0,
+                TaskKind::Route {
+                    questions: BTreeMap::from([(question, CompiledQuestion::Declared(asked))]),
+                    decider: Decider::Output { task: producer },
+                },
+            )
         };
         tasks.insert(at + 1, route);
     }

@@ -2,8 +2,8 @@ use crate::api::dto::*;
 use crate::api::state::*;
 use crate::model::SortDir;
 use crate::runs::model::TaskName;
-use crate::runs::model::{RunKindFilter, RunQuery, RunRow, RunSort};
-use crate::wire_enum::{parse_opt, parse_or_default};
+use crate::runs::model::{RunQuery, RunRow, RunSort};
+use crate::wire_enum::parse_or_default;
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
@@ -52,7 +52,6 @@ impl From<RunRow> for RunRowDto {
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct RunsQuery {
     status: Option<String>,
-    kind: Option<String>,
     repo: Option<String>,
     dispatch_target: Option<String>,
     sort: Option<String>,
@@ -74,10 +73,8 @@ impl RunsQuery {
             .unwrap_or(RUNS_LIST_DEFAULT)
             .clamp(0, RUNS_LIST_MAX);
         let offset = self.offset.unwrap_or(0).max(0);
-        let kind = parse_opt::<RunKindFilter>(self.kind.as_deref())?;
         Ok(RunQuery {
             status: self.status.filter(|s| !s.is_empty()),
-            kind,
             repo: self.repo.filter(|r| !r.is_empty()),
             dispatch_target: self.dispatch_target.filter(|t| !t.is_empty()),
             sort,

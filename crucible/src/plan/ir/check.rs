@@ -11,8 +11,8 @@ use crate::plan::ir::over::Over;
 use crate::plan::ir::scope::{Scope, check_placement};
 use crate::plan::ir::task::{Block, Task, TaskKind};
 use crate::plan::ir::types::{
-    Decider, Declared, EngineOp, Join, MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING,
-    NEEDS_ANY, RESERVED_INPUTS, RESERVED_OUTPUTS, Stage, TaskName,
+    Decider, Declared, Join, MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, NEEDS_ANY,
+    RESERVED_INPUTS, RESERVED_OUTPUTS, Stage, TaskName,
 };
 
 fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Result<(), PlanError> {
@@ -224,10 +224,7 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
         if t.depends_on.is_empty() {
             return Err(PlanError::JoinSettledWithoutDependencies { task: task() });
         }
-        if matches!(
-            t.task,
-            TaskKind::TopK { .. } | TaskKind::Report { .. } | TaskKind::Engine { .. }
-        ) {
+        if matches!(t.task, TaskKind::TopK { .. } | TaskKind::Report { .. }) {
             return Err(PlanError::SettledJoinOnFixedContext {
                 task: task(),
                 kind: t.task.label(),
@@ -366,10 +363,7 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
     check_route(t, scope)?;
     check_when(t, scope)?;
     if !t.emits.is_empty() {
-        if matches!(
-            t.task,
-            TaskKind::TopK { .. } | TaskKind::Route { .. } | TaskKind::Engine { .. }
-        ) {
+        if matches!(t.task, TaskKind::TopK { .. } | TaskKind::Route { .. }) {
             return Err(PlanError::EmitsOnEngineTask {
                 task: task(),
                 kind: t.task.label(),
@@ -417,21 +411,7 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
     };
     if matches!(t.task, TaskKind::TopK { .. }) {
         for d in &t.depends_on {
-            let fixed_without_score = scope.find(d).is_some_and(|dependency| {
-                matches!(
-                    dependency.task,
-                    TaskKind::Engine {
-                        op: EngineOp::Propose | EngineOp::Apply,
-                        ..
-                    }
-                )
-            });
-            let declared = if fixed_without_score {
-                Declared::Omitted
-            } else {
-                score(d)?
-            };
-            match declared {
+            match score(d)? {
                 Declared::Omitted => {
                     return Err(PlanError::TopKSourceOmitsScore {
                         task: task(),
@@ -440,27 +420,6 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
                 }
                 Declared::Typed(declared) if !declared.is_numeric() => {
                     return Err(not_numeric(d, declared));
-                }
-                _ => {}
-            }
-        }
-    }
-    if let TaskKind::Engine {
-        op: EngineOp::Grade,
-        source,
-        tiebreak,
-    } = &t.task
-    {
-        for source in source.iter().chain(tiebreak) {
-            match score(source)? {
-                Declared::Omitted => {
-                    return Err(PlanError::GradeSourceOmitsScore {
-                        task: task(),
-                        from: source.0.clone(),
-                    });
-                }
-                Declared::Typed(declared) if !declared.is_numeric() => {
-                    return Err(not_numeric(source, declared));
                 }
                 _ => {}
             }
@@ -492,14 +451,7 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
                 session: session.clone(),
             });
         }
-        if !matches!(
-            t.task,
-            TaskKind::Agent { .. }
-                | TaskKind::Engine {
-                    op: EngineOp::Propose,
-                    ..
-                }
-        ) {
+        if !matches!(t.task, TaskKind::Agent { .. }) {
             return Err(PlanError::SessionOnUnsupportedTask { task: task() });
         }
         if t.isolation.is_some() {

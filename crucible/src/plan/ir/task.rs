@@ -14,7 +14,7 @@ use crate::knobs::{Harness, ReasoningEffort};
 use crate::plan::ir::over::Over;
 use crate::plan::ir::predicate::{FieldPredicate, Predicate};
 use crate::plan::ir::types::{
-    Binding, Decider, Declared, Emits, EngineOp, Isolation, Join, ModelAsk, NEEDS_ANY, OutputField,
+    Binding, Decider, Declared, Emits, Isolation, Join, ModelAsk, NEEDS_ANY, OutputField,
     OutputRef, PlanBudget, ReportDestination, Revise, Stage, TaskName,
 };
 use crate::plan::param::ParamValue;
@@ -172,17 +172,6 @@ pub enum TaskKind {
         file_params: BTreeSet<String>,
     },
     Block(Block),
-    /// A capability-owned engine operation.
-    Engine {
-        op: EngineOp,
-        /// Typed input; dependencies still control scheduling.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source: Option<TaskName>,
-        /// Grade only: the evaluate task whose score becomes the reading's secondary
-        /// `tiebreak` scalar (breaks primary-score ties in the keep rule).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tiebreak: Option<TaskName>,
-    },
 }
 
 impl TaskKind {
@@ -197,14 +186,6 @@ impl TaskKind {
             TaskKind::Route { .. } => "route",
             TaskKind::Call { .. } => "call",
             TaskKind::Block(_) => crucible_contract::path::BLOCK_KIND,
-            TaskKind::Engine { op, .. } => match op {
-                EngineOp::Propose => "engine_propose",
-                EngineOp::Apply => "engine_apply",
-                EngineOp::Measure => "engine_measure",
-                EngineOp::Grade => "engine_grade",
-                EngineOp::Decide => "engine_decide",
-                EngineOp::MeasureDiff => "engine_measure_diff",
-            },
         }
     }
 
@@ -221,10 +202,6 @@ impl TaskKind {
             | TaskKind::Route {
                 decider: Decider::Model { .. },
                 ..
-            }
-            | TaskKind::Engine {
-                op: EngineOp::Propose,
-                ..
             } => true,
             TaskKind::Block(block) => block.spends(),
             TaskKind::Command { .. }
@@ -234,15 +211,6 @@ impl TaskKind {
             | TaskKind::Call { .. }
             | TaskKind::Route {
                 decider: Decider::Output { .. } | Decider::Human { .. },
-                ..
-            }
-            | TaskKind::Engine {
-                op:
-                    EngineOp::Apply
-                    | EngineOp::Measure
-                    | EngineOp::Grade
-                    | EngineOp::Decide
-                    | EngineOp::MeasureDiff,
                 ..
             } => false,
         }
@@ -257,10 +225,6 @@ impl TaskKind {
                 decider: Decider::Model { .. },
                 ..
             } => Some(ModelAsk::DecisionRoute),
-            TaskKind::Engine {
-                op: EngineOp::Propose,
-                ..
-            } => Some(ModelAsk::ProposeTurn),
             _ => None,
         }
     }

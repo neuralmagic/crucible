@@ -27,7 +27,7 @@ mod tool_plugins;
 pub mod variant;
 mod world;
 
-use crate::plan::workflow::{WorkflowCfg, WorkflowType};
+use crate::plan::workflow::WorkflowCfg;
 pub use backend::{AgentBackend, UnknownBackend};
 pub use broker::{BrokerCfg, broker_endpoint_from_url, broker_port, resolve_broker_url};
 pub use capability::{CapabilitiesCfg, CredentialContext};
@@ -130,13 +130,6 @@ pub enum ManifestError {
     TaskObjectiveReserved,
     #[error("[workflow] type = \"playbook\" runs once and scores nothing; remove [judge]")]
     PlaybookNeedsNoJudge,
-    #[error(
-        "[workflow].file compiled a {compiled:?} workflow but the manifest declares {declared:?}"
-    )]
-    WorkflowTypeMismatch {
-        declared: WorkflowType,
-        compiled: WorkflowType,
-    },
     #[error(
         "a choices refresh takes no parameters, but {} supplied",
         names.join(", ")
@@ -998,21 +991,13 @@ fn validate_common(c: CommonCfg<'_>) -> Result<()> {
             if judge.objective == "task" {
                 return Err(ManifestError::TaskObjectiveReserved.into());
             }
-            if c.workflow
-                .as_ref()
-                .is_some_and(|w| w.workflow_type == WorkflowType::Playbook)
-            {
+            if c.workflow.is_some() {
                 return Err(ManifestError::PlaybookNeedsNoJudge.into());
             }
         }
         None => {
-            let playbook = c
-                .workflow
-                .as_ref()
-                .is_some_and(|w| w.workflow_type == WorkflowType::Playbook);
             for (present, table) in [
                 (c.search.is_some(), "[search]"),
-                (c.workflow.is_some() && !playbook, "[workflow]"),
                 (c.preflight.is_some(), "[preflight]"),
             ] {
                 if present {
@@ -1289,7 +1274,6 @@ impl Manifest {
             }
             return Ok(());
         }
-        let declared = workflow.workflow_type;
         let file = workflow.file.clone().unwrap_or_default();
         let source = manifest_dir.join(&file);
         let root = crate::plan::starlark::CompileRoot {
@@ -1302,13 +1286,6 @@ impl Manifest {
             crate::plan::starlark::compile_launch_file_in(&source, root, &declared_params)
         }
         .with_context(|| format!("compiling [workflow].file = {file:?}"))?;
-        if compiled.workflow.workflow_type != declared {
-            return Err(ManifestError::WorkflowTypeMismatch {
-                declared,
-                compiled: compiled.workflow.workflow_type,
-            }
-            .into());
-        }
         let mut resolved = compiled.workflow;
         resolved.resolved_from = Some(file);
         resolved.edition = self.edition;
@@ -1329,9 +1306,7 @@ impl Manifest {
     }
 
     pub fn is_playbook(&self) -> bool {
-        self.workflow
-            .as_ref()
-            .is_some_and(|w| w.workflow_type == WorkflowType::Playbook)
+        self.workflow.is_some()
     }
 
     /// The `[judge]` table, for callers that only make sense on a scored run. Task-lane
@@ -1759,10 +1734,9 @@ mod tests {
     }
 
     #[test]
-    fn task_lane_rejects_search_workflow_and_preflight() {
+    fn task_lane_rejects_search_and_preflight() {
         for table in [
             "[search]\nwide = 2\napproaches = [\"a\", \"b\"]",
-            "[workflow]\ntype = \"custom\"\nresult = \"t\"\n[[workflow.task]]\nname = \"t\"\nkind = \"evaluate\"\ncommand = \"true\"",
             "[preflight]\ncommands = [\"true\"]",
         ] {
             let toml = format!(
@@ -1786,19 +1760,12 @@ mod tests {
     }
 
     #[test]
-    fn a_judgeless_manifest_admits_a_playbook_workflow_and_still_refuses_the_others() {
+    fn a_judgeless_manifest_admits_a_playbook_workflow() {
         let playbook = "[workflow]\ntype = \"playbook\"\n[[workflow.task]]\nname = \"t\"\nkind = \"evaluate\"\ncommand = \"true\"";
         let m: Manifest = toml::from_str(&task_manifest(playbook)).expect("parses");
         m.validate()
             .expect("a playbook is the one [workflow] the task lane takes");
         assert!(m.is_task(), "a playbook manifest is still judgeless");
-
-        let custom = "[workflow]\ntype = \"custom\"\nresult = \"t\"\n[[workflow.task]]\nname = \"t\"\nkind = \"evaluate\"\ncommand = \"true\"";
-        let err = toml::from_str::<Manifest>(&task_manifest(custom))
-            .expect("parses")
-            .validate()
-            .expect_err("custom still needs a judge");
-        assert!(err.to_string().contains("requires a [judge]"), "{err:#}");
     }
 
     /// A malformed `env` entry fails the manifest's parse, naming the entry.
@@ -2007,17 +1974,6 @@ mod tests {
         m.resolve_workflow(&dir).expect("idempotent");
         assert_eq!(m.workflow.as_ref().unwrap().tasks.len(), 1);
 
-        // The lane the source compiles must be the lane the manifest admitted.
-        let mismatched = "[workflow]\ntype = \"custom\"\nfile = \"graph.star\"";
-        let err = toml::from_str::<Manifest>(&task_manifest(mismatched))
-            .expect("parses")
-            .resolve_workflow(&dir)
-            .expect_err("custom manifest, playbook source");
-        assert!(
-            err.to_string().contains("but the manifest declares"),
-            "{err:#}"
-        );
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2147,15 +2103,14 @@ workflow(type = "playbook", tasks = [options, work])
     }
 
     #[test]
-    fn a_playbook_refuses_a_task_naming_an_engine_operation() {
+    fn an_engine_task_kind_no_longer_parses() {
         let playbook = "[workflow]\ntype = \"playbook\"\n[[workflow.task]]\nname = \"p\"\nkind = \"engine\"\nop = \"propose\"";
-        let err = toml::from_str::<Manifest>(&task_manifest(playbook))
-            .expect("parses")
-            .validate()
-            .expect_err("propose belongs to the scored loop");
+        let Err(err) = toml::from_str::<Manifest>(&task_manifest(playbook)) else {
+            panic!("the engine kind is gone");
+        };
         assert!(
-            err.to_string().contains("names engine operation"),
-            "{err:#}"
+            err.to_string().contains("unknown variant `engine`"),
+            "{err}"
         );
     }
 
@@ -2856,7 +2811,7 @@ workflow(type = "playbook", tasks = [options, work])
                 "{edition}\n[composite]\nname = \"x\"\n[[component]]\ndomain = \"vllm\"\n\
                  [[component]]\ndomain = \"kernels\"\n[agent]\ngoal = \"g\"\n[judge]\nmeasure_cmd \
                  = \"m\"\ndirection = \"higher\"\n[world]\napply_cmd = \"a\"\nenv = \
-                 [\"KUBECONFIG\"]\n[workflow]\ntype = \"custom\"\nfile = \"graph.star\"\n"
+                 [\"KUBECONFIG\"]\n"
             )
         };
         let m: CompositeManifest = toml::from_str(&text("")).unwrap();
@@ -2873,7 +2828,6 @@ workflow(type = "playbook", tasks = [options, work])
         let m: CompositeManifest = toml::from_str(&text("edition = 2")).unwrap();
         let m = m.checked().expect("an edition-2 composite declares env");
         assert_eq!(m.edition, Edition::Two);
-        assert_eq!(m.workflow.as_ref().unwrap().edition, Edition::Two);
     }
 
     fn launch(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {

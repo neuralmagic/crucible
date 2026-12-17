@@ -68,7 +68,6 @@ pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
             ),
             TaskKind::Report { .. } => "report".to_string(),
             TaskKind::Call { alias, target, .. } => format!("call[{alias} {target}]"),
-            TaskKind::Engine { .. } => t.task.label().to_string(),
             TaskKind::Block(block) => {
                 let members: Vec<&str> = block.members().map(|t| t.name.as_str()).collect();
                 format!("block[{}]", members.join(", "))

@@ -27,19 +27,11 @@ use crate::plan::starlark::targets;
 
 const BUILTIN: &str = "@crucible//";
 
-fn builtin(raw: &str, lane: crate::plan::workflow::WorkflowType) -> Result<FrozenModule> {
+fn builtin(raw: &str) -> Result<FrozenModule> {
     let globals = match raw {
-        targets::MODULE if lane != crate::plan::workflow::WorkflowType::Autoresearch => {
-            starlark::environment::GlobalsBuilder::new()
-                .with(globals::calls)
-                .build()
-        }
-        targets::MODULE => {
-            return Err(CompileError::BuiltinModule {
-                raw: raw.to_owned(),
-                detail: "call() and watch() are not in the autoresearch lane".to_owned(),
-            });
-        }
+        targets::MODULE => starlark::environment::GlobalsBuilder::new()
+            .with(globals::calls)
+            .build(),
         _ => {
             return Err(CompileError::BuiltinModule {
                 raw: raw.to_owned(),
@@ -88,11 +80,9 @@ pub(crate) fn resolve<'a>(
     root: &AstModule,
     state: &'a CompileState,
     root_bytes: usize,
-    lane: crate::plan::workflow::WorkflowType,
 ) -> Result<PackLoader<'a>> {
     let mut resolver = Resolver {
         state,
-        lane,
         modules: HashMap::new(),
         globals: BTreeMap::new(),
         by_path: HashMap::new(),
@@ -110,7 +100,6 @@ pub(crate) fn resolve<'a>(
 
 struct Resolver<'a> {
     state: &'a CompileState,
-    lane: crate::plan::workflow::WorkflowType,
     modules: HashMap<LoadKey, FrozenModule>,
     globals: BTreeMap<Edition, Globals>,
     /// Frozen modules by canonical path, so two spellings of one file are evaluated once.
@@ -143,7 +132,7 @@ impl Resolver<'_> {
             inner: Box::new(error),
         };
         if raw.starts_with(BUILTIN) {
-            let module = builtin(raw, self.lane).map_err(located)?;
+            let module = builtin(raw).map_err(located)?;
             self.modules.insert(key, module);
             return Ok(());
         }
@@ -232,13 +221,13 @@ impl Resolver<'_> {
             .copied()
             .ok_or_else(|| CompileError::EditionRootMissing { root: root.clone() })?;
         if edition == Edition::Three {
-            crate::plan::starlark::migrate::validate_edition_three(&ast, self.lane)?;
+            crate::plan::starlark::migrate::validate_edition_three(&ast)?;
         }
-        let idents = idents::scan(&ast, self.lane, edition);
+        let idents = idents::scan(&ast, edition);
         let globals = self
             .globals
             .entry(edition)
-            .or_insert_with(|| crate::plan::starlark::edition_globals(self.lane, edition));
+            .or_insert_with(|| crate::plan::starlark::edition_globals(edition));
         let loader = PackLoader {
             state: self.state,
             root,

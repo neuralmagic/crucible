@@ -537,12 +537,11 @@ pub enum CompileError {
 
     #[error("{constructor}() accepts one task list, positionally or as tasks = [...], never both")]
     WorkflowTasks { constructor: &'static str },
-    #[error("{constructor}() selects type = {lane:?}; omit the type argument")]
-    FixedWorkflowType {
-        constructor: &'static str,
-        lane: &'static str,
-    },
-    #[error("workflow type must be `autoresearch` or `custom`, got {got:?}")]
+    #[error("{constructor}() selects type = \"playbook\"; omit the type argument")]
+    FixedWorkflowType { constructor: &'static str },
+    #[error(
+        "workflow type {got:?} is gone; every workflow is a playbook, so drop `type` or set it to \"playbook\""
+    )]
     UnknownWorkflowType { got: String },
     #[error("workflow tasks must be a list of task constructor values")]
     TasksNotList,
@@ -564,11 +563,6 @@ pub enum CompileError {
         session: String,
         theirs: String,
     },
-    #[error(
-        "session {name:?} declares agent defaults, but propose() takes its agent config from the \
-         manifest's [agent]"
-    )]
-    ProposeSessionDefaults { name: String },
     #[error("session {name:?} is not declared{}", diag::hint(.suggestion.as_deref()))]
     UndeclaredSession {
         name: String,
@@ -576,11 +570,6 @@ pub enum CompileError {
     },
     #[error("argument \"session\" must be a session() value or a string")]
     SessionWrongType,
-
-    #[error("top_k k must be >= 1")]
-    TopKZero,
-    #[error("top_k direction must be `lower` or `higher`, got {got:?}")]
-    UnknownTopKDirection { got: String },
     #[error("report destination kind must be `slack`, got {got:?}")]
     UnknownReportDestination { got: String },
     #[error(
@@ -589,18 +578,10 @@ pub enum CompileError {
     ReportDestinationNotObject,
     #[error("slack report destination has unknown parameter {parameter:?}")]
     UnknownSlackDestinationParameter { parameter: String },
-    #[error("top_k requires a non-empty depends_on")]
-    TopKWithoutDependencies,
     #[error("stage must be `iteration` or `epilogue`, got {got:?}")]
     UnknownStage { got: String },
     #[error("join must be `all`, `passed`, or `settled`, got {got:?}")]
     UnknownJoin { got: String },
-    #[error(
-        "grade() folds the evidence that passed, so it does not accept join = \"settled\"; use \
-         join = \"passed\", or read the failed evidence from a command or evaluate task that \
-         joins settled"
-    )]
-    SettledJoinOnGrade,
     #[error(
         "join = \"settled\" names the dependencies it reports on, so it needs at least one; \
          give {task:?} a depends_on, or drop the join"

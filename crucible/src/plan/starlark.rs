@@ -41,7 +41,7 @@ use crate::plan::deps;
 use crate::plan::ir::{Task, TaskName};
 use crate::plan::starlark::error::{CompileError, MAX_SOURCE_BYTES, Site, SourceAnchor, Warning};
 use crate::plan::starlark::values::WorkflowValue;
-use crate::plan::workflow::{WorkflowCfg, WorkflowType};
+use crate::plan::workflow::WorkflowCfg;
 
 pub use crate::plan::starlark::params::{dialect, read_params, reject_deep_nesting};
 pub(crate) use crate::plan::starlark::params::{on_compile_stack, parse_error};
@@ -312,8 +312,6 @@ pub fn materialize_compiled(
 
     #[derive(serde::Serialize)]
     struct WorkflowReference<'a> {
-        #[serde(rename = "type")]
-        workflow_type: WorkflowType,
         file: &'a str,
         #[serde(skip_serializing_if = "crate::host_env::DeclaredEnv::is_empty")]
         env: &'a crate::host_env::DeclaredEnv,
@@ -366,7 +364,6 @@ pub fn materialize_compiled(
             "\n# Compiled per run from workflow.star, which declares params.\n",
             toml::to_string(&ManifestWorkflowReference {
                 workflow: WorkflowReference {
-                    workflow_type: compiled.workflow.workflow_type,
                     file: &file,
                     env: &env,
                     servers: &servers,
@@ -759,18 +756,16 @@ fn compile_source_here(
         &dialect(),
     )
     .map_err(parse_error)?;
-    let lane = idents::declared_lane(&ast);
     if root.edition == Edition::Three {
-        migrate::validate_edition_three(&ast, lane)?;
+        migrate::validate_edition_three(&ast)?;
     }
-    let idents = idents::scan(&ast, lane, root.edition);
-    let globals = edition_globals(lane, root.edition);
+    let idents = idents::scan(&ast, root.edition);
+    let globals = edition_globals(root.edition);
     state.context_mut().deps = deps::locate(root.directory)?;
     state
         .context_mut()
         .editions
         .insert(deps::Root::Pack, root.edition);
-    state.context_mut().lane = lane;
     {
         let mut context = state.context_mut();
         context.declared_calls = targets::read(&ast)?;
@@ -806,7 +801,7 @@ fn compile_source_here(
             }
         }
     }
-    let loader = match loader::resolve(&ast, state, source.len(), lane) {
+    let loader = match loader::resolve(&ast, state, source.len()) {
         Ok(loader) => loader,
         Err(error) => return state.conclude(Err(error)),
     };
@@ -944,28 +939,15 @@ fn catching_panics<T>(evaluate: impl FnOnce() -> T) -> Result<T> {
     })
 }
 
-pub fn edition_globals(lane: WorkflowType, edition: Edition) -> Globals {
-    match edition {
-        Edition::One | Edition::Two => lane_globals(lane),
-        Edition::Three => {
-            let mut builder = GlobalsBuilder::standard();
-            globals::register_namespaces(&mut builder, lane, edition);
-            builder.build()
-        }
-    }
-}
-
-/// The globals one lane sees. The scored constructors are not merely refused for a playbook,
-/// they are absent, so `measure` in a playbook is an unknown name rather than a name that
-/// compiles and fails validation later.
-pub fn lane_globals(lane: WorkflowType) -> Globals {
-    let builder = GlobalsBuilder::standard().with(globals::common);
-    let mut builder = match lane {
-        WorkflowType::Playbook => builder.with(globals::routed).with(globals::playbook),
-        WorkflowType::Custom => builder.with(globals::scored).with(globals::routed),
-        WorkflowType::Autoresearch => builder.with(globals::scored),
+pub fn edition_globals(edition: Edition) -> Globals {
+    let mut builder = match edition {
+        Edition::One | Edition::Two => GlobalsBuilder::standard()
+            .with(globals::common)
+            .with(globals::routed)
+            .with(globals::playbook),
+        Edition::Three => GlobalsBuilder::standard(),
     };
-    globals::register_namespaces(&mut builder, lane, Edition::One);
+    globals::register_namespaces(&mut builder, edition);
     builder.build()
 }
 
@@ -976,15 +958,11 @@ mod tests {
     use crate::knobs::ReasoningEffort;
     use crate::plan::ir::over::Over;
     use crate::plan::ir::predicate::Predicate;
-    use crate::plan::ir::{
-        Decider, Emits, EngineOp, Isolation, Join, OutputField, Revise, Stage, TaskKind,
-    };
+    use crate::plan::ir::{Decider, Emits, Isolation, Join, OutputField, Revise, Stage, TaskKind};
     use crate::plan::param::ParamValue;
     use crate::plan::starlark::authored::parse_join;
     use crate::plan::starlark::error::{MAX_PROMPT_BYTES, MAX_SCHEMA_BYTES};
-    use crate::plan::starlark::state::{
-        MAX_ERRORS, PathRejection, SCORED_FUNCTIONS, safe_relative_path,
-    };
+    use crate::plan::starlark::state::{MAX_ERRORS, PathRejection, safe_relative_path};
     use crate::plan::starlark::*;
     use crucible_contract::decision::{Label, OptionSource, QuestionId, QuestionKind};
     use crucible_contract::emits::{DeclaredFile, FieldType, JsonSchema};
@@ -1060,54 +1038,6 @@ workflow(reviews + [
     }
 
     #[test]
-    fn compiles_explicit_autoresearch_custom_and_default_workflows() {
-        let pack = temp_pack("types");
-        let explicit = r#"
-candidate = propose(name = "invent", session = "solver")
-review = command(name = "review", run = "./review.sh", depends_on = [candidate])
-live = apply(name = "deploy", depends_on = [review])
-score = measure(name = "benchmark", depends_on = [live])
-choice = decide(name = "choose", measurement = score)
-workflow(
-    type = "autoresearch",
-    tasks = [candidate, review, live, score, choice],
-    result = choice,
-)
-"#;
-        let compiled = compile_source(explicit, &pack.join("explicit.star"), &pack).unwrap();
-        assert_eq!(compiled.workflow.workflow_type, WorkflowType::Autoresearch);
-        assert_eq!(compiled.workflow.result, Some("choose".into()));
-        assert_eq!(compiled.workflow.tasks[0].name.0, "invent");
-        assert_eq!(
-            compiled.workflow.tasks[0].session.as_deref(),
-            Some("solver")
-        );
-
-        let custom = r#"
-publish = command(name = "publish", run = "./publish.sh")
-workflow(type = "custom", tasks = [publish], result = publish)
-"#;
-        let compiled = compile_source(custom, &pack.join("custom.star"), &pack).unwrap();
-        assert_eq!(compiled.workflow.workflow_type, WorkflowType::Custom);
-        assert_eq!(compiled.workflow.tasks.len(), 1);
-
-        let default = r#"
-review = command(name = "review", run = "./review.sh")
-default_autoresearch([review])
-"#;
-        let compiled = compile_source(default, &pack.join("default.star"), &pack).unwrap();
-        let names: Vec<&str> = compiled
-            .workflow
-            .tasks
-            .iter()
-            .map(|task| task.name.0.as_str())
-            .collect();
-        assert_eq!(names, ["propose", "review", "apply", "measure", "decide"]);
-        assert_eq!(compiled.workflow.result, Some("decide".into()));
-        let _ = std::fs::remove_dir_all(&pack);
-    }
-
-    #[test]
     fn stage_epilogue_authors_a_run_scoped_task() {
         let pack = temp_pack("epilogue");
         let source = r#"
@@ -1118,7 +1048,7 @@ racecheck = command(
     stage = "epilogue",
     required = False,
 )
-default_autoresearch([review, racecheck])
+workflow([review, racecheck])
 "#;
         let compiled = compile_source(source, &pack.join("epilogue.star"), &pack).unwrap();
         let racecheck = compiled
@@ -1128,25 +1058,11 @@ default_autoresearch([review, racecheck])
             .find(|task| task.name.0 == "racecheck")
             .unwrap();
         assert_eq!(racecheck.stage, Stage::Epilogue);
-        assert!(
-            racecheck.depends_on.is_empty(),
-            "epilogue tasks get no implicit propose dependency"
-        );
-        let apply = compiled
-            .workflow
-            .tasks
-            .iter()
-            .find(|task| task.name.0 == "apply")
-            .unwrap();
-        assert_eq!(
-            apply.depends_on,
-            ["review".into()],
-            "apply waits on the iteration sink only"
-        );
+        assert!(racecheck.depends_on.is_empty());
 
         let bad = r#"
 racecheck = command(name = "racecheck", run = "./racecheck.sh", stage = "finale")
-default_autoresearch([racecheck])
+workflow([racecheck])
 "#;
         let error =
             crate::errors::report(&compile_source(bad, &pack.join("bad.star"), &pack).unwrap_err());
@@ -1240,116 +1156,6 @@ workflow(type = "playbook", tasks = [work, publish])
         );
         assert!(error.contains("severity_field"), "{error}");
         let _ = std::fs::remove_dir_all(pack);
-    }
-
-    #[test]
-    fn an_advisory_sink_cannot_gate_the_synthesized_apply() {
-        let pack = temp_pack("advisory-sink");
-        let rejected = r#"
-review = command(name = "review", run = "./review.sh", required = False)
-default_autoresearch([review])
-"#;
-        let error = crate::errors::report(
-            &compile_source(rejected, &pack.join("rejected.star"), &pack).unwrap_err(),
-        );
-        assert!(error.contains("\"apply\""), "{error}");
-        assert!(error.contains("\"review\""), "{error}");
-
-        let gated = r#"
-review = command(name = "review", run = "./review.sh", required = False)
-gate = command(name = "gate", run = "./gate.sh", depends_on = [review], join = "passed")
-default_autoresearch([review, gate])
-"#;
-        let compiled = compile_source(gated, &pack.join("gated.star"), &pack).unwrap();
-        let apply = compiled
-            .workflow
-            .tasks
-            .iter()
-            .find(|task| task.name.0 == "apply")
-            .unwrap();
-        assert_eq!(apply.depends_on, ["gate".into()]);
-        let _ = std::fs::remove_dir_all(&pack);
-    }
-
-    #[test]
-    fn compiles_parallel_measurement_rungs_and_grade() {
-        let pack = temp_pack("measurement");
-        let source = r#"
-candidate = propose(name = "invent")
-live = apply(name = "deploy", depends_on = [candidate])
-correctness = evaluate(
-    name = "correctness",
-    run = "./correctness.sh",
-    depends_on = [live],
-    threshold = 1,
-    direction = "higher",
-    isolated = True,
-)
-latency = evaluate(
-    name = "latency",
-    run = "./latency.sh",
-    depends_on = [correctness],
-    threshold = 12.5,
-    direction = "lower",
-    isolated = True,
-)
-racecheck = evaluate(
-    name = "racecheck",
-    run = "./racecheck.sh",
-    depends_on = [correctness],
-    required = False,
-    isolated = True,
-)
-measurement = grade(
-    name = "final-grade",
-    evidence = [correctness, latency, racecheck],
-    score = latency,
-    tiebreak = racecheck,
-)
-choice = decide(name = "choose", measurement = measurement)
-workflow(
-    type = "autoresearch",
-    tasks = [candidate, live, correctness, latency, racecheck, measurement, choice],
-    result = choice,
-)
-"#;
-        let compiled = compile_source(source, &pack.join("workflow.star"), &pack).unwrap();
-        assert_eq!(
-            compiled.workflow.tasks[3].depends_on,
-            vec!["correctness".into()]
-        );
-        assert_eq!(
-            compiled.workflow.tasks[4].depends_on,
-            vec!["correctness".into()]
-        );
-        let grade = &compiled.workflow.tasks[5];
-        assert_eq!(grade.join, Join::Passed);
-        assert_eq!(grade.depends_on.len(), 3);
-        assert!(matches!(
-            grade.task,
-            TaskKind::Engine {
-                op: EngineOp::Grade,
-                source: Some(ref source),
-                tiebreak: Some(ref tiebreak),
-            } if source == &TaskName("latency".to_string())
-                && tiebreak == &TaskName("racecheck".to_string())
-        ));
-        let _ = std::fs::remove_dir_all(&pack);
-    }
-
-    #[test]
-    fn grade_join_is_authorable_with_passed_as_the_default() {
-        let pack = temp_pack("grade-join");
-        let source = r#"
-score = evaluate(name = "score", run = "./score.sh")
-strict = grade(name = "strict", evidence = [score], score = score, join = "all")
-lossy = grade(name = "lossy", evidence = [score], score = score)
-workflow(type = "custom", tasks = [score, strict, lossy], result = strict)
-"#;
-        let compiled = compile_source(source, &pack.join("workflow.star"), &pack).unwrap();
-        assert_eq!(compiled.workflow.tasks[1].join, Join::All);
-        assert_eq!(compiled.workflow.tasks[2].join, Join::Passed);
-        let _ = std::fs::remove_dir_all(&pack);
     }
 
     #[test]
@@ -1689,18 +1495,6 @@ workflow(type = "playbook", tasks = [classify, gate, fix, punt, page, wrap], res
     }
 
     #[test]
-    fn optional_is_not_callable_in_an_autoresearch_workflow() {
-        let names: BTreeSet<String> = lane_globals(WorkflowType::Autoresearch)
-            .names()
-            .map(|name| name.as_str().to_owned())
-            .collect();
-        assert!(!names.contains("optional"));
-        for lane in [WorkflowType::Playbook, WorkflowType::Custom] {
-            assert!(dsl_functions(lane).contains(&"optional"), "{lane:?}");
-        }
-    }
-
-    #[test]
     fn a_compiled_route_survives_the_generated_toml() {
         let pack = temp_pack("routed-toml");
         let compiled = compile_source(ROUTED, &pack.join("workflow.star"), &pack).unwrap();
@@ -2017,22 +1811,6 @@ workflow(type = "playbook", tasks = [scan, gate, lint, unit, launch])
     }
 
     #[test]
-    fn autoresearch_has_no_route_constructors_and_is_never_offered_one() {
-        let source = "g = route(name = \"g\", source = None, questions = {})\nworkflow([g])\n";
-        let err = routed_error("routed-autoresearch", source);
-        assert!(
-            err.contains("unknown workflow DSL function \"route\""),
-            "{err}"
-        );
-        let typo = "g = rout(name = \"g\")\nworkflow([g])\n";
-        let err = routed_error("routed-autoresearch-typo", typo);
-        assert!(!err.contains("did you mean \"route\""), "{err}");
-        let playbook_typo = format!("{}\n", ROUTED.replace("gate = route(", "gate = rout("));
-        let err = routed_error("routed-playbook-typo", &playbook_typo);
-        assert!(err.contains("did you mean \"route\"?"), "{err}");
-    }
-
-    #[test]
     fn otherwise_expands_to_the_unlisted_labels() {
         let pack = temp_pack("otherwise");
         let source = ROUTED.replace(
@@ -2198,14 +1976,6 @@ workflow(type = "playbook", tasks = [scan, gate, lint, unit, launch])
     }
 
     #[test]
-    fn a_custom_workflow_has_the_route_constructors() {
-        let pack = temp_pack("routed-custom");
-        let source = ROUTED.replace("type = \"playbook\"", "type = \"custom\"");
-        compile_source(&source, &pack.join("workflow.star"), &pack).unwrap();
-        let _ = std::fs::remove_dir_all(&pack);
-    }
-
-    #[test]
     fn unknown_kwarg_function_and_variable_errors_carry_location_and_suggestion() {
         let pack = temp_pack("diagnostics");
         let kwarg = "a = agent(name = \"a\", prompt = \"p\", depend_on = [])\nworkflow([a])\n";
@@ -2249,7 +2019,7 @@ workflow(type = "playbook", tasks = [scan, gate, lint, unit, launch])
         let source = r#"
 keep = command(name = "keep", run = "true")
 racecheck = evaluate(name = "racecheck", run = "true")
-workflow(type = "custom", tasks = [keep], result = keep)
+workflow(type = "playbook", tasks = [keep], result = keep)
 "#;
         let err = crate::errors::report(
             &compile_source(source, &pack.join("workflow.star"), &pack).unwrap_err(),
@@ -2268,7 +2038,7 @@ workflow(type = "custom", tasks = [keep], result = keep)
 solver = session(name = "solver", model = "claude-opus-4-6", effort = "high")
 a = agent(name = "a", prompt = "p", session = solver)
 b = agent(name = "b", prompt = "p", model = "claude-opus-4-6", session = "solver", depends_on = [a])
-workflow(type = "custom", tasks = [a, b], result = b)
+workflow(type = "playbook", tasks = [a, b], result = b)
 "#;
         let compiled = compile_source(source, &pack.join("workflow.star"), &pack).unwrap();
         for task in &compiled.workflow.tasks {
@@ -2283,7 +2053,7 @@ workflow(type = "custom", tasks = [a, b], result = b)
         let conflict = r#"
 solver = session(name = "solver", model = "claude-opus-4-6")
 a = agent(name = "a", prompt = "p", model = "claude-sonnet-5", session = solver)
-workflow(type = "custom", tasks = [a], result = a)
+workflow(type = "playbook", tasks = [a], result = a)
 "#;
         let err = crate::errors::report(
             &compile_source(conflict, &pack.join("workflow.star"), &pack).unwrap_err(),
@@ -2312,7 +2082,7 @@ workflow(type = "custom", tasks = [a], result = a)
 solver = session(name = "solver")
 a = agent(name = "a", prompt = "p", session = solver)
 b = agent(name = "b", prompt = "p", session = "sovler", depends_on = [a])
-workflow(type = "custom", tasks = [a, b], result = b)
+workflow(type = "playbook", tasks = [a, b], result = b)
 "#;
         let err = crate::errors::report(
             &compile_source(typo, &pack.join("workflow.star"), &pack).unwrap_err(),
@@ -2324,7 +2094,7 @@ workflow(type = "custom", tasks = [a, b], result = b)
         let bare = r#"
 a = agent(name = "a", prompt = "p", session = "solver")
 b = agent(name = "b", prompt = "p", session = "sovler", depends_on = [a])
-workflow(type = "custom", tasks = [a, b], result = b)
+workflow(type = "playbook", tasks = [a, b], result = b)
 "#;
         let compiled = compile_source(bare, &pack.join("workflow.star"), &pack).unwrap();
         assert_eq!(
@@ -2336,7 +2106,7 @@ workflow(type = "custom", tasks = [a, b], result = b)
 a = agent(name = "a", prompt = "p", session = "solver")
 solver = session(name = "solver")
 b = agent(name = "b", prompt = "p", session = solver, depends_on = [a])
-workflow(type = "custom", tasks = [a, b], result = b)
+workflow(type = "playbook", tasks = [a, b], result = b)
 "#;
         let err = crate::errors::report(
             &compile_source(late, &pack.join("workflow.star"), &pack).unwrap_err(),
@@ -2347,40 +2117,18 @@ workflow(type = "custom", tasks = [a, b], result = b)
     }
 
     #[test]
-    fn unbound_sessions_and_propose_session_defaults_are_rejected() {
+    fn unbound_sessions_are_rejected() {
         let pack = temp_pack("session-rules");
         let unbound = r#"
 solver = session(name = "solver")
 a = agent(name = "a", prompt = "p")
-workflow(type = "custom", tasks = [a], result = a)
+workflow(type = "playbook", tasks = [a], result = a)
 "#;
         let err = crate::errors::report(
             &compile_source(unbound, &pack.join("workflow.star"), &pack).unwrap_err(),
         );
         assert!(err.contains("never bound to a task"), "{err}");
         assert!(err.contains("\"solver\""), "{err}");
-
-        let propose_defaults = r#"
-solver = session(name = "solver", model = "claude-opus-4-6")
-c = propose(name = "c", session = solver)
-workflow(type = "custom", tasks = [c], result = c)
-"#;
-        let err = crate::errors::report(
-            &compile_source(propose_defaults, &pack.join("workflow.star"), &pack).unwrap_err(),
-        );
-        assert!(err.contains("manifest's [agent]"), "{err}");
-
-        // A default-free session binds to propose exactly as a string does.
-        let plain = r#"
-solver = session(name = "solver")
-c = propose(name = "c", session = solver)
-workflow(type = "custom", tasks = [c], result = c)
-"#;
-        let compiled = compile_source(plain, &pack.join("workflow.star"), &pack).unwrap();
-        assert_eq!(
-            compiled.workflow.tasks[0].session.as_deref(),
-            Some("solver")
-        );
 
         let bad_name = "s = session(name = \"has space\")\nworkflow([])\n";
         let err = crate::errors::report(
@@ -2391,11 +2139,11 @@ workflow(type = "custom", tasks = [c], result = c)
     }
 
     #[test]
-    fn emits_parses_on_dsl_tasks_and_is_unknown_on_engine_constructors() {
+    fn emits_parses_on_dsl_tasks() {
         let pack = temp_pack("emits");
         let source = r#"
 e = evaluate(name = "e", run = "true", emits = ["score", "pass"])
-workflow(type = "custom", tasks = [e], result = e)
+workflow(type = "playbook", tasks = [e], result = e)
 "#;
         let compiled = compile_source(source, &pack.join("workflow.star"), &pack).unwrap();
         assert_eq!(compiled.workflow.tasks[0].emits.names(), ["score", "pass"]);
@@ -2403,15 +2151,6 @@ workflow(type = "custom", tasks = [e], result = e)
             compiled.workflow.tasks[0].emits.field("score"),
             crate::plan::ir::Declared::Untyped
         );
-
-        for source in [
-            "c = propose(name = \"c\", emits = [\"score\"])\nworkflow([c])\n",
-            "m = command(name = \"m\", run = \"true\")\np = top_k(name = \"p\", k = 1, direction = \"lower\", depends_on = [m], emits = [\"kept\"])\nworkflow([m, p])\n",
-        ] {
-            let err = compile_source(source, &pack.join("workflow.star"), &pack).unwrap_err();
-            let err = crate::errors::report(&err);
-            assert!(err.contains("unknown argument \"emits\""), "{err}");
-        }
         let _ = std::fs::remove_dir_all(&pack);
     }
 
@@ -3020,9 +2759,8 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
 
     #[test]
     fn a_score_schema_whose_enum_names_a_non_number_is_refused() {
-        let source = "m = command(name = \"m\", run = \"true\", emits = {\"score\": schema_file(\"schemas/score.json\")})\n\
-                      p = top_k(name = \"p\", k = 1, direction = \"lower\", depends_on = [m])\n\
-                      workflow(type = \"custom\", tasks = [m, p], result = p)\n";
+        let source = "m = evaluate(name = \"m\", run = \"true\", threshold = at_least(1), emits = {\"score\": schema_file(\"schemas/score.json\")})\n\
+                      workflow(type = \"playbook\", tasks = [m], result = m)\n";
         compile_with_schemas(
             "score-enum-ok",
             &[("score", r#"{"type": "number", "enum": [1, 2.5]}"#)],
@@ -3037,30 +2775,8 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
         .unwrap_err();
         assert!(
             err.contains(
-                "task \"p\" reads a numeric `score` from \"m\", which declares it schema (number)"
+                "task \"m\" reads a numeric `score` from \"m\", which declares it schema (number)"
             ),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn a_top_k_over_a_typed_score_needs_a_number() {
-        let source = |ty: &str| {
-            format!(
-                "m = command(name = \"m\", run = \"true\", emits = {{\"score\": {ty}}})\n\
-                 p = top_k(name = \"p\", k = 1, direction = \"lower\", depends_on = [m])\n\
-                 workflow(type = \"custom\", tasks = [m, p], result = p)\n"
-            )
-        };
-        for ok in ["\"number\"", "\"integer\""] {
-            let pack = temp_pack("typed-topk-ok");
-            compile_source(&source(ok), &pack.join("workflow.star"), &pack)
-                .unwrap_or_else(|error| panic!("{ok}: {}", crate::errors::report(&error)));
-            let _ = std::fs::remove_dir_all(&pack);
-        }
-        let err = typed_error("typed-topk-bad", &source("\"string\""));
-        assert!(
-            err.contains("task \"p\" reads a numeric `score` from \"m\", which declares it string"),
             "{err}"
         );
     }
@@ -3134,11 +2850,11 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "route",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nd = agent(name = \"d\", prompt = \"p\", depends_on = [u], over = u.items, max_fanout = 4, emits_files = {\"r.json\": schema_file(\"r.schema.json\")})\ng = route(name = \"g\", min_confidence = 0.5, files = [\"r.json\"], over = u.items, max_fanout = 4, keyed = [u.facts], depends_on = [u, d], questions = {\"q\": noul(ask = \"q?\")}{extra})\nworkflow(type = \"custom\", tasks = [u, d, g], result = g)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nd = agent(name = \"d\", prompt = \"p\", depends_on = [u], over = u.items, max_fanout = 4, emits_files = {\"r.json\": schema_file(\"r.schema.json\")})\ng = route(name = \"g\", min_confidence = 0.5, files = [\"r.json\"], over = u.items, max_fanout = 4, keyed = [u.facts], depends_on = [u, d], questions = {\"q\": noul(ask = \"q?\")}{extra})\nworkflow(type = \"playbook\", tasks = [u, d, g], result = g)\n",
             ),
             (
                 "agent",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = agent(name = \"a\", prompt = \"p\", harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = agent(name = \"a\", prompt = \"p\", harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1{extra})\nworkflow(type = \"playbook\", tasks = [u, a], result = a)\n",
             ),
             (
                 "agent",
@@ -3146,15 +2862,15 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "command",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nc = command(name = \"c\", run = \"true\", image = \"alpine:3.21\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, c], result = c)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nc = command(name = \"c\", run = \"true\", image = \"alpine:3.21\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"playbook\", tasks = [u, c], result = c)\n",
             ),
             (
                 "evaluate",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\ne = evaluate(name = \"e\", run = \"true\", image = \"alpine:3.21\", threshold = 1, direction = \"higher\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = False, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, e], result = e)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\ne = evaluate(name = \"e\", run = \"true\", image = \"alpine:3.21\", threshold = 1, direction = \"higher\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = False, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"playbook\", tasks = [u, e], result = e)\n",
             ),
             (
                 "skill",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = skill(name = \"a\", skill = \"skills/demo\", args = {\"k\": 1}, harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = skill(name = \"a\", skill = \"skills/demo\", args = {\"k\": 1}, harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1{extra})\nworkflow(type = \"playbook\", tasks = [u, a], result = a)\n",
             ),
             (
                 "skill",
@@ -3170,67 +2886,43 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "agent",
-                "g = route(name = \"g\", source = None, min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\na = agent(name = \"a\", prompt = \"p\", depends_on = [g], required = False, when = g.q, answers = \"yes\", otherwise = False{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [a], join = \"settled\")\nworkflow(type = \"custom\", tasks = [g, a, w], result = w)\n",
+                "g = route(name = \"g\", source = None, min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\na = agent(name = \"a\", prompt = \"p\", depends_on = [g], required = False, when = g.q, answers = \"yes\", otherwise = False{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [a], join = \"settled\")\nworkflow(type = \"playbook\", tasks = [g, a, w], result = w)\n",
             ),
             (
                 "skill",
-                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\na = skill(name = \"a\", skill = \"skills/demo\", depends_on = [g], when = g.q, answers = \"yes\", otherwise = False{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [a], join = \"settled\")\nworkflow(type = \"custom\", tasks = [g, a, w], result = w)\n",
+                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\na = skill(name = \"a\", skill = \"skills/demo\", depends_on = [g], when = g.q, answers = \"yes\", otherwise = False{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [a], join = \"settled\")\nworkflow(type = \"playbook\", tasks = [g, a, w], result = w)\n",
             ),
             (
                 "command",
-                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\nc = command(name = \"c\", run = \"true\", depends_on = [g], when = g.q, answers = \"yes\", otherwise = False{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [c], join = \"settled\")\nworkflow(type = \"custom\", tasks = [g, c, w], result = w)\n",
+                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\nc = command(name = \"c\", run = \"true\", depends_on = [g], when = g.q, answers = \"yes\", otherwise = False{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [c], join = \"settled\")\nworkflow(type = \"playbook\", tasks = [g, c, w], result = w)\n",
             ),
             (
                 "evaluate",
-                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\ne = evaluate(name = \"e\", run = \"true\", depends_on = [g], when = g.q, answers = \"yes\", otherwise = False{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [e], join = \"settled\")\nworkflow(type = \"custom\", tasks = [g, e, w], result = w)\n",
+                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\ne = evaluate(name = \"e\", run = \"true\", depends_on = [g], when = g.q, answers = \"yes\", otherwise = False{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [e], join = \"settled\")\nworkflow(type = \"playbook\", tasks = [g, e, w], result = w)\n",
             ),
             (
                 "route",
-                "u = command(name = \"u\", run = \"true\", emits = [\"q\", \"r\"])\ng = route(name = \"g\", source = u, min_confidence = None, depends_on = [u], required = True, join = \"all\", stage = \"iteration\", questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\nh = route(name = \"h\", source = u, depends_on = [u, g], when = g.q, answers = \"yes\", otherwise = False, questions = {\"r\": noul(ask = \"r?\")}{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [h], join = \"settled\")\nworkflow(type = \"custom\", tasks = [u, g, h, w], result = w)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"q\", \"r\"])\ng = route(name = \"g\", source = u, min_confidence = None, depends_on = [u], required = True, join = \"all\", stage = \"iteration\", questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])})\nh = route(name = \"h\", source = u, depends_on = [u, g], when = g.q, answers = \"yes\", otherwise = False, questions = {\"r\": noul(ask = \"r?\")}{extra})\nw = command(name = \"w\", run = \"true\", depends_on = [h], join = \"settled\")\nworkflow(type = \"playbook\", tasks = [u, g, h, w], result = w)\n",
             ),
             (
                 "noul",
-                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = \"no\"{extra})})\nworkflow(type = \"custom\", tasks = [g], result = g)\n",
+                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": noul(ask = \"q?\", drop = \"no\"{extra})})\nworkflow(type = \"playbook\", tasks = [g], result = g)\n",
             ),
             (
                 "choice",
-                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": choice(ask = \"q?\", options = [\"a\", \"b\"], drop = [\"b\"]{extra})})\nworkflow(type = \"custom\", tasks = [g], result = g)\n",
+                "g = route(name = \"g\", min_confidence = 0.5, questions = {\"q\": choice(ask = \"q?\", options = [\"a\", \"b\"], drop = [\"b\"]{extra})})\nworkflow(type = \"playbook\", tasks = [g], result = g)\n",
             ),
             (
                 "choice",
-                "g = route(name = \"g\", human = True, questions = {\"q\": choice(ask = \"q?\", options = [\"a\", \"b\"], multiple = True, drop = [\"a\", \"b\", \"uncertain\"]{extra})})\nworkflow(type = \"custom\", tasks = [g], result = g)\n",
+                "g = route(name = \"g\", human = True, questions = {\"q\": choice(ask = \"q?\", options = [\"a\", \"b\"], multiple = True, drop = [\"a\", \"b\", \"uncertain\"]{extra})})\nworkflow(type = \"playbook\", tasks = [g], result = g)\n",
             ),
             (
                 "pick",
-                "u = command(name = \"u\", run = \"true\", emits = {\"nodes\": \"list\"})\ng = route(name = \"g\", human = True, depends_on = [u], questions = {\"q\": pick(ask = \"q?\", source = u.nodes, multiple = True{extra})})\nworkflow(type = \"custom\", tasks = [u, g], result = g)\n",
-            ),
-            (
-                "top_k",
-                "m = command(name = \"m\", run = \"true\")\np = top_k(name = \"p\", k = 1, direction = \"lower\", depends_on = [m], required = True{extra})\nworkflow(type = \"custom\", tasks = [m, p], result = p)\n",
-            ),
-            (
-                "propose",
-                "c = propose(name = \"c\", session = \"solver\", depends_on = []{extra})\nworkflow(type = \"custom\", tasks = [c], result = c)\n",
-            ),
-            (
-                "apply",
-                "a = apply(name = \"a\", depends_on = []{extra})\nworkflow(type = \"custom\", tasks = [a], result = a)\n",
-            ),
-            (
-                "measure",
-                "m = measure(name = \"m\", depends_on = []{extra})\nworkflow(type = \"custom\", tasks = [m], result = m)\n",
-            ),
-            (
-                "grade",
-                "s = evaluate(name = \"s\", run = \"true\")\nt = evaluate(name = \"t\", run = \"true\")\ng = grade(name = \"g\", score = s, tiebreak = t, evidence = [s, t], join = \"passed\"{extra})\nworkflow(type = \"custom\", tasks = [s, t, g], result = g)\n",
-            ),
-            (
-                "decide",
-                "s = evaluate(name = \"s\", run = \"true\")\ng = grade(name = \"g\", score = s, evidence = [s])\nd = decide(name = \"d\", measurement = g, depends_on = [g]{extra})\nworkflow(type = \"custom\", tasks = [s, g, d], result = d)\n",
+                "u = command(name = \"u\", run = \"true\", emits = {\"nodes\": \"list\"})\ng = route(name = \"g\", human = True, depends_on = [u], questions = {\"q\": pick(ask = \"q?\", source = u.nodes, multiple = True{extra})})\nworkflow(type = \"playbook\", tasks = [u, g], result = g)\n",
             ),
             (
                 "session",
-                "s = session(name = \"s\", harness = \"claude\", model = \"m\", effort = \"high\"{extra})\na = agent(name = \"a\", prompt = \"p\", session = s)\nworkflow(type = \"custom\", tasks = [a], result = a)\n",
+                "s = session(name = \"s\", harness = \"claude\", model = \"m\", effort = \"high\"{extra})\na = agent(name = \"a\", prompt = \"p\", session = s)\nworkflow(type = \"playbook\", tasks = [a], result = a)\n",
             ),
             (
                 "route",
@@ -3290,7 +2982,7 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "workflow",
-                "c = command(name = \"c\", run = \"true\")\nworkflow(type = \"custom\", tasks = [c], result = c{extra})\n",
+                "c = command(name = \"c\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [c], result = c{extra})\n",
             ),
             (
                 "workflow",
@@ -3375,22 +3067,6 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             "an unset sandbox leaves the serialized plan unchanged: {unnamed}"
         );
         let _ = std::fs::remove_dir_all(&pack);
-    }
-
-    #[test]
-    fn counter_smoke_workflow_matches_its_materialized_manifest() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let pack = root.join("examples/counter");
-        let compiled = compile_file(&pack.join("workflow.star"), &pack).unwrap();
-        let manifest = crate::manifest::Manifest::load(&pack.join("crucible.toml")).unwrap();
-        assert_eq!(
-            serde_json::to_value(&compiled.workflow).unwrap(),
-            serde_json::to_value(&manifest.workflow).unwrap()
-        );
-        assert_eq!(
-            compiled.workflow.tasks[0].session.as_deref(),
-            Some("solver")
-        );
     }
 
     fn task_names(compiled: &CompiledWorkflow) -> Vec<&str> {
@@ -3769,10 +3445,6 @@ workflow(type = "playbook", tasks = [discover, audit])
         )]);
         let compiled = compile_file_with(&pack.join("workflow.star"), &pack, &supplied)
             .unwrap_or_else(|error| panic!("{}", crate::errors::report(&error)));
-        assert_eq!(
-            compiled.workflow.workflow_type,
-            crate::plan::workflow::WorkflowType::Playbook
-        );
         let analyze = compiled
             .workflow
             .tasks
@@ -4060,14 +3732,6 @@ workflow(type = "playbook", tasks = [look, fix, note], history_record = fix)
                 "\"history\" must be an integer",
             ),
             (
-                "a = agent(name = \"a\", prompt = \"p\", history = 2)\nworkflow(type = \"custom\", tasks = [a], result = a)\n",
-                "only a playbook launched in a series receives",
-            ),
-            (
-                "a = command(name = \"a\", run = \"true\")\nworkflow(type = \"custom\", tasks = [a], result = a, history_record = a)\n",
-                "only a playbook records history",
-            ),
-            (
                 "a = command(name = \"a\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [a], history_record = \"b\")\n",
                 "history record \"b\" names an unknown task",
             ),
@@ -4093,7 +3757,7 @@ workflow(type = "playbook", tasks = [look, fix, note], history_record = fix)
             assert!(error.contains(expected), "{source}: {error}");
         }
         let reserved = crate::errors::report(
-            &compile_source(cases[8].0, &pack.join("workflow.star"), &pack).unwrap_err(),
+            &compile_source(cases[6].0, &pack.join("workflow.star"), &pack).unwrap_err(),
         );
         assert!(
             reserved.contains("depends on \"history\""),
@@ -4153,17 +3817,6 @@ workflow(type = "playbook", tasks = [build, check, fix, review, note])
             );
             assert!(error.contains(expected), "{value}: {error}");
         }
-        let _ = std::fs::remove_dir_all(&pack);
-    }
-
-    #[test]
-    fn a_scored_workflow_refuses_a_revise_loop() {
-        let pack = temp_pack("revise-lane");
-        let source = "author = agent(name = \"author\", prompt = \"p\")\nrepro = agent(name = \"repro\", prompt = \"p\", depends_on = [author], revise = author, max_rounds = 2)\nworkflow(type = \"custom\", tasks = [author, repro], result = repro)\n";
-        let error = crate::errors::report(
-            &compile_source(source, &pack.join("workflow.star"), &pack).unwrap_err(),
-        );
-        assert!(error.contains("which only a playbook runs"), "{error}");
         let _ = std::fs::remove_dir_all(&pack);
     }
 
@@ -4882,17 +4535,8 @@ backend = "command"
 agent_cmd = "true"
 goal = "g"
 
-[judge]
-measure_cmd = "./m"
-direction = "higher"
-env = ["KUBECONFIG", "EPP_ENDPOINT?"]
-
-[world]
-apply_cmd = "./a"
-env = ["REGISTRY_AUTH_FILE", "KUBE_NAMESPACE?"]
-
 [workflow]
-type = "custom"
+type = "playbook"
 file = "workflow.star"
 env = ["GH_TOKEN", "GPUS?"]
 "#;
@@ -4905,9 +4549,9 @@ env = ["GH_TOKEN", "GPUS?"]
     /// manifest key the graph cannot state, so materializing keeps it, as it keeps the edition
     /// and the other tables' lists. Losing it would hand the workflow's commands the base alone.
     #[test]
-    fn materializing_keeps_the_edition_and_every_declared_env_list() {
-        let constant = "t = command(name = \"t\", run = \"true\")\nworkflow(type = \"custom\", result = \"t\", tasks = [t])\n";
-        let parameterised = "params = {\"g\": {\"type\": \"string\", \"default\": \"hi\"}}\nt = command(name = \"t\", run = \"echo \" + param(\"g\"))\nworkflow(type = \"custom\", result = \"t\", tasks = [t])\n";
+    fn materializing_keeps_the_edition_and_the_declared_env_list() {
+        let constant = "t = command(name = \"t\", run = \"true\")\nworkflow(type = \"playbook\", result = \"t\", tasks = [t])\n";
+        let parameterised = "params = {\"g\": {\"type\": \"string\", \"default\": \"hi\"}}\nt = command(name = \"t\", run = \"echo \" + param(\"g\"))\nworkflow(type = \"playbook\", result = \"t\", tasks = [t])\n";
         for (tag, source, declares_params) in [
             ("materialize-env-constant", constant, false),
             ("materialize-env-params", parameterised, true),
@@ -4930,17 +4574,6 @@ env = ["GH_TOKEN", "GPUS?"]
             let mut m = crate::manifest::Manifest::load(&manifest_path)
                 .unwrap_or_else(|e| panic!("{tag}: {e:#}\n{text}"));
             assert_eq!(m.edition, crate::manifest::edition::Edition::Two, "{tag}");
-            let judge = m.judge.as_ref().unwrap();
-            assert_eq!(
-                declared_env(&judge.env),
-                ["KUBECONFIG", "EPP_ENDPOINT?"],
-                "{tag}"
-            );
-            assert_eq!(
-                declared_env(&m.world.env),
-                ["REGISTRY_AUTH_FILE", "KUBE_NAMESPACE?"],
-                "{tag}"
-            );
             m.resolve_workflow(&pack).unwrap();
             let workflow = m.workflow.as_ref().unwrap();
             assert_eq!(
@@ -5028,7 +4661,6 @@ workflow(type = "playbook", tasks = [a])
         let manifest = std::fs::read_to_string(pack.join("crucible.toml")).unwrap();
         assert!(manifest.contains("# preserved"), "{manifest}");
         assert!(manifest.contains("file = \"workflow.star\""), "{manifest}");
-        assert!(manifest.contains("type = \"playbook\""), "{manifest}");
         assert!(!manifest.contains("[[workflow.task]]"), "{manifest}");
         assert!(!manifest.contains("stale"), "{manifest}");
 
@@ -5835,9 +5467,17 @@ workflow(type = "playbook", tasks = [a])
     }
 
     #[test]
-    fn a_playbook_cannot_see_the_scored_constructors() {
+    fn retired_scored_constructors_and_workflow_types_are_refused() {
         let pack = temp_pack("lane-scope");
-        for scored in SCORED_FUNCTIONS {
+        for scored in [
+            "apply",
+            "decide",
+            "default_autoresearch",
+            "grade",
+            "measure",
+            "propose",
+            "top_k",
+        ] {
             let source = format!(
                 "t = command(name = \"t\", run = \"true\")\nx = {scored}(name = \"s\")\nworkflow(type = \"playbook\", tasks = [t])\n"
             );
@@ -5845,17 +5485,23 @@ workflow(type = "playbook", tasks = [a])
                 &compile_source(&source, &pack.join("workflow.star"), &pack).unwrap_err(),
             );
             assert!(
-                error.contains("unknown workflow DSL function") && error.contains(*scored),
+                error.contains("unknown workflow DSL function") && error.contains(scored),
                 "{scored}: {error}"
             );
         }
+        for retired in ["autoresearch", "custom"] {
+            let source = format!(
+                "t = command(name = \"t\", run = \"true\")\nworkflow(type = \"{retired}\", tasks = [t])\n"
+            );
+            let error = crate::errors::report(
+                &compile_source(&source, &pack.join("workflow.star"), &pack).unwrap_err(),
+            );
+            assert!(
+                error.contains(&format!("workflow type {retired:?} is gone")),
+                "{error}"
+            );
+        }
 
-        // The same source compiles once the lane is one that has the constructor.
-        let scored = "p = propose(name = \"p\")\na = apply(name = \"a\", depends_on = [p])\nm = measure(name = \"m\", depends_on = [a])\nd = decide(name = \"d\", measurement = m)\nworkflow(type = \"autoresearch\", tasks = [p, a, m, d], result = d)\n";
-        compile_source(scored, &pack.join("workflow.star"), &pack)
-            .unwrap_or_else(|error| panic!("{}", crate::errors::report(&error)));
-
-        // A near-miss in a playbook is corrected toward a playbook name, never a scored one.
         let typo = "t = commnd(name = \"t\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [t])\n";
         let error = crate::errors::report(
             &compile_source(typo, &pack.join("workflow.star"), &pack).unwrap_err(),
@@ -5980,7 +5626,7 @@ workflow(reviews + [gate("gate", reviews)])
         };
         assert_eq!(prompt, "Review it.\n");
 
-        let dropped = "load(\"lib.star\", \"reviewer\")\nworkflow([])\n";
+        let dropped = "load(\"lib.star\", \"reviewer\")\nother = command(name = \"other\", run = \"true\")\nworkflow([other])\n";
         let error = crate::errors::report(
             &compile_source(dropped, &pack.join("workflow.star"), &pack).unwrap_err(),
         );
@@ -6050,12 +5696,12 @@ workflow(reviews + [gate("gate", reviews)])
     /// standard plus the DSL, and nothing in it touches a process, a socket, a clock, or a PRNG.
     #[test]
     fn no_process_network_clock_or_randomness_is_reachable() {
-        let globals = lane_globals(WorkflowType::Autoresearch);
+        let globals = edition_globals(crate::manifest::edition::Edition::One);
         let names: BTreeSet<String> = globals
             .names()
             .map(|name| name.as_str().to_owned())
             .collect();
-        for function in dsl_functions(WorkflowType::Autoresearch) {
+        for function in dsl_functions() {
             assert!(names.contains(function), "{function} is not callable");
         }
         for forbidden in [
@@ -6200,22 +5846,6 @@ workflow(type = "playbook", tasks = [seed, turn, helper, sweep, probe, mapped])
                 .unwrap_or_else(|| panic!("{name} is missing"));
             assert_eq!(task.join, Join::Settled, "{name}");
         }
-        let _ = std::fs::remove_dir_all(&pack);
-    }
-
-    /// `grade()` folds the evidence that passed, so a settled join has no meaning there. The
-    /// refusal carries the constructor's own site rather than the plan's.
-    #[test]
-    fn grade_refuses_a_settled_join_at_its_call_site() {
-        let pack = temp_pack("settled-grade");
-        let source = "s = evaluate(name = \"s\", run = \"true\")\n\
-                      g = grade(name = \"g\", score = s, evidence = [s], join = \"settled\")\n\
-                      workflow(type = \"custom\", tasks = [s, g], result = g)\n";
-        let error = compile_source(source, &pack.join("workflow.star"), &pack)
-            .expect_err("grade accepted a settled join");
-        assert!(error.message().contains("join = \"settled\""), "{error:?}");
-        let anchor = error.anchor().expect("a located refusal");
-        assert_eq!(anchor.span.begin_line, 2);
         let _ = std::fs::remove_dir_all(&pack);
     }
 
@@ -6495,23 +6125,14 @@ workflow(type = "playbook", tasks = [classify, gate, ship, hold])
     }
 
     #[test]
-    fn score_is_a_constructor_in_the_custom_lane_and_unknown_to_autoresearch() {
+    fn score_is_a_route_question_constructor() {
         let pack = temp_pack("score-custom");
         let source = SCORED_ROUTE.replace(
             "workflow(type = \"playbook\", tasks = [classify, gate, ship, hold])",
-            "workflow(type = \"custom\", tasks = [classify, gate, ship, hold], result = classify)",
+            "workflow(type = \"playbook\", tasks = [classify, gate, ship, hold], result = classify)",
         );
         compile_source(&source, &pack.join("workflow.star"), &pack).unwrap();
         let _ = std::fs::remove_dir_all(&pack);
-
-        let err = routed_error(
-            "score-autoresearch",
-            "q = score(ask = \"How risky?\", levels = [\"low\", \"high\"])\nworkflow([])\n",
-        );
-        assert!(
-            err.contains("unknown workflow DSL function \"score\""),
-            "{err}"
-        );
     }
 
     const DYNAMIC_ROUTE: &str = r#"prepare = command(name = "prepare", run = "true", emits = {"members": "list", "facts": "object", "packages": "object"})
@@ -7684,7 +7305,7 @@ workflow(type = "playbook", tasks = [scan, gate, fan])
     }
 
     #[test]
-    fn an_epilogue_task_in_a_playbook_warns_naming_ensure_and_nowhere_else() {
+    fn an_epilogue_task_warns_naming_ensure() {
         let playbook = "look = command(name = \"look\", run = \"true\")\n\
                         note = command(name = \"note\", run = \"true\", stage = \"epilogue\")\n\
                         workflow(type = \"playbook\", tasks = [look, note])\n";
@@ -7708,18 +7329,6 @@ workflow(type = "playbook", tasks = [scan, gate, fan])
             warned(&checked("epilogue-none", &[], &iteration)),
             [],
             "an iteration task is not warned"
-        );
-        let custom = playbook.replace("\"playbook\"", "\"custom\"");
-        assert_eq!(warned(&checked("epilogue-custom", &[], &custom)), []);
-        let autoresearch = "review = command(name = \"review\", run = \"./review.sh\")\n\
-                            racecheck = command(name = \"racecheck\", run = \"true\", stage = \"epilogue\")\n\
-                            default_autoresearch([review, racecheck])\n";
-        let research = checked("epilogue-autoresearch", &[], autoresearch);
-        assert!(research.outcome.is_ok());
-        assert_eq!(
-            warned(&research),
-            [],
-            "an autoresearch workflow is not warned"
         );
     }
 

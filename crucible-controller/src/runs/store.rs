@@ -1,7 +1,7 @@
 //! Raw SQL over the run tables.
 
 use crate::model::SortDir;
-use crate::runs::model::{NewRun, Run, RunKindFilter, RunQuery, RunRow};
+use crate::runs::model::{NewRun, Run, RunQuery, RunRow};
 use anyhow::{Context, Result};
 use sqlx::{PgExecutor, Row};
 
@@ -78,13 +78,9 @@ pub(crate) async fn list_runs_page(ex: impl PgExecutor<'_>, q: &RunQuery) -> Res
                  WHERE t.run_id = r.run_id AND t.status = 'transport') AS transport_losses
         FROM runs r
         LEFT JOIN issues i ON i.key = r.issue
-        LEFT JOIN playbook_launches pl ON pl.key = r.issue
         WHERE ($1 IS NULL OR r.status = $2)
           AND ($3 IS NULL OR i.repo = $4)
-          AND ($8 IS NULL OR r.cluster = $9)
-          AND ($7::text IS NULL
-               OR ($7 = 'autoresearch' AND pl.key IS NULL)
-               OR ($7 = 'playbook' AND pl.key IS NOT NULL))
+          AND ($7 IS NULL OR r.cluster = $8)
         ORDER BY {order_col} {order_dir}, r.seq {seq_dir}
         LIMIT $5 OFFSET $6
         "#
@@ -96,7 +92,6 @@ pub(crate) async fn list_runs_page(ex: impl PgExecutor<'_>, q: &RunQuery) -> Res
         .bind(&q.repo)
         .bind(q.limit)
         .bind(q.offset)
-        .bind(q.kind.map(RunKindFilter::as_str))
         .bind(&q.dispatch_target)
         .bind(&q.dispatch_target)
         .fetch_all(ex)
@@ -487,7 +482,6 @@ mod tests {
             status: None,
             repo: None,
             dispatch_target: None,
-            kind: None,
             sort: crate::runs::model::RunSort::Created,
             dir,
             limit: 50,
