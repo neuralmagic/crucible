@@ -571,7 +571,7 @@ pub(crate) fn log_pager_view(
         .grow(1.0)
         .min_h(0.0)
         .radius(p.k.radius.md)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .clip_rounded(p.k.radius.md)
         .child(screen)
         .child(status)

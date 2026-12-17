@@ -12,6 +12,8 @@ use crate::settings::LogFont;
 use crate::ui::copy;
 use crate::ui::settings::settings_pane;
 use crate::ui::sidebar::{draft_meta, verdict_color, verdict_icon};
+use crate::ui::skin::evangelion::art;
+use crate::ui::skin::{Empty, Readout};
 use crate::ui::{
     Flight, Paint, Pane, SECTION, TITLE, TITLE_BAND, admin, approvals, banner, blueprints,
     decisions, dock, issues, keys, launcher, live_mark, meter, providers, report, runs, secrets,
@@ -26,6 +28,10 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as oc;
 
+const NOTHING: (&str, &str) = (
+    "No playbook selected",
+    "Pick one from the sidebar to see its run.",
+);
 const VALUE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0).features("'tnum' 1");
 
 fn local_pane(pack: &PackView, log_font: LogFont) -> Pane<'_> {
@@ -236,7 +242,7 @@ pub(crate) fn runs_note(runs: i64) -> String {
 pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     match app.page {
         crate::Page::Playbooks => return crate::ui::library::page(app, p),
-        crate::Page::Settings => return settings_pane(app, p),
+        crate::Page::Settings => return settings_pane(app, p, layer),
         crate::Page::Triggers => return triggers::page(app, p),
         crate::Page::Secrets => return secrets::page(app, p),
         crate::Page::Decisions => return decisions::page(app, p),
@@ -310,17 +316,18 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                             .color(p.c.text_base),
                     ),
             )
-            .child(icon(&oc::CHECKLIST, 28.0).color(p.c.icon_faint))
-            .child(
-                text("No playbook selected")
-                    .font(p.display(SECTION))
-                    .color(p.c.text_base),
-            )
-            .child(
-                text("Pick one from the sidebar to see its run.")
-                    .font(p.k.ty.ui)
-                    .color(p.c.text_muted),
-            );
+            .children(match p.skin.empty {
+                Empty::Note => vec![
+                    icon(&oc::CHECKLIST, 28.0).color(p.c.icon_faint),
+                    text(NOTHING.0)
+                        .font(p.display(SECTION))
+                        .color(p.c.text_base),
+                    text(NOTHING.1).font(p.k.ty.ui).color(p.c.text_muted),
+                ],
+                Empty::Monitor => {
+                    vec![art::monitor(NOTHING.0, NOTHING.1, art::Field::Operation, p)]
+                }
+            });
     };
 
     let scope_blocks = crucible_contract::path::Blocks::of(
@@ -741,10 +748,20 @@ fn stats(pane: &Pane, p: &Paint) -> El {
         ))
         .child(tasks_stat(pane, p))
         .child(activity_stat(pane, p))
-        .child(
-            stat("time", "Time", &pane.time, p.c.text_base, None, "", p)
-                .help(pane.time_note.clone().unwrap_or_default()),
-        )
+        .child(time_stat(pane, p).help(pane.time_note.clone().unwrap_or_default()))
+}
+
+fn time_stat(pane: &Pane, p: &Paint) -> El {
+    let clock = match p.skin.readout {
+        Readout::Plain => None,
+        Readout::Console => art::clock(&pane.time, p),
+    };
+    match clock {
+        Some(clock) => stat_card("time", p)
+            .child(row().w_full().child(stat_label("time", "Time", p)))
+            .child(clock),
+        None => stat("time", "Time", &pane.time, p.c.text_base, None, "", p),
+    }
 }
 
 fn stat_card(key: &str, p: &Paint) -> El {
@@ -757,13 +774,18 @@ fn stat_card(key: &str, p: &Paint) -> El {
         .py(8.0)
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
 }
 
-fn stat_label(label: &str, p: &Paint) -> El {
-    text(label.to_string())
-        .font(p.k.ty.small_medium)
-        .color(p.c.text_muted)
+fn stat_label(key: &str, label: &str, p: &Paint) -> El {
+    let name = |label: String, ink: Color| text(label).font(p.k.ty.small_medium).color(ink);
+    let line = row().grow(1.0).min_w(0.0).gap(5.0).center_y();
+    match p.skin.readout {
+        Readout::Plain => line.child(name(label.to_string(), p.c.text_muted)),
+        Readout::Console => line
+            .child(name(label.to_uppercase(), p.accent))
+            .children(art::stat_kanji(key).and_then(|word| art::kanji(word, 11.0, p.accent, p))),
+    }
 }
 
 fn stat_sub(sub: &str, p: &Paint) -> El {
@@ -776,12 +798,21 @@ fn stat_sub(sub: &str, p: &Paint) -> El {
 fn status_stat(pane: &Pane, p: &Paint) -> El {
     let ink = verdict_color(pane.verdict, p);
     let glyph = verdict_icon(pane.verdict);
+    if p.skin.readout == Readout::Console {
+        return stat_card("status", p).child(
+            row()
+                .w_full()
+                .center_y()
+                .child(stat_label("status", "Status", p))
+                .child(art::status_plate(pane.verdict, ink, p)),
+        );
+    }
     stat_card("status", p).child(
         row()
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(stat_label("Status", p).grow(1.0).min_w(0.0))
+            .child(stat_label("status", "Status", p))
             .children(match pane.verdict {
                 Verdict::Running => Some(live_mark(p, 11.0)),
                 _ => glyph.map(|glyph| icon(glyph, 14.0).color(ink)),
@@ -818,7 +849,7 @@ pub(crate) fn stat(
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(stat_label(label, p).grow(1.0).min_w(0.0))
+                .child(stat_label(key, label, p))
                 .child(
                     RollingText::new(format!("stat-{key}-value"), value)
                         .font(p.display(VALUE))
@@ -894,6 +925,19 @@ fn activity_stat(pane: &Pane, p: &Paint) -> El {
 }
 
 pub(crate) fn empty_run(pane: &Pane, p: &Paint) -> El {
+    if p.skin.empty == Empty::Monitor {
+        let field = if pane.verdict.is_bad() {
+            art::Field::Breach
+        } else {
+            art::Field::Operation
+        };
+        return col()
+            .key("empty")
+            .w_full()
+            .padding(24.0)
+            .items_center()
+            .child(art::monitor(pane.empty.0, &pane.empty.1, field, p));
+    }
     col()
         .key("empty")
         .w_full()
@@ -902,7 +946,7 @@ pub(crate) fn empty_run(pane: &Pane, p: &Paint) -> El {
         .items_center()
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .child(icon(&oc::CHECKLIST, 22.0).color(p.c.icon_faint))
         .child(
             text(pane.empty.0)

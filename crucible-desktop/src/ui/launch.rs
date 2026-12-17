@@ -256,7 +256,7 @@ fn section_card(label: &str, body: El, p: &Paint) -> El {
                 .py(12.0)
                 .radius(p.k.radius.lg)
                 .fill(p.c.layer_01)
-                .border(p.hair, p.c.border_muted)
+                .border(p.hair, p.lines.panel)
                 .child(body),
         )
 }

@@ -110,7 +110,7 @@ pub(crate) fn log_pane(pane: &Pane, app: &App, p: &Paint) -> El {
             .min_h(0.0)
             .radius(p.k.radius.md)
             .fill(p.c.layer_01)
-            .border(p.hair, p.c.border_muted)
+            .border(p.hair, p.lines.panel)
             .clip_rounded(p.k.radius.md)
     };
 
@@ -422,7 +422,7 @@ fn scope_row(app: &App, p: &Paint) -> El {
                 .pr(6.0)
                 .gap(4.0)
                 .center_y()
-                .radius(999.0)
+                .radius(p.pill())
                 .fill(p.c.layer_03)
                 .hover(p.c.hover)
                 .focusable(true)
@@ -460,7 +460,7 @@ fn toggle(
         .h(22.0 * p.k.text_scale())
         .px(9.0)
         .center()
-        .radius(999.0)
+        .radius(p.pill())
         .fill(if selected {
             p.c.layer_03
         } else {

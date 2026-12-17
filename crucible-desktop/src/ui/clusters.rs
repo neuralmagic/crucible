@@ -390,7 +390,7 @@ fn node(node: Node, now: i64, p: &Paint) -> El {
             .w(INDENT)
             .h_full()
             .center()
-            .child(el().w(p.hair).h_full().fill(p.c.border_muted))
+            .child(el().w(p.hair).h_full().fill(p.lines.seam))
     };
     let fold = match node.open {
         Some(open) => motion::chevron(open, 12.0, p),

@@ -300,7 +300,7 @@ fn secret(rotated: &WebhookSecret, p: &Paint) -> El {
         .gap(8.0)
         .radius(p.k.radius.md)
         .fill(p.c.layer_02)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .child(heading("Shown once", p))
         .child(mono(
             format!("webhook-secret-value-{id}"),

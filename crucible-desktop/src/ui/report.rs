@@ -487,7 +487,7 @@ fn tabs_view<S: Slot>(id: &str, tabs: &[Tab], fills: bool, app: &App, p: &Paint)
                 .px(11.0)
                 .gap(6.0)
                 .center_y()
-                .radius(999.0)
+                .radius(p.pill())
                 .fill(if on { p.c.bg_accent } else { p.c.layer_01 })
                 .border(
                     p.hair,
@@ -806,7 +806,7 @@ fn detail<S: Slot>(shown: &Row, p: &Paint) -> El {
                         .key("report-detail-close"),
                 ),
         )
-        .child(el().h(p.hair).w_full().fill(p.c.border_muted))
+        .child(el().h(p.hair).w_full().fill(p.lines.seam))
         .child(desk::scrolled(
             "report-detail-scroll",
             col().w_full().padding(12.0).child(markdown::<S>(

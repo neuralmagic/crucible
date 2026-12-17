@@ -497,6 +497,7 @@ pub struct App {
     pub playbook_search: TextEdit,
     /// Whether the sidebar shows the owner, origin and landed filters.
     pub filters_open: bool,
+    pub choosing_theme: bool,
     pub selection: Option<Selection>,
     /// The log pane's search field; its text filters the log lines shown.
     pub log_search: TextEdit,

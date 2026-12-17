@@ -88,9 +88,9 @@ fn picker(candidates: &[&crate::live::LivePlaybook], base: &str, p: &Paint) -> E
                 .h(22.0 * p.k.text_scale())
                 .px(9.0)
                 .center_y()
-                .radius(999.0)
+                .radius(p.pill())
                 .fill(if on { p.c.bg_accent } else { p.c.layer_02 })
-                .border(p.hair, p.c.border_muted)
+                .border(p.hair, p.lines.panel)
                 .hover(p.c.hover)
                 .focusable(true)
                 .on_press(move |app: &mut App| app.run.compare_to = Some(key.clone()))
@@ -156,7 +156,7 @@ fn task_card(task: &TaskDiff, p: &Paint) -> El {
         .padding(10.0)
         .radius(p.k.radius.md)
         .fill(p.c.bg_base)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .child(head);
     if !task.fields.is_empty() {
         card = card.child(field_rows(&task.fields, 0.0, p));

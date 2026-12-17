@@ -52,7 +52,7 @@ pub(crate) fn pack_view(pack: Result<&PackFiles, &str>, font: LogFont, app: &App
         .padding(6.0)
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -513,7 +513,7 @@ fn source(file: &PackFile, found_problems: &[Problem], font: LogFont, app: &App,
                 .px(12.0)
                 .radius(p.k.radius.lg)
                 .fill(p.c.layer_01)
-                .border(p.hair, p.c.border_muted)
+                .border(p.hair, p.lines.panel)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -555,7 +555,7 @@ fn problem_list(file: &str, found: &[Problem], p: &Paint) -> Option<El> {
         .gap(0.0)
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })

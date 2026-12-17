@@ -84,9 +84,9 @@ fn instance_chips(task: &str, speakers: &[&str], picked: &str, p: &Paint) -> El 
                 .h(22.0 * p.k.text_scale())
                 .px(9.0)
                 .center_y()
-                .radius(999.0)
+                .radius(p.pill())
                 .fill(if on { p.c.bg_accent } else { p.c.layer_02 })
-                .border(p.hair, p.c.border_muted)
+                .border(p.hair, p.lines.panel)
                 .hover(p.c.hover)
                 .focusable(true)
                 .on_press(move |app: &mut App| {
@@ -141,7 +141,7 @@ pub(crate) fn turn_view(turn: &Turn, app: &App, p: &Paint) -> El {
         .padding(10.0)
         .radius(p.k.radius.md)
         .fill(p.c.bg_base)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .child(head);
     let skipped = turn.steps.len().saturating_sub(STEPS);
     if skipped > 0 {
@@ -311,7 +311,7 @@ fn result_box(result: &str, p: &Paint) -> El {
         .padding(8.0)
         .radius(p.k.radius.md)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })

@@ -211,7 +211,7 @@ fn saves(read: &Read, ran: Option<i64>, now: Option<i64>, app: &App, p: &Paint) 
         .padding(6.0)
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -464,7 +464,7 @@ fn end(label: &'static str, on: bool, range: Range, version: i64, p: &Paint) -> 
         .h(18.0 * p.k.text_scale())
         .px(7.0)
         .center_y()
-        .radius(999.0)
+        .radius(p.pill())
         .fill(if on {
             p.c.bg_accent
         } else {
@@ -558,7 +558,7 @@ fn diff(read: &Read, app: &App, p: &Paint) -> El {
         .min_h(0.0)
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .clip_rounded(p.k.radius.lg)
         .child(find_bar(&found, app, p))
         .child(

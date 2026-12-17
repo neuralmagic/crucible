@@ -1,7 +1,7 @@
 Third-party notices: Crucible Playbooks
 =======================================
 
-The app embeds one component that is not a Cargo dependency: the engine JavaScript view plugins
+The app embeds one binary component that is not a Cargo dependency: the engine JavaScript view plugins
 run in. js-engine.sh fetches it at a pinned release and the build compiles it into the binary.
 
 Javy plugin module (plugin.wasm), release v9.1.0
@@ -17,6 +17,13 @@ rquickjs
 QuickJS-NG
   Upstream:  https://github.com/quickjs-ng/quickjs
   License:   MIT
+
+The Evangelion theme's palette and graphics (src/ui/skin/evangelion) are ported from a fourth
+work:
+
+Evangelion UI
+  Upstream:  https://www.ff.bio/ui/evangelion
+  License:   MIT (the text under QuickJS-NG, less its copyright line; upstream names no holder)
 
 The three license texts follow.
 

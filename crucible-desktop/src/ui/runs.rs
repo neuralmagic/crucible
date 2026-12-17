@@ -20,6 +20,8 @@ use crate::ui::Flight;
 use crate::ui::desk;
 use crate::ui::detail::{runs_note, stat};
 use crate::ui::sidebar::{age, verdict_color, verdict_icon};
+use crate::ui::skin::evangelion::art;
+use crate::ui::skin::{Flair, History};
 use crate::ui::theme::{bevel, hex};
 use crate::ui::{Paint, SECTION, TITLE, live_mark, meter};
 use crate::{App, RangeEdit, RunsTab, Selection};
@@ -149,7 +151,7 @@ pub(crate) fn runs_page(
                     ),
             ],
         })
-        .children(p.kitsch().then(|| visitors(launches, p)))
+        .children((p.skin.flair == Flair::Homepage).then(|| visitors(launches, p)))
 }
 
 fn visitors(launches: &[&LivePlaybook], p: &Paint) -> El {
@@ -462,18 +464,24 @@ fn card(title: &str, tools: Option<El>, body: El, p: &Paint) -> El {
         .padding(14.0)
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .child(
             row()
                 .w_full()
                 .min_h(if tools.is_some() { TOOLS } else { 0.0 })
                 .center_y()
-                .px(if p.retro.is_some() { 8.0 } else { 0.0 })
-                .fill(p.retro.map_or(Color::TRANSPARENT, |retro| retro.band()))
+                .px(if p.skin.heading.is_some() { 8.0 } else { 0.0 })
+                .fill(
+                    p.skin
+                        .heading
+                        .map_or(Color::TRANSPARENT, |heading| hex(heading.band)),
+                )
                 .child(
-                    text(title.to_string())
-                        .font(p.display(SECTION))
-                        .color(p.retro.map_or(p.c.text_base, |retro| retro.band_ink())),
+                    text(title.to_string()).font(p.display(SECTION)).color(
+                        p.skin
+                            .heading
+                            .map_or(p.c.text_base, |heading| hex(heading.ink)),
+                    ),
                 )
                 .child(el().grow(1.0))
                 .children(tools),
@@ -493,15 +501,20 @@ fn open(launch: &LivePlaybook, from: Flight) -> impl Fn(&mut App) + 'static {
 
 fn mark(launch: &LivePlaybook, height: f32, p: &Paint) -> El {
     let ink = verdict_color(launch.verdict(), p);
-    let says = format!("{} \u{b7} {}", launch.landed_at, launch.status);
-    el().key(format!("mark-{}", launch.key))
-        .role("button")
-        .label(says.clone())
+    let mark = el()
         .w_full()
         .h(height)
         .radius((height / 2.0).min(2.0))
         .fill(ink)
-        .hover(ink.mix(p.c.text_base, 0.45))
+        .hover(ink.mix(p.c.text_base, 0.45));
+    pressed(mark, launch)
+}
+
+fn pressed(mark: El, launch: &LivePlaybook) -> El {
+    let says = format!("{} \u{b7} {}", launch.landed_at, launch.status);
+    mark.key(format!("mark-{}", launch.key))
+        .role("button")
+        .label(says.clone())
         .focusable(true)
         .help(says)
         .matched(Flight::Mark.id(&launch.key))
@@ -524,10 +537,67 @@ fn shown(launches: &[&LivePlaybook], range: Range, now: i64) -> (i64, i64) {
     range.axis(&landed, running, now)
 }
 
+fn time_axis(start: i64, end: i64, by_day: bool, p: &Paint) -> El {
+    let along = |at: i64| ((at - start) as f32 / (end - start) as f32).clamp(0.0, 1.0);
+    let mut axis = el().key("runs-axis").w_full().h(16.0);
+    for tick in ticks(start, end) {
+        let x = along(tick.at);
+        if x >= LAST_LABEL || (by_day && tick.at.rem_euclid(DAY) == 0) {
+            continue;
+        }
+        axis = axis.child(
+            row()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center_y()
+                .child(el().w_frac(x))
+                .child(el().w(1.0).h(6.0).fill(p.c.border_strong))
+                .child(
+                    text(tick.label)
+                        .font(p.k.ty.small)
+                        .color(p.c.text_faint)
+                        .pl(4.0),
+                ),
+        );
+    }
+    axis.child(
+        row()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center_y()
+            .child(el().grow(1.0))
+            .child(text("UTC").font(p.k.ty.small).color(p.c.text_faint)),
+    )
+}
+
 fn timeline(launches: &[&LivePlaybook], range: Range, now: i64, p: &Paint) -> El {
     let landed: Vec<i64> = launches.iter().map(|l| l.landed).collect();
     let (start, end) = shown(launches, range, now);
     let steps = bins(&landed, start, end, STEPS);
+    if p.skin.history == History::Hexes {
+        let span = (steps.end() - steps.start) as f32;
+        let runs = steps
+            .held
+            .iter()
+            .flatten()
+            .map(|at| {
+                let launch = launches[*at];
+                art::Run {
+                    at: ((launch.landed - steps.start) as f32 / span).clamp(0.0, 1.0),
+                    verdict: launch.verdict(),
+                    press: Box::new(|cell| pressed(cell, launch)),
+                }
+            })
+            .collect();
+        return col().w_full().gap(6.0).child(art::history(runs, p)).child(
+            row()
+                .w_full()
+                .px(art::RULER)
+                .child(time_axis(steps.start, steps.end(), false, p)),
+        );
+    }
     let busiest = steps.held.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let pitch = (TRACK / busiest as f32).min(MARK + MARK_GAP);
     let gap = if pitch >= 2.0 * MARK_GAP + 1.0 {
@@ -645,38 +715,6 @@ fn timeline(launches: &[&LivePlaybook], range: Range, now: i64, p: &Paint) -> El
         row().w_full().child(el().w(SCALE)).child(strip.grow(1.0))
     });
 
-    let mut axis = el().key("runs-axis").w_full().h(16.0);
-    for tick in marked {
-        let x = along(tick.at);
-        if x >= LAST_LABEL || (by_day && tick.at.rem_euclid(DAY) == 0) {
-            continue;
-        }
-        axis = axis.child(
-            row()
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .center_y()
-                .child(el().w_frac(x))
-                .child(el().w(1.0).h(6.0).fill(p.c.border_strong))
-                .child(
-                    text(tick.label)
-                        .font(p.k.ty.small)
-                        .color(p.c.text_faint)
-                        .pl(4.0),
-                ),
-        );
-    }
-    axis = axis.child(
-        row()
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center_y()
-            .child(el().grow(1.0))
-            .child(text("UTC").font(p.k.ty.small).color(p.c.text_faint)),
-    );
-
     col()
         .w_full()
         .gap(6.0)
@@ -696,7 +734,12 @@ fn timeline(launches: &[&LivePlaybook], range: Range, now: i64, p: &Paint) -> El
                         .child(el().grow(1.0).h(p.hair).fill(p.c.border_strong)),
                 ),
         )
-        .child(row().w_full().pl(12.0 + SCALE).pr(12.0).child(axis))
+        .child(row().w_full().pl(12.0 + SCALE).pr(12.0).child(time_axis(
+            steps.start,
+            steps.end(),
+            by_day,
+            p,
+        )))
 }
 
 /// The weeks back to the first launch, Monday at the top, each day coloured by how its launches
@@ -861,7 +904,7 @@ fn list(
         .scroll_edge_fade(8.0);
     for (i, row) in nested(launches, live, unfolded).into_iter().enumerate() {
         if i > 0 && row.depth == 0 {
-            rows = rows.child(el().h(p.hair).w_full().fill(p.c.border_muted));
+            rows = rows.child(el().h(p.hair).w_full().fill(p.lines.seam));
         }
         rows = rows.child(list_row(row, now, columns, p));
     }
@@ -870,7 +913,7 @@ fn list(
         .grow(1.0)
         .min_h(0.0)
         .child(heads(columns, p))
-        .child(el().h(p.hair).w_full().fill(p.c.border_muted))
+        .child(el().h(p.hair).w_full().fill(p.lines.seam))
         .child(p.k.scroll_bar(rows).w_full().grow(1.0).min_h(0.0))
 }
 
@@ -1022,11 +1065,13 @@ fn list_row(nest: Nested, now: i64, columns: Columns, p: &Paint) -> El {
                 )
                 .children(badge),
         )
-        .children((p.kitsch() && now - launch.landed < FRESH).then(|| {
-            text("NEW!")
-                .font(p.sized(p.k.ty.small_medium))
-                .color(p.fail)
-        }))
+        .children(
+            (p.skin.flair == Flair::Homepage && now - launch.landed < FRESH).then(|| {
+                text("NEW!")
+                    .font(p.sized(p.k.ty.small_medium))
+                    .color(p.fail)
+            }),
+        )
         .child(
             text(if columns >= Columns::NoOrigin {
                 result.clone()

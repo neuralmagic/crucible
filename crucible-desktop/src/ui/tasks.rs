@@ -325,14 +325,7 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
         .py(10.0)
         .radius(p.k.radius.lg)
         .fill(if open { p.c.layer_02 } else { p.c.layer_01 })
-        .border(
-            p.hair,
-            if open {
-                p.c.border_base
-            } else {
-                p.c.border_muted
-            },
-        )
+        .border(p.hair, if open { p.c.border_base } else { p.lines.panel })
         .hover(p.c.hover)
         .press(p.c.pressed)
         .focusable(true)
@@ -438,7 +431,7 @@ fn streamed_card(name: &str, p: &Paint) -> El {
         .py(10.0)
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .child(
             row()
                 .size(16.0, 18.0)
@@ -689,7 +682,7 @@ fn link_chip(link: &LinkView, p: &Paint) -> El {
         .px(8.0)
         .gap(5.0)
         .center_y()
-        .radius(999.0)
+        .radius(p.pill())
         .fill(p.c.layer_02)
         .border(p.hair, p.c.border_base)
         .hover(p.c.hover)

@@ -102,7 +102,7 @@ pub(crate) fn view(entry: &Entry, remote: &RemoteDraft, app: &App, p: &Paint) ->
             .padding(12.0)
             .radius(p.k.radius.md)
             .fill(p.c.layer_01)
-            .border(p.hair, p.c.border_muted)
+            .border(p.hair, p.lines.panel)
             .child(
                 row().w_full().scroll_x().child(
                     text(commands)

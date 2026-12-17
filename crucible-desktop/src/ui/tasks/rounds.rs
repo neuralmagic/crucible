@@ -68,7 +68,7 @@ pub(in crate::ui::tasks) fn round_strip(task: &TaskView, max_rounds: u32, p: &Pa
                 .center_y()
                 .radius(p.k.radius.sm)
                 .fill(p.c.layer_02)
-                .border(p.hair, p.c.border_muted)
+                .border(p.hair, p.lines.panel)
                 .hover(p.c.hover)
                 .focusable(true)
                 .on_press(move |app: &mut App| app.filter_log(Some(&full)))

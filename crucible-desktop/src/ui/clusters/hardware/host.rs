@@ -233,7 +233,7 @@ fn interfaces(context: &str, node: &GpuNode, report: &Report, app: &App, p: &Pai
                     .child(muted("Speed", p).w(100.0))
                     .child(muted("PCI address", p).w(148.0)),
             )
-            .child(el().w_full().h(p.hair).fill(p.c.border_muted));
+            .child(el().w_full().h(p.hair).fill(p.lines.seam));
         for interface in interfaces {
             if show_inactive || interface.state == LinkState::Up {
                 table = table.child(interface_row(interface, p));

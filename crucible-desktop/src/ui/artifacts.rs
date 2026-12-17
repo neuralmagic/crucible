@@ -211,7 +211,7 @@ fn body(document: &Document, app: &App, p: &Paint) -> El {
             .pixels_fit(image.pixels(), SurfaceFit::Fit)
             .surface_unscaled(app.artifacts.actual_size)
             .radius(p.k.radius.lg)
-            .border(p.hair, p.c.border_muted);
+            .border(p.hair, p.lines.panel);
     }
     match document.text() {
         Ok(body) => crate::ui::files::content(document.kind, &document.name, body, app, p),
