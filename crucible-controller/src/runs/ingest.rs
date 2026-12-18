@@ -56,6 +56,16 @@ enum Ev {
         nested: Vec<PlanTaskWire>,
     },
     TaskResult(Box<TaskResultWire>),
+    TaskAgent {
+        #[serde(default)]
+        task: String,
+        #[serde(default)]
+        attempt: u32,
+        event: TokenEventWire,
+    },
+    Agent {
+        event: TokenEventWire,
+    },
     Shutdown {
         #[serde(default)]
         outcome: String,
@@ -64,6 +74,236 @@ enum Ev {
     },
     #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TokenEventWire {
+    Tokens {
+        #[serde(default)]
+        input: u64,
+        #[serde(default)]
+        output: u64,
+        #[serde(default)]
+        cache_read: u64,
+        #[serde(default)]
+        cache_write: u64,
+        #[serde(default)]
+        total: u64,
+    },
+    OtelSummary {
+        #[serde(default)]
+        models: Vec<ModelUsageWire>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ModelUsageWire {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    input: u64,
+    #[serde(default)]
+    output: u64,
+    #[serde(default)]
+    cache_read: u64,
+    #[serde(default)]
+    cache_write: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RawTokens {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    total: u64,
+}
+
+impl RawTokens {
+    fn is_zero(&self) -> bool {
+        self.input == 0 && self.output == 0 && self.cache_read == 0 && self.cache_write == 0
+    }
+}
+
+#[derive(Debug, Default)]
+struct TokenAccumulator {
+    totals: BTreeMap<(String, String), RawTokens>,
+    task_tokens: BTreeMap<(String, u32), RawTokens>,
+    task_otel: BTreeMap<(String, u32), Vec<ModelUsageWire>>,
+    agent_tokens: Option<RawTokens>,
+    agent_otel: Option<Vec<ModelUsageWire>>,
+}
+
+impl TokenAccumulator {
+    fn observe_task(&mut self, task: String, attempt: u32, event: TokenEventWire) {
+        if task.is_empty() {
+            return;
+        }
+        match event {
+            TokenEventWire::Tokens {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                total,
+            } => {
+                let sample = RawTokens {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    total: total.max(
+                        input
+                            .saturating_add(output)
+                            .saturating_add(cache_read)
+                            .saturating_add(cache_write),
+                    ),
+                };
+                let entry = self.task_tokens.entry((task, attempt)).or_default();
+                if sample.total >= entry.total {
+                    *entry = sample;
+                }
+            }
+            TokenEventWire::OtelSummary { models } if !models.is_empty() => {
+                self.task_otel.insert((task, attempt), models);
+            }
+            TokenEventWire::OtelSummary { .. } | TokenEventWire::Other => {}
+        }
+    }
+
+    fn observe_agent(&mut self, event: TokenEventWire) {
+        match event {
+            TokenEventWire::Tokens {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                total,
+            } => {
+                let sample = RawTokens {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    total: total.max(
+                        input
+                            .saturating_add(output)
+                            .saturating_add(cache_read)
+                            .saturating_add(cache_write),
+                    ),
+                };
+                if self
+                    .agent_tokens
+                    .is_none_or(|prev| sample.total >= prev.total)
+                {
+                    self.agent_tokens = Some(sample);
+                }
+            }
+            TokenEventWire::OtelSummary { models } if !models.is_empty() => {
+                self.agent_otel = Some(models);
+            }
+            TokenEventWire::OtelSummary { .. } | TokenEventWire::Other => {}
+        }
+    }
+
+    fn add(&mut self, harness: &str, model: &str, raw: RawTokens) {
+        if raw.is_zero() {
+            return;
+        }
+        let harness = if harness.is_empty() {
+            "unknown"
+        } else {
+            harness
+        };
+        let model = if model.is_empty() { "unknown" } else { model };
+        let entry = self
+            .totals
+            .entry((harness.to_string(), model.to_string()))
+            .or_default();
+        entry.input = entry.input.saturating_add(raw.input);
+        entry.output = entry.output.saturating_add(raw.output);
+        entry.cache_read = entry.cache_read.saturating_add(raw.cache_read);
+        entry.cache_write = entry.cache_write.saturating_add(raw.cache_write);
+    }
+
+    fn add_models(&mut self, harness: &str, models: Vec<ModelUsageWire>) {
+        for m in models {
+            self.add(
+                harness,
+                &m.model,
+                RawTokens {
+                    input: m.input,
+                    output: m.output,
+                    cache_read: m.cache_read,
+                    cache_write: m.cache_write,
+                    total: 0,
+                },
+            );
+        }
+    }
+
+    fn flush_task(&mut self, task: &str, harness: &str, model: &str) {
+        let keys: Vec<(String, u32)> = self
+            .task_tokens
+            .keys()
+            .chain(self.task_otel.keys())
+            .filter(|(t, _)| t == task)
+            .cloned()
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for key in keys {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let otel = self.task_otel.remove(&key);
+            let raw = self.task_tokens.remove(&key);
+            if let Some(models) = otel {
+                self.add_models(harness, models);
+            } else if let Some(raw) = raw {
+                self.add(harness, model, raw);
+            }
+        }
+    }
+
+    fn flush_agent(&mut self) {
+        let otel = self.agent_otel.take();
+        let raw = self.agent_tokens.take();
+        if let Some(models) = otel {
+            self.add_models("unknown", models);
+        } else if let Some(raw) = raw {
+            self.add("unknown", "unknown", raw);
+        }
+    }
+
+    fn finish(mut self) -> Vec<crate::ledger::TokenLedgerEntry> {
+        self.flush_agent();
+        let remaining_tasks: Vec<String> = self
+            .task_tokens
+            .keys()
+            .chain(self.task_otel.keys())
+            .map(|(t, _)| t.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for task in remaining_tasks {
+            self.flush_task(&task, "unknown", "unknown");
+        }
+        self.totals
+            .into_iter()
+            .filter(|(_, raw)| !raw.is_zero())
+            .map(|((harness, model), raw)| crate::ledger::TokenLedgerEntry {
+                harness,
+                model,
+                input_tokens: raw.input,
+                output_tokens: raw.output,
+                cache_read_tokens: raw.cache_read,
+                cache_write_tokens: raw.cache_write,
+            })
+            .collect()
+    }
 }
 
 /// One task attempt's terminal report, boxed so the widest event does not set [`Ev`]'s size.
@@ -135,6 +375,7 @@ pub struct ParsedRun {
     /// A schedule's cursor addresses a field of this (`$.scan.newest_created_at`); nothing else
     /// reads it, and a run whose tasks emit no output leaves it empty.
     pub(crate) result: serde_json::Map<String, serde_json::Value>,
+    pub(crate) token_usage: Vec<crate::ledger::TokenLedgerEntry>,
 }
 
 /// Why a persisted session is not positive terminal workload evidence.
@@ -281,6 +522,7 @@ fn blocked_cause(blocked: &TaskBlocked, note: &str) -> String {
 pub(crate) fn parse_session(content: &str) -> ParsedRun {
     let mut run = ParsedRun::default();
     let mut blocks: Vec<PlanTaskWire> = Vec::new();
+    let mut tokens = TokenAccumulator::default();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -294,6 +536,7 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                 spent,
                 elapsed_secs,
             } => {
+                tokens.flush_agent();
                 run.cost_usd = Some(spent);
                 if let Some(e) = elapsed_secs.filter(|e| e.is_finite() && *e >= 0.0) {
                     run.elapsed_secs = Some(e);
@@ -379,6 +622,12 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                 {
                     run.result.insert(task.clone(), output.clone());
                 }
+                let decoded_agent: Option<crucible_contract::session::TaskAgent> =
+                    serde_json::from_value(agent).ok();
+                let (harness, model) = decoded_agent.as_ref().map_or(("unknown", "unknown"), |a| {
+                    (a.harness.as_str(), a.model.as_str())
+                });
+                tokens.flush_task(&task, harness, model);
                 run.task_results.push(TaskResult {
                     iter: iter.into(),
                     task,
@@ -391,12 +640,23 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                     secs: Some(secs).filter(|s| s.is_finite() && *s > 0.0),
                     blocked,
                     links: crucible_contract::decode_links(&links),
-                    agent: serde_json::from_value(agent).ok(),
+                    agent: decoded_agent,
                     repairs: crucible_contract::session::TaskRepair::decode_all(&repairs),
                     output,
                 });
             }
+            Ev::TaskAgent {
+                task,
+                attempt,
+                event,
+            } => {
+                tokens.observe_task(task, attempt, event);
+            }
+            Ev::Agent { event } => {
+                tokens.observe_agent(event);
+            }
             Ev::Shutdown { outcome, reason } => {
+                tokens.flush_agent();
                 if !outcome.is_empty() {
                     run.outcome = Some(outcome);
                 }
@@ -422,6 +682,7 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
             run.cost_usd = Some(spent);
         }
     }
+    run.token_usage = tokens.finish();
     run
 }
 
@@ -490,26 +751,33 @@ async fn write_parsed_run(
     }
 
     let booked = ledger.then_some(parsed.cost_usd).flatten();
+    let now = crate::clock::now_rfc3339();
     if let Some(cost) = booked {
-        crate::ledger::ledger_append(
-            &mut *tx,
-            &crate::clock::now_rfc3339(),
-            Some(run_id),
-            "run",
-            cost,
-        )
-        .await
-        .context("ledgering the run cost")?;
+        crate::ledger::ledger_append(&mut *tx, &now, Some(run_id), "run", cost)
+            .await
+            .context("ledgering the run cost")?;
+    }
+    if ledger {
+        for entry in &parsed.token_usage {
+            crate::ledger::token_ledger_upsert(&mut *tx, &now, run_id, entry)
+                .await
+                .context("ledgering run token usage")?;
+        }
     }
 
     tx.commit().await.context("committing the ingest")?;
 
     // The spend re-export that `Db::ledger_append` composes, done here instead: the append rides
     // inside the transaction above, so the counter only moves once the commit made it real.
-    if let Some(cost) = booked
-        && let Some(m) = db.metrics()
-    {
-        m.record_spend("run", cost);
+    if let Some(m) = db.metrics() {
+        if let Some(cost) = booked {
+            m.record_spend("run", cost);
+        }
+        if ledger {
+            for entry in &parsed.token_usage {
+                m.record_tokens(entry);
+            }
+        }
     }
 
     Ok(())
@@ -528,6 +796,79 @@ pub async fn ingest_session(
     let parsed = parse_session(content);
     write_parsed_run(db, target, &parsed, true).await?;
     Ok(parsed)
+}
+
+#[derive(sqlx::FromRow)]
+struct BackfillCandidate {
+    run_id: String,
+    created_at: String,
+}
+
+pub async fn backfill_token_ledger(db: Db) {
+    let candidates: Vec<BackfillCandidate> = match sqlx::query_as(
+        "SELECT r.run_id, r.created_at \
+           FROM runs r \
+          WHERE r.session_uri LIKE 'db://run-session/%' \
+            AND NOT EXISTS (SELECT 1 FROM token_ledger tl WHERE tl.run_id = r.run_id) \
+          ORDER BY r.created_at DESC \
+          LIMIT 500",
+    )
+    .fetch_all(db.pool())
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "token ledger backfill: candidate query failed");
+            return;
+        }
+    };
+    let scanned = candidates.len();
+    let mut backfilled = 0usize;
+    for candidate in candidates {
+        let content =
+            match crate::runs::blob_store::get_run_session(db.blobs(), &candidate.run_id).await {
+                Ok(Some(text)) => text,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::debug!(
+                        run_id = %candidate.run_id,
+                        error = %format!("{e:#}"),
+                        "token ledger backfill: reading session failed"
+                    );
+                    continue;
+                }
+            };
+        let parsed = parse_session(&content);
+        if parsed.token_usage.is_empty() {
+            continue;
+        }
+        let mut wrote_any = false;
+        for entry in &parsed.token_usage {
+            match crate::ledger::token_ledger_upsert(
+                db.pool(),
+                &candidate.created_at,
+                &candidate.run_id,
+                entry,
+            )
+            .await
+            {
+                Ok(()) => wrote_any = true,
+                Err(e) => {
+                    tracing::warn!(
+                        run_id = %candidate.run_id,
+                        error = %format!("{e:#}"),
+                        "token ledger backfill: upsert failed"
+                    );
+                }
+            }
+        }
+        if wrote_any {
+            backfilled += 1;
+        }
+    }
+    if scanned > 0 {
+        tracing::info!(scanned, backfilled, "token ledger backfill completed");
+    }
 }
 
 /// What one adopt did, for the CLI's summary line.
@@ -1433,5 +1774,52 @@ mod tests {
         );
         assert!(stored.ends_with(&name));
         Ok(())
+    }
+
+    #[test]
+    fn parse_session_folds_cumulative_task_tokens_by_harness_and_model() {
+        let log = [
+            r#"{"v":1,"kind":"task_agent","task":"assess[1]","attempt":1,"event":{"kind":"tokens","input":1000,"output":50,"cache_read":0,"cache_write":0,"total":1050}}"#,
+            r#"{"v":1,"kind":"task_agent","task":"assess[1]","attempt":1,"event":{"kind":"tokens","input":4000,"output":300,"cache_read":20000,"cache_write":100,"total":24400}}"#,
+            r#"{"v":1,"kind":"task_result","task":"assess[1]","status":"pass","iter":0,"cost_usd":0.0,"agent":{"harness":"claude","model":"rits/deepseek-v4","effort":"medium"}}"#,
+            r#"{"v":1,"kind":"task_agent","task":"assess[2]","attempt":1,"event":{"kind":"tokens","input":500,"output":100,"cache_read":2000,"cache_write":0,"total":2600}}"#,
+            r#"{"v":1,"kind":"task_result","task":"assess[2]","status":"pass","iter":0,"cost_usd":0.0,"agent":{"harness":"claude","model":"rits/deepseek-v4","effort":"medium"}}"#,
+            r#"{"v":1,"kind":"shutdown","outcome":"finished","reason":"done"}"#,
+        ]
+        .join("\n");
+        let parsed = parse_session(&log);
+        assert_eq!(
+            parsed.token_usage,
+            vec![crate::ledger::TokenLedgerEntry {
+                harness: "claude".to_string(),
+                model: "rits/deepseek-v4".to_string(),
+                input_tokens: 4500,
+                output_tokens: 400,
+                cache_read_tokens: 22000,
+                cache_write_tokens: 100,
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_session_prefers_otel_summary_models_when_present() {
+        let log = [
+            r#"{"v":1,"kind":"task_agent","task":"fix","attempt":1,"event":{"kind":"tokens","input":100,"output":20,"cache_read":0,"cache_write":0,"total":120}}"#,
+            r#"{"v":1,"kind":"task_agent","task":"fix","attempt":1,"event":{"kind":"otel_summary","cost_usd":0.1,"total":300,"models":[{"model":"claude-opus-4-6","input":200,"output":50,"cache_read":50,"cache_write":0,"cost_usd":0.1}]}}"#,
+            r#"{"v":1,"kind":"task_result","task":"fix","status":"pass","iter":0,"cost_usd":0.1,"agent":{"harness":"claude","model":"claude-sonnet-4-6"}}"#,
+        ]
+        .join("\n");
+        let parsed = parse_session(&log);
+        assert_eq!(
+            parsed.token_usage,
+            vec![crate::ledger::TokenLedgerEntry {
+                harness: "claude".to_string(),
+                model: "claude-opus-4-6".to_string(),
+                input_tokens: 200,
+                output_tokens: 50,
+                cache_read_tokens: 50,
+                cache_write_tokens: 0,
+            }]
+        );
     }
 }

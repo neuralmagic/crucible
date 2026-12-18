@@ -47,8 +47,17 @@ pub(crate) async fn gauge_state(
     cap: Option<u32>,
 ) -> anyhow::Result<crate::metrics::GaugeState> {
     let today = crate::clock::today_utc();
-    let (daily_spend_usd, rows, pending, runs_running, schedules, schedule_overdue_seconds) = tokio::try_join!(
+    let (
+        daily_spend_usd,
+        daily_tokens,
+        rows,
+        pending,
+        runs_running,
+        schedules,
+        schedule_overdue_seconds,
+    ) = tokio::try_join!(
         crate::ledger::ledger_day_total(db.pool(), &today),
+        crate::ledger::token_ledger_day_totals(db.pool(), &today),
         crate::runs::work_pods::work_pods_in_states(
             db.pool(),
             &[
@@ -74,6 +83,7 @@ pub(crate) async fn gauge_state(
     Ok(crate::metrics::GaugeState {
         daily_spend_usd,
         daily_ceiling_usd: ceiling,
+        daily_tokens,
         workpods: workpods.into_iter().map(|((k, s), n)| (k, s, n)).collect(),
         launches_pending: pending.into_iter().map(|p| (p.playbook, p.count)).collect(),
         launch_pending_oldest_seconds,
