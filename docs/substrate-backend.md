@@ -60,6 +60,17 @@ In Substrate `v1.1.0`, actors never hold their own identity tokens or API keys:
 - **Control-plane client support**: `AteApiClient` (`crucible/src/ateapi.rs`) also exposes `mint_actor_jwt()` (returning a `MintedActorJwt` whose `Debug` impl redacts the token) and `mint_actor_certificate()`, plus the full `HttpRuleEffects` / `CredentialHeader` / `ActorJwtSource` / `TokenExchangeSource` wire types.
 - **TLS passthrough vs. MITM interception**: Rules without header-replacement effects compile to `TlsPassthroughRule` (strict SNI + port allowlisting without requiring the actor image to trust the egress MITM CA). Rules that inject headers via `HttpsRule.effects` require the actor template to mount Substrate's `egress-mitm.ate.dev` + `system-roots.ate.dev` trust bundle.
 
+## MCP authentication (RFC 8693 token exchange)
+
+When a controller-launched run grants MCP servers (`CRUCIBLE_AGENT_SERVERS`, `CRUCIBLE_AGENT_TOKEN_ENDPOINT`, `CRUCIBLE_AGENT_SVID_AUDIENCE`), `SubstrateSandboxBackend` bridges Substrate's zero-credential identity model with Crucible's OAuth authorization server (`/oauth/token`):
+
+1. **Actor binding**: Before `ResumeActor`, the engine registers the actor via `POST /api/sandbox-bindings/runs/{run_id}` with `sandbox_id = "<atespace>.<actor>"` and `substrate_atespace = "<atespace>"`. The controller verifies the actor exists in `ate-api-server` (`GetActor`) before recording the binding in `run_sandboxes`.
+2. **Egress token-exchange rule**: `SubstrateEgressPolicy::to_proto_rules_with_mcp()` compiles each granted MCP server into an `HttpsRule` (or `HttpRule`) carrying `HttpRuleEffects.replace_headers` for `Authorization: Bearer ` backed by a `TokenExchangeSource` pointing at the controller's `https://` `/oauth/token` endpoint.
+3. **Actor runner `.mcp.json`**: `POST /turn` passes `mcp_servers` with a placeholder `Authorization: Bearer substrate-egress-injected` header; `docker/substrate-actor-runner.mjs` writes `.mcp.json` in the turn workspace so `atenet-egress` replaces the placeholder on every outbound MCP request.
+4. **Controller verification**: Configure `CONTROLLER_AGENT_SUBSTRATE_ISSUER=<cluster>=<ate_idp_issuer>[|<jwks_uri>]` on `crucible-controller`. When `atenet-egress` posts RFC 8693 `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` with `subject_token_type=urn:ietf:params:oauth:token-type:jwt`, the controller verifies the `ate-idp-server` JWT, checks `sub = actor/<atespace>/<name>` against `run_sandboxes`, and mints a short-lived ES256 MCP access token (`sub = launcher`, `act.sub = actor/<atespace>/<name>`).
+
+> **Note**: `atenet-egress` requires `token_url` to use `https://`, and for `https://` MCP servers the `ActorTemplate` must mount Substrate's `egress-mitm.ate.dev` + `system-roots.ate.dev` trust bundle (`SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS`).
+
 ## Environment variables
 
 | Variable | Required | Default | Purpose |
@@ -168,5 +179,5 @@ Every Substrate operation emits structured `tracing` spans (`ateapi.*`, `substra
 ## Current limitations
 
 - **Workspace diff sync**: Level A `POST /turn` persists a per-session Git workspace inside the actor across hibernate/resume, but does not yet upload host worktree diffs in or pull commits back automatically; use Substrate profiles for read-only/MCP tasks or pair with an OpenShell profile for host-worktree codegen until sync lands.
-- **Credential-injection manifest surface**: `AteApiClient` supports `HttpRuleEffects` (`credential_uri`, `actor_jwt`, `token_exchange`), `MintActorJwt`, and `MintActorCertificate`, while the manifest compiler currently emits `TlsPassthroughRule` / `HttpRule` allowlists; exposing per-endpoint `replace_headers` rules in `crucible.toml` is a planned follow-up.
+- **Custom manifest `replace_headers`**: Controller-granted MCP servers automatically emit `TokenExchangeSource` rules; exposing custom per-endpoint `ate-secret://` `credential_uri` rules in `crucible.toml` is a planned follow-up.
 - **MicroVM `SandboxConfig`**: `WorkerPool` routing supports `microvm` (Cloud Hypervisor) pools, but the cluster operator must install a `SandboxConfig` with `sandboxClass: microvm` assets (`cloud-hypervisor`, kernel, rootfs).

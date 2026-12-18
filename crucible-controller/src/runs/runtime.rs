@@ -200,6 +200,10 @@ impl AteApiGrpcRuntime {
         Ok((Self::new(atespace, client), actor_template, worker_pool))
     }
 
+    pub fn client(&self) -> &crucible::ateapi::AteApiClient {
+        &self.client
+    }
+
     #[tracing::instrument(name = "substrate_runtime.revert", skip(self), fields(atespace = %self.atespace, actor = %id))]
     pub async fn revert(&self, id: &ActorId) -> Result<()> {
         let _ = self

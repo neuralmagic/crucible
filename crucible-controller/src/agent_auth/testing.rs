@@ -153,6 +153,7 @@ pub fn config(signing: &EcKey) -> AgentIssuerConfig {
         previous_key: None,
         token_ttl: Default::default(),
         spire: vec![cluster_spire()],
+        substrate_issuers: Vec::new(),
         audiences: vec![
             audience(CLUSTER, KUEUE, "kueue.read kueue.submit"),
             audience(CLUSTER, BUILDIT, "buildit.read buildit.build"),
@@ -328,6 +329,7 @@ pub fn agent_auth(
         pool: pool.clone(),
         profile,
         directory: directory.clone(),
+        substrate_actors: None,
         people: None,
     };
     (std::sync::Arc::new(state), directory)

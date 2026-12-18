@@ -334,10 +334,44 @@ pub async fn running(pool: &PgPool, run_id: &str) -> Result<BoundRun, ResolveErr
 
 /// What the bind route needs: the pod-token validator, and the issuer's view of where sandboxes
 /// live.
+/// Verifies a Substrate actor exists in `ate-api-server` before binding it to a run.
+pub trait SubstrateActorDirectory: Send + Sync {
+    fn actor_exists(
+        &self,
+        atespace: &str,
+        actor: &str,
+    ) -> crate::daemon::queue::BoxFuture<Result<bool, DirectoryError>>;
+}
+
+/// [`SubstrateActorDirectory`] backed by a live [`crucible::ateapi::AteApiClient`].
+pub struct AteApiDirectory(pub crucible::ateapi::AteApiClient);
+
+impl SubstrateActorDirectory for AteApiDirectory {
+    fn actor_exists(
+        &self,
+        atespace: &str,
+        actor: &str,
+    ) -> crate::daemon::queue::BoxFuture<Result<bool, DirectoryError>> {
+        let client = self.0.clone();
+        let atespace = atespace.to_owned();
+        let actor = actor.to_owned();
+        Box::pin(async move {
+            client.actor_exists(&atespace, &actor).await.map_err(|err| {
+                DirectoryError::Unreachable {
+                    cluster: atespace,
+                    id: actor,
+                    detail: format!("{err:#}"),
+                }
+            })
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct BindState {
     pub(crate) db: crate::Db,
     pub(crate) directory: Arc<dyn crate::agent_auth::directory::SandboxDirectory>,
+    pub(crate) substrate_actors: Option<Arc<dyn SubstrateActorDirectory>>,
     /// The namespace runs' sandboxes live in, or why the profile names none.
     pub(crate) sandbox_namespace: Result<String, String>,
 }
@@ -409,30 +443,64 @@ async fn bind_sandbox(
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
     };
-    let namespace = match &state.sandbox_namespace {
-        Ok(ns) => ns.clone(),
-        Err(e) => return refuse(StatusCode::CONFLICT, e.clone()),
-    };
-    let name = match state
-        .directory
-        .sandbox_name(&run.cluster, &namespace, &request.id, &run.pod)
-        .await
-    {
-        Ok(Some(name)) => name,
-        Ok(None) => {
+    let (name, adopt_namespace) = if let Some(atespace) = wire.substrate_atespace.as_deref() {
+        let prefix = format!("{atespace}.");
+        let Some(actor_name) = request.id.as_str().strip_prefix(&prefix) else {
             return refuse(
-                StatusCode::NOT_FOUND,
+                StatusCode::BAD_REQUEST,
                 format!(
-                    "no Sandbox with id {} in {namespace} created by this run's gateway",
+                    "substrate sandbox_id {} must start with {prefix:?}",
                     request.id
                 ),
             );
+        };
+        let Some(substrate_actors) = state.substrate_actors.as_ref() else {
+            return refuse(
+                StatusCode::CONFLICT,
+                "substrate actor binding is not configured on this controller",
+            );
+        };
+        match substrate_actors.actor_exists(atespace, actor_name).await {
+            Ok(true) => (actor_name.to_owned(), None),
+            Ok(false) => {
+                return refuse(
+                    StatusCode::NOT_FOUND,
+                    format!("no Substrate actor {actor_name} found in atespace {atespace}"),
+                );
+            }
+            Err(e @ DirectoryError::Unreachable { .. }) => {
+                tracing::warn!(pod = %run.pod, reason = %e, "substrate actor bind could not reach ateapi");
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+            }
+            Err(e) => return refuse(StatusCode::CONFLICT, e.to_string()),
         }
-        Err(e @ DirectoryError::Unreachable { .. }) => {
-            tracing::warn!(pod = %run.pod, reason = %e, "sandbox bind could not reach the cluster");
-            return refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
-        }
-        Err(e) => return refuse(StatusCode::CONFLICT, e.to_string()),
+    } else {
+        let namespace = match &state.sandbox_namespace {
+            Ok(ns) => ns.clone(),
+            Err(e) => return refuse(StatusCode::CONFLICT, e.clone()),
+        };
+        let name = match state
+            .directory
+            .sandbox_name(&run.cluster, &namespace, &request.id, &run.pod)
+            .await
+        {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                return refuse(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "no Sandbox with id {} in {namespace} created by this run's gateway",
+                        request.id
+                    ),
+                );
+            }
+            Err(e @ DirectoryError::Unreachable { .. }) => {
+                tracing::warn!(pod = %run.pod, reason = %e, "sandbox bind could not reach the cluster");
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+            }
+            Err(e) => return refuse(StatusCode::CONFLICT, e.to_string()),
+        };
+        (name, Some(namespace))
     };
     let binding = match Binding::new(request, name) {
         Ok(b) => b,
@@ -442,10 +510,11 @@ async fn bind_sandbox(
     match bind(pool, &run, &binding).await {
         Ok(()) => {
             tracing::info!(pod = %run.pod, run_id, sandbox = %sandbox, name = binding.name, "sandbox bound");
-            if let Err(e) = state
-                .directory
-                .adopt(&run.cluster, &namespace, sandbox, &run.pod)
-                .await
+            if let Some(namespace) = adopt_namespace
+                && let Err(e) = state
+                    .directory
+                    .adopt(&run.cluster, &namespace, sandbox, &run.pod)
+                    .await
             {
                 tracing::warn!(pod = %run.pod, sandbox = %sandbox, reason = %e, "the bound sandbox could not be owned by its gateway pod; teardown deletes it by label");
             }
@@ -489,6 +558,7 @@ mod tests {
         SandboxBinding {
             sandbox_id: id.into(),
             workdir: workdir.map(str::to_string),
+            substrate_atespace: None,
         }
     }
 

@@ -78,7 +78,85 @@ pub enum ConfigError {
     Key(#[from] KeyError),
     #[error("{var} is set, but CONTROLLER_AGENT_ISSUER is not; it does nothing without the issuer")]
     NoIssuer { var: &'static str },
+    #[error("CONTROLLER_AGENT_SUBSTRATE_ISSUER entry {entry:?} is invalid: {reason}")]
+    SubstrateIssuer { entry: String, reason: String },
+    #[error("CONTROLLER_AGENT_SUBSTRATE_ISSUER names {0:?} twice; each cluster and issuer once")]
+    SubstrateIssuerTwice(String),
 }
+
+/// Trusted Agent Substrate actor JWT issuer (`ate-idp-server`) for one cluster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubstrateIssuer {
+    pub cluster: String,
+    pub issuer: String,
+    pub jwks_uri: Url,
+}
+
+impl std::str::FromStr for SubstrateIssuer {
+    type Err = ConfigError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (cluster, rest) = raw
+            .split_once('=')
+            .ok_or_else(|| ConfigError::SubstrateIssuer {
+                entry: raw.to_owned(),
+                reason: "expected <cluster>=<issuer_url>[|<jwks_uri>]".to_owned(),
+            })?;
+        let cluster = cluster.trim();
+        if cluster.is_empty() {
+            return Err(ConfigError::SubstrateIssuer {
+                entry: raw.to_owned(),
+                reason: "cluster name is empty".to_owned(),
+            });
+        }
+        let (issuer_raw, jwks_raw) = match rest.split_once('|') {
+            Some((iss, jwks)) => (iss.trim(), Some(jwks.trim())),
+            None => (rest.trim(), None),
+        };
+        let issuer_url = Url::parse(issuer_raw).map_err(|err| ConfigError::SubstrateIssuer {
+            entry: raw.to_owned(),
+            reason: format!("invalid issuer URL {issuer_raw:?}: {err}"),
+        })?;
+        if !matches!(issuer_url.scheme(), "http" | "https") || issuer_url.host_str().is_none() {
+            return Err(ConfigError::SubstrateIssuer {
+                entry: raw.to_owned(),
+                reason: "issuer URL must be http(s) with a host".to_owned(),
+            });
+        }
+        let issuer = issuer_raw.trim_end_matches('/').to_owned();
+        let jwks_str = match jwks_raw {
+            Some(u) if !u.is_empty() => u.to_owned(),
+            Some(_) => {
+                return Err(ConfigError::SubstrateIssuer {
+                    entry: raw.to_owned(),
+                    reason: "jwks URI after '|' is empty".to_owned(),
+                });
+            }
+            None => format!("{issuer}/.well-known/jwks.json"),
+        };
+        let jwks_uri = Url::parse(&jwks_str).map_err(|err| ConfigError::SubstrateIssuer {
+            entry: raw.to_owned(),
+            reason: format!("invalid jwks URI {jwks_str:?}: {err}"),
+        })?;
+        Ok(Self {
+            cluster: cluster.to_owned(),
+            issuer,
+            jwks_uri,
+        })
+    }
+}
+
+/// Verified Agent Substrate actor identity extracted from an `ate-idp-server` JWT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubstrateActor {
+    pub cluster: String,
+    pub atespace: String,
+    pub actor: String,
+    pub subject: String,
+    pub id: SandboxId,
+}
+
+pub const MAX_SUBSTRATE_JWT_LIFETIME_SECS: i64 = 3600;
 
 /// The controller's issuer identifier: an http(s) origin, compared to `iss` and `aud` as an exact
 /// string.
@@ -192,6 +270,7 @@ pub struct AgentIssuerConfig {
     pub token_ttl: TokenTtl,
     /// Each cluster's SPIRE, by cluster and by SVID issuer unique.
     pub spire: Vec<ClusterSpire>,
+    pub substrate_issuers: Vec<SubstrateIssuer>,
     /// The MCP resources a token may be minted for: every server the deploy profile describes, on
     /// each of its clusters ([`AgentIssuerConfig::serving`]).
     pub audiences: Vec<Audience>,
@@ -215,6 +294,7 @@ const DEPENDENT_VARS: &[&str] = &[
     "CONTROLLER_AGENT_PREVIOUS_SIGNING_KEY_FILE",
     "CONTROLLER_AGENT_TOKEN_TTL_SECS",
     "CONTROLLER_AGENT_SPIRE",
+    "CONTROLLER_AGENT_SUBSTRATE_ISSUER",
     "CONTROLLER_AGENT_TOKEN_ENDPOINT",
     "CONTROLLER_PEOPLE_ACCESS_TTL_SECS",
     "CONTROLLER_PEOPLE_CLIENTS_FILE",
@@ -270,12 +350,26 @@ impl AgentIssuerConfig {
                 }
             }
         }
+        let substrate_issuers: Vec<SubstrateIssuer> = match get("CONTROLLER_AGENT_SUBSTRATE_ISSUER")
+        {
+            None => Vec::new(),
+            Some(raw) => parse_list(&raw)?,
+        };
+        let mut seen_sub = std::collections::BTreeSet::new();
+        for entry in &substrate_issuers {
+            for key in [&entry.cluster, &entry.issuer] {
+                if !seen_sub.insert(key.as_str()) {
+                    return Err(ConfigError::SubstrateIssuerTwice(key.clone()));
+                }
+            }
+        }
         Ok(Some(Self {
             issuer: IssuerUrl::parse(&issuer)?,
             signing_key: keys.current,
             previous_key: keys.previous,
             token_ttl,
             spire,
+            substrate_issuers,
             audiences: Vec::new(),
         }))
     }
@@ -362,6 +456,10 @@ pub enum AssertionError {
     Token(#[from] TokenError),
     #[error("assertion iss {0:?} is no trusted cluster's SPIRE")]
     UnknownSpire(String),
+    #[error("assertion iss {0:?} is no trusted Substrate actor JWT issuer")]
+    UnknownSubstrateIssuer(String),
+    #[error("assertion sub {0:?} is not actor/<atespace>/<name>")]
+    NotASubstrateActor(String),
     #[error("assertion aud must be exactly [{expected:?}], got {got}")]
     Audience { expected: String, got: Value },
     #[error("assertion sub {sub:?} is not <gateway>/sandbox/<id> under {prefix}")]
@@ -376,6 +474,10 @@ pub enum AssertionError {
     IssuedInFuture { iat: i64 },
     #[error("assertion lives {lifetime}s, past the {MAX_SVID_LIFETIME_SECS}s maximum")]
     Lifetime { lifetime: i64 },
+    #[error(
+        "substrate actor JWT lives {lifetime}s, past the {MAX_SUBSTRATE_JWT_LIFETIME_SECS}s maximum"
+    )]
+    SubstrateLifetime { lifetime: i64 },
     #[error(transparent)]
     SandboxId(#[from] SandboxIdError),
 }
@@ -510,6 +612,7 @@ impl RunIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Actor {
     Sandbox(Sandbox),
+    SubstrateActor(SubstrateActor),
     /// A command or evaluate task in the run's pod, as the engine named it.
     Task(String),
 }
@@ -589,6 +692,7 @@ pub struct AgentIssuer {
     ttl: TokenTtl,
     /// The SPIRE `CONTROLLER_AGENT_SPIRE` names.
     stated: Vec<Arc<TrustedSpire>>,
+    substrate: Vec<Arc<TrustedSubstrate>>,
     /// The SPIRE discovery has read, a verifier for each made on first use from `keys`.
     directory: SpireDirectory,
     discovered: std::sync::Mutex<Vec<Arc<TrustedSpire>>>,
@@ -604,10 +708,25 @@ struct TrustedSpire {
     svids: Verifier,
 }
 
+struct TrustedSubstrate {
+    config: SubstrateIssuer,
+    tokens: Verifier,
+}
+
 fn trusted(entry: &ClusterSpire, keys: &dyn Fn(&ClusterSpire) -> Jwks) -> Arc<TrustedSpire> {
     Arc::new(TrustedSpire {
         spire: entry.clone(),
         svids: Verifier::new(entry.svid_issuer.clone(), keys(entry)),
+    })
+}
+
+fn trusted_substrate(entry: &SubstrateIssuer) -> Arc<TrustedSubstrate> {
+    Arc::new(TrustedSubstrate {
+        config: entry.clone(),
+        tokens: Verifier::new(
+            entry.issuer.clone(),
+            Jwks::new(reqwest::Client::new(), entry.jwks_uri.clone()),
+        ),
     })
 }
 
@@ -619,8 +738,14 @@ impl AgentIssuer {
             .iter()
             .map(|entry| trusted(entry, &keys))
             .collect();
+        let substrate = cfg
+            .substrate_issuers
+            .iter()
+            .map(trusted_substrate)
+            .collect();
         Self {
             stated,
+            substrate,
             directory: SpireDirectory::default(),
             discovered: Default::default(),
             keys: None,
@@ -652,7 +777,78 @@ impl AgentIssuer {
     /// Whether agent tokens are minted at all: some cluster's SPIRE is named, or discovery looks
     /// for some.
     pub fn serves_agents(&self) -> bool {
-        !self.stated.is_empty() || self.directory.enabled()
+        !self.stated.is_empty() || !self.substrate.is_empty() || self.directory.enabled()
+    }
+
+    pub fn serves_substrate(&self) -> bool {
+        !self.substrate.is_empty()
+    }
+
+    pub async fn substrate_actor(&self, token: &str) -> Result<SubstrateActor, AssertionError> {
+        let issuer = self.issuer.as_str();
+        let claimed = unverified_issuer(token)?;
+        let trusted = self
+            .substrate
+            .iter()
+            .find(|entry| entry.config.issuer == claimed)
+            .ok_or(AssertionError::UnknownSubstrateIssuer(claimed))?;
+        let claims = trusted.tokens.verify(token, &[issuer]).await?;
+        let aud = claims.get("aud").cloned().unwrap_or(Value::Null);
+        let single = match &aud {
+            Value::String(a) => a == issuer,
+            Value::Array(items) => matches!(items.as_slice(), [Value::String(a)] if a == issuer),
+            _ => false,
+        };
+        if !single {
+            return Err(AssertionError::Audience {
+                expected: issuer.to_string(),
+                got: aud,
+            });
+        }
+        let iat = claims
+            .get("iat")
+            .and_then(Value::as_i64)
+            .ok_or(AssertionError::NoIssuedAt)?;
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        let now = i64::try_from(jsonwebtoken::get_current_timestamp()).unwrap_or(i64::MAX);
+        let leeway = i64::try_from(crucible_mcp_auth::verify::LEEWAY_SECS).unwrap_or(0);
+        if iat > now.saturating_add(leeway) {
+            return Err(AssertionError::IssuedInFuture { iat });
+        }
+        let lifetime = exp.saturating_sub(iat);
+        if lifetime > MAX_SUBSTRATE_JWT_LIFETIME_SECS {
+            return Err(AssertionError::SubstrateLifetime { lifetime });
+        }
+        let sub = claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let rest = sub
+            .strip_prefix("actor/")
+            .ok_or_else(|| AssertionError::NotASubstrateActor(sub.to_owned()))?;
+        let (atespace, actor) = rest
+            .split_once('/')
+            .filter(|(ns, name)| {
+                !ns.is_empty()
+                    && !name.is_empty()
+                    && !name.contains('/')
+                    && GatewayId::parse(ns).is_ok()
+                    && GatewayId::parse(name).is_ok()
+            })
+            .ok_or_else(|| AssertionError::NotASubstrateActor(sub.to_owned()))?;
+        let id = SandboxId::parse(&crucible_contract::sandbox::substrate_sandbox_id(
+            atespace, actor,
+        ))?;
+        Ok(SubstrateActor {
+            cluster: trusted.config.cluster.clone(),
+            atespace: atespace.to_owned(),
+            actor: actor.to_owned(),
+            subject: sub.to_owned(),
+            id,
+        })
     }
 
     /// The trusted SPIRE whose JWT-SVIDs `svid_issuer` signs.
@@ -802,6 +998,7 @@ impl AgentIssuer {
         let scope = grant.scopes.join(" ");
         let actor = match &grant.actor {
             Actor::Sandbox(sandbox) => sandbox.spiffe_id.clone(),
+            Actor::SubstrateActor(actor) => actor.subject.clone(),
             Actor::Task(task) => {
                 crucible_contract::task_servers::task_actor(&grant.run.pod_name, task)
             }
@@ -893,7 +1090,7 @@ impl AgentIssuer {
             metadata.token_endpoint_auth_signing_alg_values_supported =
                 crucible_mcp_auth::verify::ACCEPTED_ALGORITHMS.to_vec();
         }
-        if self.audiences.iter().any(|a| a.remote) {
+        if self.audiences.iter().any(|a| a.remote) || self.serves_substrate() {
             metadata
                 .grant_types_supported
                 .push(crucible_contract::task_servers::TOKEN_EXCHANGE_GRANT);
@@ -1917,5 +2114,107 @@ mod tests {
         let minted = issuer.mint(&user_grant, now()).unwrap();
         let claims = verified(&issuer, &minted.access_token).await;
         assert_eq!(claims["owner"], "user:mbonanni");
+    }
+
+    #[tokio::test]
+    async fn substrate_actor_jwt_verifies_subject_and_mints_delegated_mcp_token() {
+        let substrate_key = EcKey::generate();
+        let jwks_uri = serve_jwks(JwkSet {
+            keys: vec![substrate_key.jwk("ate-k1")],
+        })
+        .await;
+        let ate_issuer = "https://ate-idp.example.com";
+        let signing = EcKey::generate();
+        let parsed: SubstrateIssuer = format!("{CLUSTER}={ate_issuer}|{jwks_uri}")
+            .parse()
+            .expect("parse substrate issuer");
+        assert_eq!(parsed.cluster, CLUSTER);
+        assert_eq!(parsed.issuer, ate_issuer);
+        assert_eq!(parsed.jwks_uri, jwks_uri);
+
+        let cfg = AgentIssuerConfig::from_lookup(lookup(&HashMap::from([
+            ("CONTROLLER_AGENT_ISSUER", ISSUER.to_string()),
+            ("CONTROLLER_AGENT_SIGNING_KEY", signing.pem()),
+            (
+                "CONTROLLER_AGENT_SUBSTRATE_ISSUER",
+                format!("{CLUSTER}={ate_issuer}|{jwks_uri}"),
+            ),
+        ])))
+        .expect("config parses")
+        .expect("issuer enabled");
+        let issuer = AgentIssuer::new(cfg, |_: &ClusterSpire| -> crucible_mcp_auth::jwks::Jwks {
+            unreachable!()
+        });
+        assert!(issuer.serves_substrate());
+        assert!(issuer.serves_agents());
+        assert!(
+            issuer
+                .metadata(None)
+                .grant_types_supported
+                .contains(&crucible_contract::task_servers::TOKEN_EXCHANGE_GRANT)
+        );
+
+        let iat = now();
+        let good_jwt = testing::sign(
+            &substrate_key,
+            "ate-k1",
+            &json!({
+                "iss": ate_issuer,
+                "sub": "actor/crucible-spike/act-demo-0123456789abcdef",
+                "aud": [ISSUER],
+                "iat": iat,
+                "nbf": iat.saturating_sub(60),
+                "exp": iat + 600,
+                "jti": "jti-1",
+            }),
+        );
+        let actor = issuer
+            .substrate_actor(&good_jwt)
+            .await
+            .expect("valid substrate actor jwt");
+        assert_eq!(actor.cluster, CLUSTER);
+        assert_eq!(actor.atespace, "crucible-spike");
+        assert_eq!(actor.actor, "act-demo-0123456789abcdef");
+        assert_eq!(
+            actor.id.as_str(),
+            "crucible-spike.act-demo-0123456789abcdef"
+        );
+
+        let bad_sub = testing::sign(
+            &substrate_key,
+            "ate-k1",
+            &json!({
+                "iss": ate_issuer,
+                "sub": "worker-for-actor/crucible-spike/act-demo",
+                "aud": [ISSUER],
+                "iat": iat,
+                "exp": iat + 600,
+            }),
+        );
+        assert!(matches!(
+            issuer.substrate_actor(&bad_sub).await,
+            Err(AssertionError::NotASubstrateActor(_))
+        ));
+
+        let grant = AgentGrant {
+            launcher: "wseaton".into(),
+            actor: Actor::SubstrateActor(actor),
+            run: run(Some("user:wseaton"), None),
+            audience: KUEUE.into(),
+            scopes: vec![SCOPE_READ.into()],
+            kube: RunIdentity {
+                user: "crucible:run:crucible-run-brave-otter".into(),
+                groups: vec!["crucible:runs".into()],
+            },
+            namespaces: vec!["team-e2e".into()],
+            pull_secrets: Vec::new(),
+        };
+        let minted = issuer.mint(&grant, iat).expect("mint mcp token");
+        let claims = verified(&issuer, &minted.access_token).await;
+        assert_eq!(claims["sub"], "wseaton");
+        assert_eq!(
+            claims["act"]["sub"],
+            "actor/crucible-spike/act-demo-0123456789abcdef"
+        );
     }
 }

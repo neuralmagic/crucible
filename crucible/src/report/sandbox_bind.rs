@@ -115,6 +115,7 @@ mod tests {
         crucible_contract::sandbox::SandboxBinding {
             sandbox_id: "sbx-1".into(),
             workdir: Some("/sandbox/repo".into()),
+            substrate_atespace: None,
         }
     }
 

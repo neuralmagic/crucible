@@ -7,6 +7,9 @@
 use crucible::knobs::Harness;
 use crucible::manifest::OpenshellCfg;
 use crucible::openshell::policy::{default_endpoints, resolve_endpoints};
+use crucible_contract::agent_servers::{ENV_AGENT_SERVERS, decode as decode_agent_servers};
+use crucible_contract::sandbox::{ENV_AGENT_SVID_AUDIENCE, ENV_AGENT_TOKEN_ENDPOINT};
+use crucible_contract::task_servers::ACCESS_TOKEN_TYPE;
 use serde::{Deserialize, Serialize};
 
 /// Permitted HTTP access level on an allowed egress destination.
@@ -54,6 +57,104 @@ pub(crate) struct SubstrateEgressPolicy {
     pub deny: Vec<EgressRule>,
 }
 
+/// One controller-granted MCP server reaching out through `atenet-egress` token exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubstrateMcpGrant {
+    pub name: String,
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub is_https: bool,
+    pub scopes: Vec<String>,
+}
+
+/// RFC 8693 token exchange parameters for `atenet-egress` `TokenExchangeSource`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubstrateTokenExchange {
+    pub token_url: String,
+    pub subject_audience: String,
+}
+
+/// Granted MCP servers and token-exchange coordinates for one Substrate turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubstrateMcpConfig {
+    pub grants: Vec<SubstrateMcpGrant>,
+    pub token_exchange: Option<SubstrateTokenExchange>,
+}
+
+impl SubstrateMcpConfig {
+    pub(crate) fn from_env() -> Result<Self, EgressCompileError> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub(crate) fn from_lookup(
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self, EgressCompileError> {
+        let non_empty =
+            |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let raw_servers = non_empty(lookup(ENV_AGENT_SERVERS)).unwrap_or_default();
+        let servers = decode_agent_servers(&raw_servers).map_err(|err| {
+            EgressCompileError::InvalidMcpConfig {
+                reason: format!("invalid {ENV_AGENT_SERVERS}: {err}"),
+            }
+        })?;
+        if servers.is_empty() {
+            return Ok(Self::default());
+        }
+        let token_url = non_empty(lookup(ENV_AGENT_TOKEN_ENDPOINT)).ok_or_else(|| {
+            EgressCompileError::InvalidMcpConfig {
+                reason: format!(
+                    "{ENV_AGENT_SERVERS} is set but {ENV_AGENT_TOKEN_ENDPOINT} is missing"
+                ),
+            }
+        })?;
+        let subject_audience = non_empty(lookup(ENV_AGENT_SVID_AUDIENCE)).ok_or_else(|| {
+            EgressCompileError::InvalidMcpConfig {
+                reason: format!(
+                    "{ENV_AGENT_SERVERS} is set but {ENV_AGENT_SVID_AUDIENCE} is missing"
+                ),
+            }
+        })?;
+        let mut grants = Vec::with_capacity(servers.len());
+        for server in servers {
+            let (host, port) =
+                crucible::openshell::http_host_port(&server.url).map_err(|reason| {
+                    EgressCompileError::InvalidMcpConfig {
+                        reason: format!(
+                            "MCP server {} URL {:?}: {reason}",
+                            server.name, server.url
+                        ),
+                    }
+                })?;
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            if !is_valid_substrate_hostname(&host) {
+                return Err(EgressCompileError::InvalidMcpConfig {
+                    reason: format!(
+                        "MCP server {} host {host:?} is not a valid Substrate DNS hostname",
+                        server.name
+                    ),
+                });
+            }
+            let is_https = server.url.starts_with("https://");
+            grants.push(SubstrateMcpGrant {
+                name: server.name.to_string(),
+                url: server.url,
+                host,
+                port,
+                is_https,
+                scopes: server.scopes,
+            });
+        }
+        Ok(Self {
+            grants,
+            token_exchange: Some(SubstrateTokenExchange {
+                token_url,
+                subject_audience,
+            }),
+        })
+    }
+}
+
 /// Why a turn's egress policy could not be compiled for `atenet-egress`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum EgressCompileError {
@@ -64,6 +165,10 @@ pub(crate) enum EgressCompileError {
     TlsSkipUnsupported { endpoint: String },
     #[error("invalid egress endpoint {entry:?}: {reason}")]
     InvalidEndpoint { entry: String, reason: &'static str },
+    #[error("invalid substrate MCP auth configuration: {reason}")]
+    InvalidMcpConfig { reason: String },
+    #[error("atenet-egress TokenExchangeSource requires an https:// token_url, got {token_url:?}")]
+    InsecureTokenUrl { token_url: String },
 }
 
 fn is_valid_dns_label(label: &str) -> bool {
@@ -192,9 +297,82 @@ impl SubstrateEgressPolicy {
         crucible_contract::artifact::sha256_hex(&json)
     }
 
+    #[cfg(test)]
     pub(crate) fn to_proto_rules(&self) -> Vec<crucible::ateapi::EgressRule> {
+        self.to_proto_rules_with_mcp(&SubstrateMcpConfig::default())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn to_proto_rules_with_mcp(
+        &self,
+        mcp: &SubstrateMcpConfig,
+    ) -> Result<Vec<crucible::ateapi::EgressRule>, EgressCompileError> {
         let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::with_capacity(self.allow.len());
+        let mut out = Vec::with_capacity(self.allow.len() + mcp.grants.len());
+        if !mcp.grants.is_empty() {
+            let exchange = mcp.token_exchange.as_ref().ok_or_else(|| {
+                EgressCompileError::InvalidMcpConfig {
+                    reason: "MCP grants require token_exchange coordinates".to_owned(),
+                }
+            })?;
+            if !exchange.token_url.starts_with("https://") {
+                return Err(EgressCompileError::InsecureTokenUrl {
+                    token_url: exchange.token_url.clone(),
+                });
+            }
+            for grant in &mcp.grants {
+                let host = grant.host.trim_end_matches('.').to_ascii_lowercase();
+                if !seen.insert((host.clone(), grant.port)) {
+                    continue;
+                }
+                let ports = Some(crucible::ateapi::Ports {
+                    numbers: vec![i32::from(grant.port)],
+                });
+                let hostnames = vec![host];
+                let effects = Some(crucible::ateapi::HttpRuleEffects {
+                    replace_headers: vec![crucible::ateapi::CredentialHeader {
+                        header: "Authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                        credential_uri: String::new(),
+                        actor_jwt: None,
+                        token_exchange: Some(crucible::ateapi::TokenExchangeSource {
+                            token_url: exchange.token_url.clone(),
+                            subject_actor_jwt: Some(crucible::ateapi::ActorJwtSource {
+                                audiences: vec![exchange.subject_audience.clone()],
+                                expiration_seconds: 300,
+                            }),
+                            resources: Vec::new(),
+                            audiences: vec![grant.url.clone()],
+                            scopes: grant.scopes.clone(),
+                            requested_token_type: ACCESS_TOKEN_TYPE.to_owned(),
+                            additional_parameters: Vec::new(),
+                        }),
+                    }],
+                });
+                let proto_rule = if grant.is_https {
+                    crucible::ateapi::EgressRule {
+                        http: None,
+                        https: Some(crucible::ateapi::HttpsRule {
+                            hostnames,
+                            ports,
+                            effects,
+                        }),
+                        tls_passthrough: None,
+                    }
+                } else {
+                    crucible::ateapi::EgressRule {
+                        http: Some(crucible::ateapi::HttpRule {
+                            hostnames,
+                            ports,
+                            effects,
+                        }),
+                        https: None,
+                        tls_passthrough: None,
+                    }
+                };
+                out.push(proto_rule);
+            }
+        }
         for rule in &self.allow {
             let host = rule.host.trim_end_matches('.').to_ascii_lowercase();
             if !seen.insert((host.clone(), rule.port)) {
@@ -226,7 +404,7 @@ impl SubstrateEgressPolicy {
             };
             out.push(proto_rule);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -361,5 +539,54 @@ mod tests {
                 .map(|p| &p.numbers),
             Some(&vec![80])
         );
+    }
+
+    #[test]
+    fn compiles_mcp_grants_into_token_exchange_effects_and_refuses_http_token_url() {
+        let cfg = OpenshellCfg {
+            endpoints: vec!["mcp.example.com:443:full".into()],
+            inherit_defaults: false,
+            ..OpenshellCfg::default()
+        };
+        let policy = SubstrateEgressPolicy::compile("ns", "act-1", &cfg, Harness::Pi)
+            .expect("compile policy");
+        let mcp = crate::substrate::egress::SubstrateMcpConfig {
+            grants: vec![crate::substrate::egress::SubstrateMcpGrant {
+                name: "kueue".into(),
+                url: "https://mcp.example.com:443/mcp".into(),
+                host: "mcp.example.com".into(),
+                port: 443,
+                is_https: true,
+                scopes: vec!["kueue.read".into()],
+            }],
+            token_exchange: Some(crate::substrate::egress::SubstrateTokenExchange {
+                token_url: "https://controller.example.com/oauth/token".into(),
+                subject_audience: "https://controller.example.com".into(),
+            }),
+        };
+        let rules = policy
+            .to_proto_rules_with_mcp(&mcp)
+            .expect("compile with mcp");
+        assert_eq!(rules.len(), 1);
+        let https = rules[0].https.as_ref().expect("https rule for MCP");
+        let header = &https.effects.as_ref().expect("effects").replace_headers[0];
+        assert_eq!(header.header, "Authorization");
+        assert_eq!(header.prefix, "Bearer ");
+        let ex = header.token_exchange.as_ref().expect("token_exchange");
+        assert_eq!(ex.token_url, "https://controller.example.com/oauth/token");
+        assert_eq!(ex.audiences, vec!["https://mcp.example.com:443/mcp"]);
+        assert_eq!(ex.scopes, vec!["kueue.read"]);
+
+        let insecure = crate::substrate::egress::SubstrateMcpConfig {
+            token_exchange: Some(crate::substrate::egress::SubstrateTokenExchange {
+                token_url: "http://controller.local/oauth/token".into(),
+                subject_audience: "http://controller.local".into(),
+            }),
+            ..mcp
+        };
+        assert!(matches!(
+            policy.to_proto_rules_with_mcp(&insecure).unwrap_err(),
+            EgressCompileError::InsecureTokenUrl { .. }
+        ));
     }
 }

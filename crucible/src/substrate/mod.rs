@@ -22,7 +22,10 @@ use crate::agent::agent_session::SessionTurn;
 use crate::agent::event::{AgentEvent, RawStream, cost_of};
 use crate::agent::turn::{TurnFailure, TurnOutcome};
 use crate::args::{Paths, SandboxTurn};
-use crate::substrate::egress::{EgressCompileError, SubstrateEgressPolicy};
+use crate::report::sandbox_bind::{BindTarget, bind_sandbox};
+use crate::substrate::egress::{
+    EgressCompileError, SubstrateEgressPolicy, SubstrateMcpConfig, SubstrateMcpGrant,
+};
 
 /// Borrowed inputs for one Agent Substrate turn.
 pub(crate) struct TurnInput<'a> {
@@ -158,6 +161,8 @@ pub(crate) enum SubstrateError {
     },
     #[error("agent inside substrate actor exited with code {code}")]
     AgentExit { code: i32 },
+    #[error("substrate actor sandbox binding failed: {message}")]
+    SandboxBind { message: String },
     #[error(transparent)]
     Egress(#[from] EgressCompileError),
     #[error("{}", .0.note())]
@@ -345,7 +350,9 @@ async fn ensure_actor_running(
     client: &AteApiClient,
     cfg: &SubstrateConfig,
     actor_name: &str,
-    egress: &SubstrateEgressPolicy,
+    egress_rules: Vec<crucible::ateapi::EgressRule>,
+    bind_target: Option<&BindTarget>,
+    bind_required: bool,
     is_resume: bool,
 ) -> Result<(), SubstrateError> {
     let actor = if is_resume {
@@ -373,8 +380,27 @@ async fn ensure_actor_running(
         }
     };
 
+    if bind_required {
+        let Some(target) = bind_target else {
+            return Err(SubstrateError::SandboxBind {
+                message: "CRUCIBLE_AGENT_SERVERS is set but controller run bind env is missing"
+                    .to_owned(),
+            });
+        };
+        let binding = crucible_contract::sandbox::SandboxBinding {
+            sandbox_id: crucible_contract::sandbox::substrate_sandbox_id(&cfg.atespace, actor_name),
+            workdir: Some("/tmp/crucible-turns".to_owned()),
+            substrate_atespace: Some(cfg.atespace.clone()),
+        };
+        bind_sandbox(target, &binding)
+            .await
+            .map_err(|err| SubstrateError::SandboxBind {
+                message: err.to_string(),
+            })?;
+    }
+
     let _ = client
-        .upsert_actor_egress_policy(&cfg.atespace, actor_name, egress.to_proto_rules())
+        .upsert_actor_egress_policy(&cfg.atespace, actor_name, egress_rules)
         .await
         .map_err(|err| ateapi_err("UpsertActorEgressPolicy", err))?;
 
@@ -480,6 +506,7 @@ struct RouterTarget<'a> {
     ca_file: Option<&'a str>,
     client_cert_file: Option<&'a str>,
     client_key_file: Option<&'a str>,
+    mcp_grants: &'a [SubstrateMcpGrant],
     retry: RouterRetryPolicy,
 }
 
@@ -632,6 +659,19 @@ async fn stream_router_turn(
             env.insert("TRACESTATE".to_owned(), ts.clone());
         }
     }
+    let mcp_servers: Vec<serde_json::Value> = target
+        .mcp_grants
+        .iter()
+        .map(|grant| {
+            serde_json::json!({
+                "name": grant.name,
+                "url": grant.url,
+                "headers": {
+                    "Authorization": "Bearer substrate-egress-injected",
+                },
+            })
+        })
+        .collect();
     let payload = serde_json::json!({
         "prompt": req.prompt,
         "json": req.json,
@@ -639,6 +679,7 @@ async fn stream_router_turn(
         "harness": req.turn.agent.harness.as_str(),
         "model": req.turn.agent.model,
         "env": env,
+        "mcp_servers": mcp_servers,
     });
 
     let http = build_router_http_client(
@@ -744,6 +785,18 @@ pub(crate) async fn execute_turn(
     execute_turn_with_retry(cfg, RouterRetryPolicy::default(), req, redactor, sink).await
 }
 
+pub(crate) async fn execute_turn_with_retry(
+    cfg: &SubstrateConfig,
+    retry: RouterRetryPolicy,
+    req: &TurnInput<'_>,
+    redactor: &Redactor,
+    sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
+) -> Result<f64, (f64, SubstrateError)> {
+    let mcp = SubstrateMcpConfig::from_env().map_err(|err| (0.0, SubstrateError::from(err)))?;
+    let bind_target = BindTarget::from_env();
+    execute_turn_with_mcp(cfg, retry, &mcp, bind_target.as_ref(), req, redactor, sink).await
+}
+
 #[tracing::instrument(
     name = "substrate_turn",
     skip_all,
@@ -762,9 +815,11 @@ pub(crate) async fn execute_turn(
         turn = req.session.map(|s| s.completed_turns + 1).unwrap_or(1),
     )
 )]
-pub(crate) async fn execute_turn_with_retry(
+pub(crate) async fn execute_turn_with_mcp(
     cfg: &SubstrateConfig,
     retry: RouterRetryPolicy,
+    mcp: &SubstrateMcpConfig,
+    bind_target: Option<&BindTarget>,
     req: &TurnInput<'_>,
     redactor: &Redactor,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
@@ -780,6 +835,9 @@ pub(crate) async fn execute_turn_with_retry(
         req.turn.agent.harness,
     )
     .map_err(|err| (0.0, SubstrateError::from(err)))?;
+    let egress_rules = egress
+        .to_proto_rules_with_mcp(mcp)
+        .map_err(|err| (0.0, SubstrateError::from(err)))?;
     let egress_digest = egress.digest();
     let span = tracing::Span::current();
     span.record("actor", actor_name.as_str());
@@ -790,6 +848,7 @@ pub(crate) async fn execute_turn_with_retry(
         worker_pool = cfg.worker_pool.as_deref().unwrap_or(""),
         allow_rules = egress.allow.len(),
         deny_rules = egress.deny.len(),
+        mcp_grants = mcp.grants.len(),
         egress_digest = egress_digest.as_str(),
         "compiled atenet-egress policy for substrate actor"
     );
@@ -818,7 +877,15 @@ pub(crate) async fn execute_turn_with_retry(
 
     with_deadline(
         deadline,
-        ensure_actor_running(&client, cfg, &actor_name, &egress, is_resume),
+        ensure_actor_running(
+            &client,
+            cfg,
+            &actor_name,
+            egress_rules,
+            bind_target,
+            !mcp.grants.is_empty(),
+            is_resume,
+        ),
     )
     .await
     .map_err(|err| (0.0, err))?;
@@ -837,6 +904,7 @@ pub(crate) async fn execute_turn_with_retry(
                         ca_file: cfg.ca_file.as_deref(),
                         client_cert_file: cfg.client_cert_file.as_deref(),
                         client_key_file: cfg.client_key_file.as_deref(),
+                        mcp_grants: &mcp.grants,
                         retry,
                     },
                     req,
@@ -1956,6 +2024,105 @@ mod tests {
                 "MintActorCertificate:act-1".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_with_mcp_binds_actor_and_pushes_token_exchange_egress_policy() {
+        let fake = FakeAteApi::default();
+        let endpoint = fake.serve().await;
+        let (bind_url, seen_bind) = spawn_fake_router("204 No Content", "");
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-smoke".into(),
+            worker_pool: None,
+            router_url: None,
+            actor_port: DEFAULT_ACTOR_PORT,
+            ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
+            tls_domain: None,
+            token: None,
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let session = SessionTurn {
+            logical_name: "work".into(),
+            provider_id: "sess-mcp-1".into(),
+            completed_turns: 0,
+        };
+        let expected_actor = actor_name_for_key(&session.provider_id);
+        let req = TurnInput {
+            turn: &turn,
+            paths: &paths,
+            prompt: "call mcp",
+            json: true,
+            session: Some(&session),
+            deadline: None,
+            disposition: Disposition::Destroy,
+        };
+        let mcp = crate::substrate::egress::SubstrateMcpConfig {
+            grants: vec![crate::substrate::egress::SubstrateMcpGrant {
+                name: "kueue".into(),
+                url: "https://kueue.example.com:443/mcp".into(),
+                host: "kueue.example.com".into(),
+                port: 443,
+                is_https: true,
+                scopes: vec!["kueue.read".into()],
+            }],
+            token_exchange: Some(crate::substrate::egress::SubstrateTokenExchange {
+                token_url: "https://controller.example.com/oauth/token".into(),
+                subject_audience: "https://controller.example.com".into(),
+            }),
+        };
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+
+        let (_, err) = crate::substrate::execute_turn_with_mcp(
+            &cfg,
+            RouterRetryPolicy::default(),
+            &mcp,
+            None,
+            &req,
+            &redactor,
+            &mut |_, _, _| {},
+        )
+        .await
+        .expect_err("missing bind target must fail closed");
+        assert!(matches!(err, SubstrateError::SandboxBind { .. }));
+
+        let target = crucible::controller::RunEndpoint::new(bind_url, "run-mcp-1", "pod-tok-1");
+        let cost = crate::substrate::execute_turn_with_mcp(
+            &cfg,
+            RouterRetryPolicy::default(),
+            &mcp,
+            Some(&target),
+            &req,
+            &redactor,
+            &mut |_, _, _| {},
+        )
+        .await
+        .expect("turn with mcp succeeds");
+        assert_eq!(cost, 0.0);
+        let bound_requests = seen_bind.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(bound_requests.len(), 1);
+        assert_eq!(
+            bound_requests[0].0,
+            "POST /api/sandbox-bindings/runs/run-mcp-1 HTTP/1.1"
+        );
+        let stored_policy = fake
+            .lock()
+            .egress_policies
+            .get(&expected_actor)
+            .cloned()
+            .expect("egress policy stored");
+        assert!(stored_policy.rules.iter().any(|r| {
+            r.https
+                .as_ref()
+                .and_then(|h| h.effects.as_ref())
+                .is_some_and(|e| e.replace_headers.iter().any(|h| h.token_exchange.is_some()))
+        }));
     }
 
     #[tokio::test]

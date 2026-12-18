@@ -377,6 +377,7 @@ async fn serve_controller(
         previous_key: None,
         token_ttl: Default::default(),
         spire: vec![spire],
+        substrate_issuers: Vec::new(),
         audiences: vec![Audience {
             server: "kueue".to_string(),
             resource: RESOURCE.to_string(),
@@ -395,6 +396,7 @@ async fn serve_controller(
         pool: pool.clone(),
         profile: Arc::new(crucible::deploy::DeployProfile::load(&env.profile).unwrap()),
         directory: Arc::new(KubeDirectory(clusters)),
+        substrate_actors: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

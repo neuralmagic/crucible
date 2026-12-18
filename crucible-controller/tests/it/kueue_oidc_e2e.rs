@@ -208,6 +208,7 @@ kube_authz = "openshift"
             .parse()
             .unwrap(),
         ],
+        substrate_issuers: Vec::new(),
         audiences: vec![Audience {
             server: "kueue".to_string(),
             resource: RESOURCE.to_string(),
@@ -235,6 +236,7 @@ kube_authz = "openshift"
                 None,
             )),
         )),
+        substrate_actors: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

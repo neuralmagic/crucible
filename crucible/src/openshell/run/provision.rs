@@ -157,6 +157,7 @@ pub(crate) async fn bind_sandbox(
             let binding = crucible_contract::sandbox::SandboxBinding {
                 sandbox_id,
                 workdir: Some(SandboxLayout::workdir(basename)),
+                substrate_atespace: None,
             };
             crate::report::sandbox_bind::bind_sandbox(&target, &binding).await
         }

@@ -13,6 +13,12 @@ pub struct SandboxBinding {
     /// The absolute path the workspace is uploaded to inside the sandbox; the `workdir` claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substrate_atespace: Option<String>,
+}
+
+pub fn substrate_sandbox_id(atespace: &str, actor: &str) -> String {
+    format!("{atespace}.{actor}")
 }
 
 /// The controller's agent token endpoint, which sandbox supervisors exchange their JWT-SVIDs at
