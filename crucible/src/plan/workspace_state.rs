@@ -114,40 +114,40 @@ impl CheckpointSlot {
             );
             return Ok(());
         }
-        let descends = match crucible_vcs::vcs::descends(&self.root, &new, &checkpoint) {
-            Ok(descends) => descends,
-            Err(e) => {
+        let mut patch_bytes: Option<usize> = None;
+        if let Some(record) = on_commit.as_mut() {
+            let descends = match crucible_vcs::vcs::descends(&self.root, &new, &checkpoint) {
+                Ok(descends) => descends,
+                Err(e) => {
+                    tracing::warn!(
+                        task = %task_name,
+                        scope,
+                        root = %self.root.display(),
+                        checkpoint = %checkpoint,
+                        head = %new,
+                        reason = %e,
+                        "checking task commit graph failed"
+                    );
+                    let _ = self.restore(keep_extra, injects);
+                    return Err(format!("checking {task_name}'s commit graph failed: {e:#}"));
+                }
+            };
+            if !descends {
                 tracing::warn!(
                     task = %task_name,
                     scope,
                     root = %self.root.display(),
                     checkpoint = %checkpoint,
                     head = %new,
-                    reason = %e,
-                    "checking task commit graph failed"
+                    reason = "history_rewrite",
+                    "refused task that rewrote workspace history and restored checkpoint"
                 );
                 let _ = self.restore(keep_extra, injects);
-                return Err(format!("checking {task_name}'s commit graph failed: {e:#}"));
+                return Err(format!(
+                    "{task_name} rewrote the workspace history: commit {new} does not descend from \
+                     the run's checkpoint {checkpoint}; a run must build on its settled tasks"
+                ));
             }
-        };
-        if !descends {
-            tracing::warn!(
-                task = %task_name,
-                scope,
-                root = %self.root.display(),
-                checkpoint = %checkpoint,
-                head = %new,
-                reason = "history_rewrite",
-                "refused task that rewrote workspace history and restored checkpoint"
-            );
-            let _ = self.restore(keep_extra, injects);
-            return Err(format!(
-                "{task_name} rewrote the workspace history: commit {new} does not descend from \
-                 the run's checkpoint {checkpoint}; a run must build on its settled tasks"
-            ));
-        }
-        let mut patch_bytes: Option<usize> = None;
-        if let Some(record) = on_commit.as_mut() {
             let patch = match crucible_vcs::vcs::patch_between(&self.root, &checkpoint, &new) {
                 Ok(patch) => patch,
                 Err(e) => {
@@ -694,8 +694,8 @@ mod tests {
     }
 
     #[test]
-    fn a_history_rewrite_in_a_block_worktree_is_refused_and_rolled_back() {
-        let (dir, paths) = scratch("block-rewrite");
+    fn a_passing_task_in_a_block_worktree_may_switch_branches_and_advances_checkpoint() {
+        let (dir, paths) = scratch("block-branch-switch");
         let mut ws = WorkspaceState::default();
         let root = ws.prepare_block_attempt(&paths, "blk", 1, None).unwrap();
         let base = crucible_vcs::vcs::head_sha(&root).unwrap();
@@ -703,19 +703,24 @@ mod tests {
         std::fs::write(root.join("step1.txt"), "v1\n").unwrap();
         ws.settle(&paths, &task("blk/step1", Some("blk")), true)
             .unwrap();
-        let cp1 = crucible_vcs::vcs::head_sha(&root).unwrap();
 
         crucible_vcs::git_memory::restore(&root, &base, &[]).unwrap();
-        std::fs::write(root.join("rewritten.txt"), "nope\n").unwrap();
-        crucible_vcs::git_memory::snapshot(&root, "rewritten").unwrap();
+        std::fs::write(root.join("target.txt"), "branch\n").unwrap();
+        let target_sha = crucible_vcs::git_memory::snapshot(&root, "target branch").unwrap();
 
-        let err = ws
-            .settle(&paths, &task("blk/step2", Some("blk")), true)
-            .unwrap_err();
-        assert!(err.contains("rewrote the workspace history"), "{err}");
-        assert_eq!(crucible_vcs::vcs::head_sha(&root).unwrap(), cp1);
-        assert!(root.join("step1.txt").exists());
-        assert!(!root.join("rewritten.txt").exists());
+        ws.settle(&paths, &task("blk/align_target", Some("blk")), true)
+            .unwrap();
+        assert_eq!(crucible_vcs::vcs::head_sha(&root).unwrap(), target_sha);
+        assert!(root.join("target.txt").exists());
+        assert!(!root.join("step1.txt").exists());
+
+        std::fs::write(root.join("failed.txt"), "bad\n").unwrap();
+        crucible_vcs::git_memory::snapshot(&root, "bad commit").unwrap();
+        ws.settle(&paths, &task("blk/next", Some("blk")), false)
+            .unwrap();
+        assert_eq!(crucible_vcs::vcs::head_sha(&root).unwrap(), target_sha);
+        assert!(root.join("target.txt").exists());
+        assert!(!root.join("failed.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
