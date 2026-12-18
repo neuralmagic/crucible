@@ -298,9 +298,6 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
     }
 }
 
-/// Dispatch the launch as an Agent Substrate actor via `ateapi.Control`, wake it onto a warm
-/// worker pool slot, and when `CRUCIBLE_SUBSTRATE_ROUTER_URL` is set stream its `session.jsonl`
-/// over `atenet-router` into the run's live session file for Desktop.
 async fn start_substrate(
     db: &Db,
     cfg: &ControllerCfg,

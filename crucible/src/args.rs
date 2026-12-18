@@ -111,10 +111,8 @@ pub(crate) struct Args {
     /// Sandbox image for `--agent-backend openshell` (the domain's agent toolbox baked in).
     #[arg(long)]
     pub sandbox_image: Option<String>,
-    /// Agent Substrate `ActorTemplate` override from a named `[agent.sandbox.<name>]`. No CLI flag.
     #[arg(skip)]
     pub substrate_actor_template: Option<String>,
-    /// Agent Substrate `WorkerPool` override from a named `[agent.sandbox.<name>]`. No CLI flag.
     #[arg(skip)]
     pub substrate_worker_pool: Option<String>,
     /// OpenShell compute driver: `podman` (default, nests the sandbox inside the loop pod) or

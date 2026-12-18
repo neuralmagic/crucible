@@ -124,10 +124,7 @@ openshell-core.workspace = true
 openshell-policy.workspace = true
 prost = "0.14"
 prost-types.workspace = true
-# `tls-ring` is load-bearing: without an explicit provider feature tonic relies on the
-# process-default rustls CryptoProvider, which is ambiguous in this dep graph (both ring and
-# aws-lc-rs are compiled in) and panics at channel construction.
-tonic = { workspace = true, features = ["tls-ring"] }
+tonic.workspace = true
 tonic-prost = "0.14"
 # The loop pod's JWT-SVID from the SPIFFE Workload API, which the engine presents beside the
 # run's pod token for task tokens. Same tonic and prost as the gateway client.

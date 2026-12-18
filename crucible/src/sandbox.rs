@@ -15,19 +15,12 @@ use crate::manifest::{AgentBackend, OpenshellCfg, RelayFile};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxCapability {
-    /// Host/port deny-by-default egress allowlist and deny overrides.
     EgressAllowlist,
-    /// Per-executable egress restrictions (`binaries` / `deny_binaries`).
     PerBinaryEgress,
-    /// Filesystem confinement outside the workspace (`read_only_paths`).
     FsConfinement,
-    /// Post-turn sweep of blocked egress attempts into session telemetry.
     DenialTelemetry,
-    /// Per-sandbox or per-actor identity attestation bound at the controller.
     WorkloadAttestation,
-    /// Out-of-band file relay for credentials without persisting raw secrets in snapshots.
     CredentialRelay,
-    /// Suspending and restoring sandbox RAM and filesystem state across turns.
     Checkpointing,
 }
 
@@ -74,7 +67,6 @@ impl SandboxCapabilities {
         self.caps.iter().copied()
     }
 
-    /// Guarantees enforced by the OpenShell gateway backend.
     pub fn openshell() -> Self {
         Self::from_iter([
             SandboxCapability::EgressAllowlist,
@@ -86,12 +78,6 @@ impl SandboxCapabilities {
         ])
     }
 
-    /// Guarantees enforced by an Agent Substrate backend (`atenet` L7 egress, per-actor
-    /// attestation, and `atelet` Zstd checkpoint/restore).
-    ///
-    /// Raw file relays are intentionally withheld: Substrate checkpoints actor disk and RAM to
-    /// object storage, so credentials must stay behind external brokers rather than inside the
-    /// actor filesystem.
     pub fn substrate() -> Self {
         Self::from_iter([
             SandboxCapability::EgressAllowlist,
@@ -100,7 +86,6 @@ impl SandboxCapabilities {
         ])
     }
 
-    /// Guarantees enforced by `backend`, or `None` for non-sandboxed backends (`local`, `command`).
     pub fn for_backend(backend: AgentBackend) -> Option<Self> {
         match backend {
             AgentBackend::Openshell => Some(Self::openshell()),
@@ -114,9 +99,7 @@ impl SandboxCapabilities {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
-    /// Tear the sandbox down permanently.
     Destroy,
-    /// Checkpoint and suspend the sandbox so a subsequent turn can resume it.
     Hibernate,
 }
 
@@ -154,8 +137,6 @@ pub struct PolicyRequirements {
 }
 
 impl PolicyRequirements {
-    /// Derive the capabilities required to enforce `policy` and deliver `relays` without silent
-    /// degradation.
     pub fn from_turn_policy(policy: &OpenshellCfg, relays: &[RelayFile]) -> Self {
         let mut items = Vec::new();
         if !policy.inherit_defaults
@@ -194,7 +175,6 @@ impl PolicyRequirements {
     }
 }
 
-/// Why a substrate refused to run a turn whose policy exceeds its enforced guarantees.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
     "sandbox backend {backend} cannot enforce {missing}; remove those manifest declarations or \
@@ -206,8 +186,6 @@ pub struct CapabilityRefusal {
     missing: String,
 }
 
-/// Verify that `caps` satisfies every requirement in `reqs`. Fails closed on the first missing
-/// capability set, naming the backend and every unsatisfied requirement.
 pub fn admit_policy(
     backend: AgentBackend,
     caps: &SandboxCapabilities,

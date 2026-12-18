@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use opentelemetry::propagation::Injector;
 use prost::Message;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::{Channel, Endpoint};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 struct MetadataInjector<'a>(&'a mut MetadataMap);
@@ -188,13 +188,9 @@ struct DeleteActorRequest {
 /// Connection parameters for [`AteApiClient`].
 #[derive(Clone, Debug)]
 pub struct AteApiConfig {
-    /// gRPC endpoint URI (e.g. `https://api.ate-system.svc:443` or `https://127.0.0.1:8443`).
     pub endpoint: String,
-    /// PEM-encoded CA certificate from `configmap/ateapi-ca` (when connecting over TLS).
     pub ca_pem: Option<Vec<u8>>,
-    /// TLS SNI / server name override (e.g. `api.ate-system.svc` when port-forwarded).
     pub tls_domain: Option<String>,
-    /// Kubernetes ServiceAccount JWT with audience `api.ate-system.svc`.
     pub bearer_token: Option<String>,
 }
 
@@ -222,26 +218,27 @@ impl AteApiClient {
         fields(endpoint = %cfg.endpoint, tls_domain = cfg.tls_domain.as_deref().unwrap_or(""))
     )]
     pub async fn connect(cfg: AteApiConfig) -> Result<Self> {
-        let mut ep = Endpoint::from_shared(cfg.endpoint.clone())
-            .with_context(|| format!("parsing ateapi endpoint {}", cfg.endpoint))?
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(60));
-        if cfg.endpoint.starts_with("https://") {
-            let mut tls = ClientTlsConfig::new();
-            if let Some(ca) = cfg.ca_pem {
-                tls = tls.ca_certificate(Certificate::from_pem(ca));
-            }
-            if let Some(domain) = cfg.tls_domain {
-                tls = tls.domain_name(domain);
-            }
-            ep = ep
-                .tls_config(tls)
-                .context("configuring TLS for ateapi client")?;
-        }
-        let channel = ep
-            .connect()
+        let connect_timeout = std::time::Duration::from_secs(15);
+        let timeout = std::time::Duration::from_secs(60);
+        let channel = if cfg.endpoint.starts_with("https://") {
+            crucible_crypto::tonic_mtls::connect_tls(
+                cfg.endpoint.clone(),
+                cfg.ca_pem.as_deref(),
+                cfg.tls_domain,
+                connect_timeout,
+                timeout,
+            )
             .await
-            .with_context(|| format!("connecting to ateapi at {}", cfg.endpoint))?;
+            .with_context(|| format!("connecting to ateapi over TLS at {}", cfg.endpoint))?
+        } else {
+            Endpoint::from_shared(cfg.endpoint.clone())
+                .with_context(|| format!("parsing ateapi endpoint {}", cfg.endpoint))?
+                .connect_timeout(connect_timeout)
+                .timeout(timeout)
+                .connect()
+                .await
+                .with_context(|| format!("connecting to ateapi at {}", cfg.endpoint))?
+        };
         Ok(Self {
             channel,
             bearer_token: cfg.bearer_token,
@@ -410,12 +407,6 @@ impl AteApiClient {
 mod tests {
     use crate::ateapi::{ActorPhase, AteApiClient, AteApiConfig, CreateActorSpec};
 
-    /// Live kind smoke test: create an actor on `ate-api-server`, suspend it to a Zstd snapshot in
-    /// `rustfs`, resume it onto the warm gVisor `WorkerPool`, and delete it.
-    ///
-    /// Run with `CRUCIBLE_ATEAPI_LIVE_ENDPOINT`, `CRUCIBLE_ATEAPI_LIVE_CA`,
-    /// `CRUCIBLE_ATEAPI_LIVE_TOKEN`, `CRUCIBLE_ATEAPI_LIVE_ATESPACE`, and
-    /// `CRUCIBLE_ATEAPI_LIVE_TEMPLATE` set (`cargo test -p crucible --lib ateapi -- --ignored`).
     #[tokio::test]
     #[ignore = "requires live Agent Substrate ate-api-server (e.g. kind crucible-substrate-spike)"]
     async fn live_ateapi_actor_create_suspend_resume_delete_round_trip() {

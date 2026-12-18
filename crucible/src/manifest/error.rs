@@ -46,13 +46,13 @@ pub enum ManifestError {
     )]
     SandboxBackend {
         name: String,
-        backend: crate::manifest::AgentBackend,
+        backend: crate::manifest::backend::AgentBackend,
     },
-    #[error("[agent.sandbox.{name}]: {refusal}")]
-    SandboxCapability {
-        name: String,
-        refusal: crate::sandbox::CapabilityRefusal,
-    },
+    #[error(
+        "[agent.sandbox.{name}]: sandbox backend substrate cannot enforce {missing}; remove those \
+         declarations or select backend openshell"
+    )]
+    SandboxCapability { name: String, missing: String },
     #[error(
         "[agent.sandbox.{name}] cannot project secret {secret:?} into a substrate actor; \
          Agent Substrate enforces zero credentials inside the sandbox — inject credentials at \

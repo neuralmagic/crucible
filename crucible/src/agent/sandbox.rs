@@ -65,18 +65,45 @@ impl SandboxBackend for OpenshellSandboxBackend {
     }
 }
 
-/// Resolve the sandbox backend implementation for `backend`, returning `None` for non-sandboxed
-/// backends (`local`, `command`).
+pub(crate) struct SubstrateSandboxBackend;
+
+impl SandboxBackend for SubstrateSandboxBackend {
+    fn kind(&self) -> AgentBackend {
+        AgentBackend::Substrate
+    }
+
+    fn capabilities(&self) -> SandboxCapabilities {
+        SandboxCapabilities::substrate()
+    }
+
+    fn run_turn(
+        &self,
+        req: SandboxTurnRequest<'_>,
+        sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
+    ) -> TurnOutcome {
+        crate::substrate::run_turn(
+            crate::substrate::TurnInput {
+                turn: req.turn,
+                paths: req.paths,
+                prompt: req.prompt,
+                json: req.json,
+                session: req.session,
+                deadline: req.deadline,
+                disposition: req.disposition,
+            },
+            sink,
+        )
+    }
+}
+
 pub(crate) fn resolve_backend(backend: AgentBackend) -> Option<Box<dyn SandboxBackend>> {
     match backend {
         AgentBackend::Openshell => Some(Box::new(OpenshellSandboxBackend)),
-        AgentBackend::Substrate => Some(Box::new(crate::substrate::SubstrateSandboxBackend)),
+        AgentBackend::Substrate => Some(Box::new(SubstrateSandboxBackend)),
         AgentBackend::Local | AgentBackend::Command => None,
     }
 }
 
-/// Admit `req`'s policy against `backend`'s capabilities and run the turn. Refuses fail-closed
-/// when any declared policy requirement exceeds what `backend` enforces.
 pub(crate) fn dispatch_sandbox_turn(
     backend: &dyn SandboxBackend,
     req: SandboxTurnRequest<'_>,

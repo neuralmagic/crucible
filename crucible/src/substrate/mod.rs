@@ -13,17 +13,26 @@ use std::time::{Duration, Instant};
 
 use crucible::ateapi::{ActorPhase, AteApiClient, AteApiConfig, CreateActorSpec};
 use crucible::deadline::Deadline;
-use crucible::manifest::AgentBackend;
-use crucible::sandbox::{Disposition, SandboxCapabilities};
+use crucible::sandbox::Disposition;
 use crucible_contract::TransportCause;
 use crucible_harness::redact::Redactor;
 
 use crate::agent::agent_session::SessionTurn;
 use crate::agent::event::{AgentEvent, RawStream, cost_of};
-use crate::agent::sandbox::{SandboxBackend, SandboxTurnRequest};
 use crate::agent::turn::{TurnFailure, TurnOutcome};
-use crate::args::SandboxTurn;
+use crate::args::{Paths, SandboxTurn};
 use crate::substrate::egress::{EgressCompileError, SubstrateEgressPolicy};
+
+/// Borrowed inputs for one Agent Substrate turn.
+pub(crate) struct TurnInput<'a> {
+    pub turn: &'a SandboxTurn<'a>,
+    pub paths: &'a Paths,
+    pub prompt: &'a str,
+    pub json: bool,
+    pub session: Option<&'a SessionTurn>,
+    pub deadline: Option<Deadline>,
+    pub disposition: Disposition,
+}
 
 pub(crate) const ENV_ENDPOINT: &str = "CRUCIBLE_SUBSTRATE_ENDPOINT";
 pub(crate) const ENV_ATESPACE: &str = "CRUCIBLE_SUBSTRATE_ATESPACE";
@@ -251,7 +260,6 @@ impl SubstrateConfig {
     }
 }
 
-/// Derive a deterministic, RFC-1123-valid (`<= 63` chars, `[a-z0-9-]`) actor name from `key`.
 pub(crate) fn actor_name_for_key(key: &str) -> String {
     let digest = crucible_contract::artifact::sha256_hex(key.as_bytes());
     let suffix = &digest[..16];
@@ -401,7 +409,6 @@ async fn apply_disposition(
             Ok(())
         }
         Disposition::Destroy => {
-            // Substrate v0.0.9 requires an actor to be suspended before DeleteActor accepts it.
             let _ = client.suspend_actor(atespace, actor_name).await;
             let _ = client
                 .delete_actor(atespace, actor_name)
@@ -444,8 +451,6 @@ struct RouterTarget<'a> {
     retry: RouterRetryPolicy,
 }
 
-/// Scrub credentials before sending env vars into a Substrate actor. Substrate enforces zero
-/// credentials in the sandbox; outbound auth is injected at `atenet-egress`.
 pub(crate) fn filtered_turn_env(
     turn: &SandboxTurn<'_>,
     redactor: &Redactor,
@@ -484,7 +489,7 @@ pub(crate) fn filtered_turn_env(
 )]
 async fn stream_router_turn(
     target: RouterTarget<'_>,
-    req: &SandboxTurnRequest<'_>,
+    req: &TurnInput<'_>,
     redactor: &Redactor,
     cost_usd: &mut f64,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
@@ -606,7 +611,7 @@ async fn stream_router_turn(
 
 pub(crate) async fn execute_turn(
     cfg: &SubstrateConfig,
-    req: &SandboxTurnRequest<'_>,
+    req: &TurnInput<'_>,
     redactor: &Redactor,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
 ) -> Result<f64, (f64, SubstrateError)> {
@@ -634,7 +639,7 @@ pub(crate) async fn execute_turn(
 pub(crate) async fn execute_turn_with_retry(
     cfg: &SubstrateConfig,
     retry: RouterRetryPolicy,
-    req: &SandboxTurnRequest<'_>,
+    req: &TurnInput<'_>,
     redactor: &Redactor,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
 ) -> Result<f64, (f64, SubstrateError)> {
@@ -746,52 +751,38 @@ fn fail_turn(
     TurnOutcome::failed(cost_usd, TurnFailure::Orchestration { cause, message })
 }
 
-/// Sandbox backend targeting Agent Substrate (`ateapi.Control` + `atenet-router`).
-pub(crate) struct SubstrateSandboxBackend;
-
-impl SandboxBackend for SubstrateSandboxBackend {
-    fn kind(&self) -> AgentBackend {
-        AgentBackend::Substrate
-    }
-
-    fn capabilities(&self) -> SandboxCapabilities {
-        SandboxCapabilities::substrate()
-    }
-
-    fn run_turn(
-        &self,
-        req: SandboxTurnRequest<'_>,
-        sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
-    ) -> TurnOutcome {
-        let redactor = Redactor::with_rules(req.turn.secret_rules.clone());
-        let cfg = match SubstrateConfig::from_env_with_overrides(
-            req.turn.substrate_actor_template,
-            req.turn.substrate_worker_pool,
-        ) {
-            Ok(cfg) => cfg,
-            Err(err) => return fail_turn(0.0, &redactor, TransportCause::Gateway, err, sink),
-        };
-        let handle = match req.turn.engine {
-            Some(handle) => handle,
-            None => {
-                return fail_turn(
-                    0.0,
-                    &redactor,
-                    TransportCause::Other,
-                    SubstrateError::EngineNotInitialized,
-                    sink,
-                );
-            }
-        };
-        match handle.block_on(execute_turn(&cfg, &req, &redactor, sink)) {
-            Ok(cost_usd) => TurnOutcome::completed(cost_usd),
-            Err((cost_usd, err)) => {
-                let cause = match &err {
-                    SubstrateError::AgentExit { .. } => TransportCause::Agent,
-                    _ => TransportCause::Gateway,
-                };
-                fail_turn(cost_usd, &redactor, cause, err, sink)
-            }
+pub(crate) fn run_turn(
+    req: TurnInput<'_>,
+    sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
+) -> TurnOutcome {
+    let redactor = Redactor::with_rules(req.turn.secret_rules.clone());
+    let cfg = match SubstrateConfig::from_env_with_overrides(
+        req.turn.substrate_actor_template,
+        req.turn.substrate_worker_pool,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => return fail_turn(0.0, &redactor, TransportCause::Gateway, err, sink),
+    };
+    let handle = match req.turn.engine {
+        Some(handle) => handle,
+        None => {
+            return fail_turn(
+                0.0,
+                &redactor,
+                TransportCause::Other,
+                SubstrateError::EngineNotInitialized,
+                sink,
+            );
+        }
+    };
+    match handle.block_on(execute_turn(&cfg, &req, &redactor, sink)) {
+        Ok(cost_usd) => TurnOutcome::completed(cost_usd),
+        Err((cost_usd, err)) => {
+            let cause = match &err {
+                SubstrateError::AgentExit { .. } => TransportCause::Agent,
+                _ => TransportCause::Gateway,
+            };
+            fail_turn(cost_usd, &redactor, cause, err, sink)
         }
     }
 }
@@ -813,13 +804,12 @@ mod tests {
 
     use crate::agent::agent_session::SessionTurn;
     use crate::agent::event::{AgentEvent, RawStream};
-    use crate::agent::sandbox::SandboxTurnRequest;
     use crate::args::{Args, Paths};
     use crate::substrate::{
         DEFAULT_ACTOR_PORT, DEFAULT_ATESPACE, ENV_ACTOR_PORT, ENV_ACTOR_TEMPLATE, ENV_ATESPACE,
         ENV_CA_FILE, ENV_ENDPOINT, ENV_ROUTER_URL, ENV_TLS_DOMAIN, ENV_TOKEN, ENV_TOKEN_FILE,
-        ENV_WORKER_POOL, RouterRetryPolicy, SubstrateConfig, SubstrateError, actor_name_for_key,
-        execute_turn, execute_turn_with_retry, router_host_header,
+        ENV_WORKER_POOL, RouterRetryPolicy, SubstrateConfig, SubstrateError, TurnInput,
+        actor_name_for_key, execute_turn, execute_turn_with_retry, router_host_header,
     };
 
     struct Unary<F>(F);
@@ -1383,7 +1373,7 @@ mod tests {
             completed_turns: 0,
         };
         let expected_actor = actor_name_for_key(&session.provider_id);
-        let req = SandboxTurnRequest {
+        let req = TurnInput {
             turn: &turn,
             paths: &paths,
             prompt: "hi",
@@ -1473,7 +1463,7 @@ mod tests {
         let args = test_args();
         let turn = args.sandbox_turn();
         let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
-        let req = SandboxTurnRequest {
+        let req = TurnInput {
             turn: &turn,
             paths: &paths,
             prompt: "continue",
@@ -1525,7 +1515,7 @@ mod tests {
             completed_turns: 0,
         };
         let expected_actor = actor_name_for_key(&session.provider_id);
-        let req = SandboxTurnRequest {
+        let req = TurnInput {
             turn: &turn,
             paths: &paths,
             prompt: "hi",
@@ -1590,7 +1580,7 @@ mod tests {
         let args = test_args();
         let turn = args.sandbox_turn();
         let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
-        let req = SandboxTurnRequest {
+        let req = TurnInput {
             turn: &turn,
             paths: &paths,
             prompt: "hi",
@@ -1644,7 +1634,7 @@ mod tests {
         };
         let expected_actor = actor_name_for_key(&session.provider_id);
         let deadline = Deadline::fixed(Instant::now(), Duration::from_millis(150));
-        let req = SandboxTurnRequest {
+        let req = TurnInput {
             turn: &turn,
             paths: &paths,
             prompt: "slow",
@@ -1707,7 +1697,7 @@ mod tests {
             completed_turns: 0,
         };
         let expected_actor = actor_name_for_key(&session.provider_id);
-        let req = SandboxTurnRequest {
+        let req = TurnInput {
             turn: &turn,
             paths: &paths,
             prompt: "hi",
@@ -1758,7 +1748,7 @@ mod tests {
             provider_id: provider_id.clone(),
             completed_turns: 0,
         };
-        let create_req = SandboxTurnRequest {
+        let create_req = TurnInput {
             turn: &turn,
             paths: &paths,
             prompt: "smoke-1",
@@ -1801,7 +1791,7 @@ mod tests {
             provider_id,
             completed_turns: 1,
         };
-        let resume_req = SandboxTurnRequest {
+        let resume_req = TurnInput {
             turn: &turn,
             paths: &paths,
             prompt: "smoke-2",

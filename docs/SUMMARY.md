@@ -33,6 +33,7 @@
 - [The opencode and pi harnesses](./opencode-pi-harnesses.md)
 - [Agent tool plugins](./tool-plugins.md)
 - [The OpenShell fork](./openshell-fork.md)
+- [Agent Substrate backend (experimental)](./substrate-backend.md)
 
 # Specifications
 

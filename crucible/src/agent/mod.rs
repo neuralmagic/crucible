@@ -51,9 +51,6 @@ use crate::agent::turn::{
 pub enum AgentSource {
     /// Spawn `claude` directly and parse its `stream-json` (the `local` backend).
     LocalClaude,
-    /// Drive an isolated sandbox substrate (`openshell` or `substrate`). Has its own multi-step
-    /// flow, so [`run_turn_with_session`] delegates to [`crate::agent::sandbox::dispatch_sandbox_turn`]
-    /// rather than the generic spawn/stream path.
     Sandbox(crate::manifest::AgentBackend),
     /// The `command` backend: run a fixed shell command in the workspace as the proposal
     /// (deterministic, no LLM). Its stdout flows through the same sink; cost is 0.
@@ -83,8 +80,6 @@ impl AgentSource {
         let mut cmd = match self {
             AgentSource::LocalClaude => local_command(args, p, prompt, extra_env, session)?,
             AgentSource::Command(cmd) => command_backend(cmd, args, p, prompt, extra_env, session),
-            // Sandbox substrates run a multi-step flow, not a single child; `run_turn_with_session`
-            // intercepts them before `spawn`, so this is never reached.
             AgentSource::Sandbox(backend) => {
                 return Err(std::io::Error::other(format!(
                     "Sandbox({backend}) is driven by agent::sandbox::dispatch_sandbox_turn, not spawn",

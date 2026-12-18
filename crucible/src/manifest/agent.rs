@@ -119,15 +119,12 @@ pub const MODEL_API_KEY_ENVS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxProfile {
-    /// Override `[agent].backend` for tasks running in this profile (`openshell` or `substrate`).
     #[serde(default)]
     pub backend: Option<AgentBackend>,
     #[serde(default)]
     pub image: String,
-    /// Agent Substrate `ActorTemplate` name when `backend = "substrate"`.
     #[serde(default)]
     pub actor_template: Option<String>,
-    /// Optional Agent Substrate `WorkerPool` name (e.g. a `gvisor` or `microvm` pool).
     #[serde(default)]
     pub worker_pool: Option<String>,
     /// `[[secret]]` names. Empty passes no declared secret in.
@@ -142,10 +139,8 @@ pub struct SandboxProfile {
     /// `host:port[:access...]` entries added to the pack's egress allowlist.
     #[serde(default)]
     pub endpoints: Vec<String>,
-    /// Per-executable egress rules added to the pack's policy (OpenShell only).
     #[serde(default)]
     pub binaries: Vec<String>,
-    /// Read-only Landlock paths added to the pack's policy (OpenShell only).
     #[serde(default)]
     pub read_only_paths: Vec<String>,
 }
@@ -214,24 +209,24 @@ pub(crate) fn validate_sandboxes(
                 });
             }
         }
-        if let Some(caps) = crate::sandbox::SandboxCapabilities::for_backend(effective_backend) {
-            let mut policy = agent.openshell.clone();
-            policy.endpoints.extend(profile.endpoints.iter().cloned());
-            policy.binaries.extend(profile.binaries.iter().cloned());
-            policy
-                .read_only_paths
-                .extend(profile.read_only_paths.iter().cloned());
-            let relays: Vec<crate::manifest::RelayFile> = agent
-                .relay
-                .iter()
-                .filter(|r| profile.relays.contains(&r.dest))
-                .cloned()
-                .collect();
-            let reqs = crate::sandbox::PolicyRequirements::from_turn_policy(&policy, &relays);
-            if let Err(refusal) = crate::sandbox::admit_policy(effective_backend, &caps, &reqs) {
+        if effective_backend == AgentBackend::Substrate {
+            let mut missing = Vec::new();
+            if !agent.openshell.binaries.is_empty()
+                || !agent.openshell.deny_binaries.is_empty()
+                || !profile.binaries.is_empty()
+            {
+                missing.push("per_binary_egress (binaries/deny_binaries)");
+            }
+            if !agent.openshell.read_only_paths.is_empty() || !profile.read_only_paths.is_empty() {
+                missing.push("fs_confinement (read_only_paths)");
+            }
+            if !profile.relays.is_empty() {
+                missing.push("credential_relay (relays)");
+            }
+            if !missing.is_empty() {
                 return Err(ManifestError::SandboxCapability {
                     name: name.clone(),
-                    refusal,
+                    missing: missing.join(", "),
                 });
             }
         }

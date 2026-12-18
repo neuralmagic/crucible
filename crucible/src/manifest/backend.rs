@@ -39,7 +39,6 @@ impl AgentBackend {
         }
     }
 
-    /// True for backends that isolate each turn inside a managed sandbox substrate.
     pub const fn is_sandboxed(self) -> bool {
         matches!(self, AgentBackend::Openshell | AgentBackend::Substrate)
     }

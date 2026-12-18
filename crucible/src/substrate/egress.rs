@@ -115,8 +115,6 @@ fn parse_rule(entry: &str) -> Result<EgressRule, EgressCompileError> {
 }
 
 impl SubstrateEgressPolicy {
-    /// Compile `cfg` and `harness` defaults into a default-deny `atenet-egress` policy for
-    /// `(atespace, actor)`.
     pub(crate) fn compile(
         atespace: &str,
         actor: &str,
@@ -147,7 +145,6 @@ impl SubstrateEgressPolicy {
         })
     }
 
-    /// Deterministic SHA-256 hex digest of this compiled policy for tracing and PEP reconciliation.
     pub(crate) fn digest(&self) -> String {
         let json = serde_json::to_vec(self).unwrap_or_default();
         crucible_contract::artifact::sha256_hex(&json)

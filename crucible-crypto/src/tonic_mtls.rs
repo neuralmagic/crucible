@@ -75,3 +75,60 @@ pub fn connect_mtls_lazy(
         })),
     )
 }
+
+pub async fn connect_tls(
+    endpoint_uri: String,
+    ca_pem: Option<&[u8]>,
+    tls_domain: Option<String>,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<Channel, TonicTlsError> {
+    let mut builder = SslConnector::builder(SslMethod::tls_client())?;
+    builder.set_verify(SslVerifyMode::PEER);
+
+    if let Some(pem) = ca_pem {
+        let mut store = X509StoreBuilder::new()?;
+        for cert in X509::stack_from_pem(pem)? {
+            store.add_cert(cert)?;
+        }
+        builder.set_verify_cert_store(store.build())?;
+    } else {
+        builder.set_default_verify_paths()?;
+    }
+    builder.set_alpn_protos(b"\x02h2")?;
+    let connector = builder.build();
+
+    let endpoint = Endpoint::from_shared(endpoint_uri)?
+        .connect_timeout(connect_timeout)
+        .timeout(timeout);
+    endpoint
+        .connect_with_connector(tower::service_fn(move |uri: http::Uri| {
+            let connector = connector.clone();
+            let sni_override = tls_domain.clone();
+            async move {
+                let host = uri
+                    .host()
+                    .ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing host")
+                    })?
+                    .to_owned();
+                let port = uri.port_u16().unwrap_or(443);
+                let tcp = TcpStream::connect((host.as_str(), port)).await?;
+                let server_name = sni_override.as_deref().unwrap_or(host.as_str());
+                let ssl = connector
+                    .configure()
+                    .map_err(std::io::Error::other)?
+                    .into_ssl(server_name)
+                    .map_err(std::io::Error::other)?;
+                let mut stream =
+                    tokio_openssl::SslStream::new(ssl, tcp).map_err(std::io::Error::other)?;
+                Pin::new(&mut stream)
+                    .connect()
+                    .await
+                    .map_err(std::io::Error::other)?;
+                Ok::<_, std::io::Error>(TokioIo::new(stream))
+            }
+        }))
+        .await
+        .map_err(TonicTlsError::Endpoint)
+}

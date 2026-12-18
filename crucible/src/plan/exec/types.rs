@@ -52,9 +52,7 @@ pub struct ParkEvent<'a> {
 /// How the executor handles a parked wait boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParkAction {
-    /// Sleep for the duration and poll again in-process.
     Sleep(Duration),
-    /// Yield cleanly at this checkpoint so an outer actor runtime can hibernate and resume later.
     Hibernate,
 }
 
@@ -101,8 +99,6 @@ pub struct ExecCfg<'a> {
     pub dispatch_ceiling: Option<NonZeroU64>,
     /// Whether a stop signal asked the run to settle at its next checkpoint.
     pub stop: Option<&'a dyn Fn() -> bool>,
-    /// Optional hook called when every runnable task is parked, letting an actor runtime
-    /// hibernate instead of sleeping in-process.
     pub park: Option<&'a dyn ParkHook>,
 }
 

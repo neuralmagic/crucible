@@ -34,9 +34,6 @@ impl fmt::Display for RuntimeKind {
     }
 }
 
-/// Derive a deterministic, RFC-1123-valid (`<= 63` chars, `[a-z0-9-]`) Substrate actor name for a
-/// Crucible `run_id`. Both `launch` and `wake_run_if_substrate` use this so they address the same
-/// actor.
 pub fn actor_name_for_run(run_id: &str) -> String {
     use sha2::{Digest, Sha256};
 
@@ -146,8 +143,6 @@ impl AteApiGrpcRuntime {
         }
     }
 
-    /// Build a live [`AteApiGrpcRuntime`] from `CRUCIBLE_SUBSTRATE_*` environment variables.
-    /// Fails closed when `CRUCIBLE_SUBSTRATE_ENDPOINT` is unset or empty.
     pub async fn from_env() -> Result<(Self, String, Option<String>)> {
         let endpoint = std::env::var("CRUCIBLE_SUBSTRATE_ENDPOINT")
             .ok()
@@ -305,7 +300,6 @@ impl WorkRuntime for AteApiGrpcRuntime {
         fields(atespace = %self.atespace, actor = %actor)
     )]
     async fn terminate(&self, actor: &ActorId) -> Result<()> {
-        // Substrate v0.0.9 requires an actor to be suspended before DeleteActor accepts it.
         let _ = self
             .client
             .suspend_actor(&self.atespace, actor.as_str())
@@ -319,10 +313,6 @@ impl WorkRuntime for AteApiGrpcRuntime {
     }
 }
 
-/// Execute a playbook inside a live Substrate actor over `atenet-router` (`POST /run`), streaming
-/// NDJSON `session.jsonl` chunks into `session_path` so Desktop's `GET /api/runs/:run_id/live`
-/// relays them in real time, then folding the completed session into the controller DB and
-/// terminating the actor.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     name = "substrate_runtime.drive_run",
@@ -372,7 +362,6 @@ pub async fn drive_substrate_run(
         }
     };
 
-    // Wait briefly for the actor's HTTP runner on :8080 to listen after ResumeActor returns.
     let mut resp = None;
     for attempt in 1..=15 {
         match client
@@ -454,8 +443,6 @@ pub async fn drive_substrate_run(
     let _ = runtime.terminate(&actor).await;
 }
 
-/// Best-effort wake of a hibernated Substrate actor when an external event (such as a human
-/// decision answer) unblocks `run_id`. No-ops when `CRUCIBLE_SUBSTRATE_ENDPOINT` is unset.
 pub async fn wake_run_if_substrate(run_id: &str, trigger: &str) {
     if std::env::var("CRUCIBLE_SUBSTRATE_ENDPOINT")
         .ok()
@@ -952,7 +939,6 @@ workflow.Playbook(tasks = [prepare, gate, deploy, done], result = done)
             parked_tasks: Mutex::new(Vec::new()),
         };
 
-        // Pass 1: `prepare` settles, `gate` parks, ParkHook triggers Hibernate cleanly.
         let mut pass1_runner = RecordingRunner { ran: Vec::new() };
         let mut pass1_order = Vec::new();
         let pass1 = execute(
@@ -984,7 +970,6 @@ workflow.Playbook(tasks = [prepare, gate, deploy, done], result = done)
         );
         assert!(!pass1.results.contains_key(&TaskName::from("deploy")));
 
-        // Controller checkpoints and hibernates the actor while waiting for human approval.
         let snap = runtime
             .hibernate(&actor, "waiting on gate")
             .await
@@ -1001,7 +986,6 @@ workflow.Playbook(tasks = [prepare, gate, deploy, done], result = done)
             }
         );
 
-        // External approval arrives -> controller wakes the actor.
         desk.approve("approve");
         runtime
             .wake(&actor, "decision_answered:req-1")
@@ -1016,7 +1000,6 @@ workflow.Playbook(tasks = [prepare, gate, deploy, done], result = done)
             vec![(actor.as_str().to_owned(), "decision_answered:req-1".into())]
         );
 
-        // Pass 2: resume from Pass 1's settled tasks; `prepare` is skipped, `gate` and `deploy` settle.
         let prior = Prior {
             results: pass1.results.clone(),
             order: pass1_order,
