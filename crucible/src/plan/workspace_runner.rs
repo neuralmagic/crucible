@@ -427,32 +427,16 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
             return Ok(());
         }
         let Some(key) = &task.block_worktree else {
+            if self.git_memory.is_none() {
+                return settle_committed(&self.paths.workspace, task, passed);
+            }
             return self.settle_checkpoint(task, passed);
         };
         let root = block_worktree(&self.paths, key);
         if !root.join(".git").exists() {
             return Ok(());
         }
-        let outcome = if passed {
-            crucible_vcs::git_memory::snapshot(
-                &root,
-                &crucible_vcs::git_memory::task_label(&task.name.0),
-            )
-            .map(|_| ())
-        } else {
-            crucible_vcs::vcs::head_sha(&root)
-                .and_then(|head| crucible_vcs::git_memory::restore(&root, &head, &[]))
-        };
-        if let Err(error) = outcome {
-            // Git memory failing is worth saying out loud: a resumed run rebuilds from these
-            // commits, so a silent miss here is a silent gap there.
-            eprintln!(
-                "[{}] git memory ({}) failed: {error:#}",
-                task.name,
-                if passed { "commit" } else { "discard" }
-            );
-        }
-        Ok(())
+        settle_committed(&root, task, passed)
     }
 
     /// Isolated tasks that are ready together run concurrently, each in its own worktree.
@@ -870,6 +854,31 @@ fn prepare_and_run<D: Dispatch>(
         cost_usd: out.cost_usd,
         repairs: out.repairs,
     }
+}
+
+/// Commit a task's workspace change without a run-level git memory: the behavior a runner that
+/// was never given a run start keeps.
+fn settle_committed(workspace: &Path, task: &Task, passed: bool) -> Result<(), String> {
+    let outcome = if passed {
+        crucible_vcs::git_memory::snapshot(
+            workspace,
+            &crucible_vcs::git_memory::task_label(&task.name.0),
+        )
+        .map(|_| ())
+    } else {
+        crucible_vcs::vcs::head_sha(workspace)
+            .and_then(|head| crucible_vcs::git_memory::restore(workspace, &head, &[]))
+    };
+    if let Err(error) = outcome {
+        // Git memory failing is worth saying out loud: a resumed run rebuilds from these
+        // commits, so a silent miss here is a silent gap there.
+        eprintln!(
+            "[{}] git memory ({}) failed: {error:#}",
+            task.name,
+            if passed { "commit" } else { "discard" }
+        );
+    }
+    Ok(())
 }
 
 /// Where block executions' worktrees live, under the run's state.
