@@ -312,6 +312,17 @@ fn ateapi_err(operation: &'static str, err: anyhow::Error) -> SubstrateError {
     }
 }
 
+#[tracing::instrument(
+    name = "substrate.ensure_actor",
+    skip_all,
+    fields(
+        atespace = %cfg.atespace,
+        actor = actor_name,
+        template = %cfg.actor_template,
+        worker_pool = cfg.worker_pool.as_deref().unwrap_or(""),
+        is_resume,
+    )
+)]
 async fn ensure_actor_running(
     client: &AteApiClient,
     cfg: &SubstrateConfig,
@@ -370,6 +381,11 @@ async fn ensure_actor_running(
     }
 }
 
+#[tracing::instrument(
+    name = "substrate.apply_disposition",
+    skip(client),
+    fields(atespace, actor = actor_name, disposition = ?disposition)
+)]
 async fn apply_disposition(
     client: &AteApiClient,
     atespace: &str,
@@ -455,6 +471,17 @@ pub(crate) fn filtered_turn_env(
     out
 }
 
+#[tracing::instrument(
+    name = "substrate.router_turn",
+    skip_all,
+    fields(
+        atespace = target.atespace,
+        actor = target.actor_name,
+        actor_port = target.actor_port,
+        harness = req.turn.agent.harness.as_str(),
+        model = req.turn.agent.model,
+    )
+)]
 async fn stream_router_turn(
     target: RouterTarget<'_>,
     req: &SandboxTurnRequest<'_>,
@@ -467,7 +494,14 @@ async fn stream_router_turn(
         target.router_url.trim_end_matches('/')
     );
     let host_header = router_host_header(target.actor_name, target.atespace, target.actor_port);
-    let env = filtered_turn_env(req.turn, redactor);
+    let mut env = filtered_turn_env(req.turn, redactor);
+    let trace_ctx = crate::agent::engine::current_trace_env();
+    if let Some((ref tp, ref ts)) = trace_ctx {
+        env.insert("TRACEPARENT".to_owned(), tp.clone());
+        if let Some(ts) = ts {
+            env.insert("TRACESTATE".to_owned(), ts.clone());
+        }
+    }
     let payload = serde_json::json!({
         "prompt": req.prompt,
         "json": req.json,
@@ -488,13 +522,17 @@ async fn stream_router_turn(
     let attempts = target.retry.max_attempts.max(1);
     let mut resp = None;
     for attempt in 1..=attempts {
-        match http
+        let mut req_builder = http
             .post(&url)
             .header(reqwest::header::HOST, &host_header)
-            .json(&payload)
-            .send()
-            .await
-        {
+            .json(&payload);
+        if let Some((ref tp, ref ts)) = trace_ctx {
+            req_builder = req_builder.header("traceparent", tp);
+            if let Some(ts) = ts {
+                req_builder = req_builder.header("tracestate", ts);
+            }
+        }
+        match req_builder.send().await {
             Ok(r) if r.status().is_success() => {
                 resp = Some(r);
                 break;
@@ -575,6 +613,24 @@ pub(crate) async fn execute_turn(
     execute_turn_with_retry(cfg, RouterRetryPolicy::default(), req, redactor, sink).await
 }
 
+#[tracing::instrument(
+    name = "substrate_turn",
+    skip_all,
+    fields(
+        backend = "substrate",
+        workspace = %req.paths.workspace.display(),
+        model = %req.turn.agent.model,
+        harness = %req.turn.agent.harness.as_str(),
+        atespace = %cfg.atespace,
+        actor_template = %cfg.actor_template,
+        worker_pool = cfg.worker_pool.as_deref().unwrap_or(""),
+        disposition = ?req.disposition,
+        actor = tracing::field::Empty,
+        egress_digest = tracing::field::Empty,
+        session = req.session.map(|s| s.logical_name.as_str()).unwrap_or(""),
+        turn = req.session.map(|s| s.completed_turns + 1).unwrap_or(1),
+    )
+)]
 pub(crate) async fn execute_turn_with_retry(
     cfg: &SubstrateConfig,
     retry: RouterRetryPolicy,
@@ -593,13 +649,17 @@ pub(crate) async fn execute_turn_with_retry(
         req.turn.agent.harness,
     )
     .map_err(|err| (0.0, SubstrateError::from(err)))?;
+    let egress_digest = egress.digest();
+    let span = tracing::Span::current();
+    span.record("actor", actor_name.as_str());
+    span.record("egress_digest", egress_digest.as_str());
     tracing::info!(
         atespace = cfg.atespace.as_str(),
         actor = actor_name.as_str(),
         worker_pool = cfg.worker_pool.as_deref().unwrap_or(""),
         allow_rules = egress.allow.len(),
         deny_rules = egress.deny.len(),
-        egress_digest = egress.digest().as_str(),
+        egress_digest = egress_digest.as_str(),
         "compiled atenet-egress policy for substrate actor"
     );
 

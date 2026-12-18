@@ -229,6 +229,16 @@ impl WorkRuntime for AteApiGrpcRuntime {
         RuntimeKind::SubstrateActor
     }
 
+    #[tracing::instrument(
+        name = "substrate_runtime.launch",
+        skip_all,
+        fields(
+            atespace = %self.atespace,
+            run_id = %spec.run_id,
+            actor_template = %spec.actor_template,
+            worker_pool = spec.worker_pool.as_deref().unwrap_or(""),
+        )
+    )]
     async fn launch(&self, spec: &RunSpec) -> Result<ActorId> {
         let name = actor_name_for_run(&spec.run_id);
         let _ = self
@@ -245,7 +255,13 @@ impl WorkRuntime for AteApiGrpcRuntime {
         Ok(ActorId::new(name))
     }
 
-    async fn hibernate(&self, actor: &ActorId, _reason: &str) -> Result<Option<String>> {
+    #[tracing::instrument(
+        name = "substrate_runtime.hibernate",
+        skip(self),
+        fields(atespace = %self.atespace, actor = %actor, reason)
+    )]
+    async fn hibernate(&self, actor: &ActorId, reason: &str) -> Result<Option<String>> {
+        let _ = reason;
         let suspended = self
             .client
             .suspend_actor(&self.atespace, actor.as_str())
@@ -254,7 +270,13 @@ impl WorkRuntime for AteApiGrpcRuntime {
         Ok(suspended.snapshot_id())
     }
 
-    async fn wake(&self, actor: &ActorId, _trigger: &str) -> Result<()> {
+    #[tracing::instrument(
+        name = "substrate_runtime.wake",
+        skip(self),
+        fields(atespace = %self.atespace, actor = %actor, trigger)
+    )]
+    async fn wake(&self, actor: &ActorId, trigger: &str) -> Result<()> {
+        let _ = trigger;
         let _ = self
             .client
             .resume_actor(&self.atespace, actor.as_str())
@@ -263,6 +285,11 @@ impl WorkRuntime for AteApiGrpcRuntime {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "substrate_runtime.state",
+        skip(self),
+        fields(atespace = %self.atespace, actor = %actor)
+    )]
     async fn state(&self, actor: &ActorId) -> Result<ActorState> {
         let current = self
             .client
@@ -272,6 +299,11 @@ impl WorkRuntime for AteApiGrpcRuntime {
         Ok(Self::map_state(&current))
     }
 
+    #[tracing::instrument(
+        name = "substrate_runtime.terminate",
+        skip(self),
+        fields(atespace = %self.atespace, actor = %actor)
+    )]
     async fn terminate(&self, actor: &ActorId) -> Result<()> {
         // Substrate v0.0.9 requires an actor to be suspended before DeleteActor accepts it.
         let _ = self
@@ -292,6 +324,16 @@ impl WorkRuntime for AteApiGrpcRuntime {
 /// relays them in real time, then folding the completed session into the controller DB and
 /// terminating the actor.
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+    name = "substrate_runtime.drive_run",
+    skip_all,
+    fields(
+        atespace = %runtime.atespace,
+        actor = %actor,
+        issue_key = %issue_key,
+        run_id = %run_id,
+    )
+)]
 pub async fn drive_substrate_run(
     db: crate::client::Db,
     runtime: AteApiGrpcRuntime,
@@ -511,6 +553,15 @@ impl WorkRuntime for SubstrateActorRuntime {
         RuntimeKind::SubstrateActor
     }
 
+    #[tracing::instrument(
+        name = "substrate_http_runtime.launch",
+        skip_all,
+        fields(
+            base_url = %self.base_url,
+            run_id = %spec.run_id,
+            actor_template = %spec.actor_template,
+        )
+    )]
     async fn launch(&self, spec: &RunSpec) -> Result<ActorId> {
         let resp = self
             .client
@@ -551,6 +602,11 @@ impl WorkRuntime for SubstrateActorRuntime {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "substrate_http_runtime.state",
+        skip(self),
+        fields(base_url = %self.base_url, actor = %actor)
+    )]
     async fn state(&self, actor: &ActorId) -> Result<ActorState> {
         let path = format!("/v1/actors/{}", actor.as_str());
         let resp = self
@@ -563,6 +619,11 @@ impl WorkRuntime for SubstrateActorRuntime {
         resp.json().await.context("decoding actor state")
     }
 
+    #[tracing::instrument(
+        name = "substrate_http_runtime.terminate",
+        skip(self),
+        fields(base_url = %self.base_url, actor = %actor)
+    )]
     async fn terminate(&self, actor: &ActorId) -> Result<()> {
         let path = format!("/v1/actors/{}", actor.as_str());
         let resp = self

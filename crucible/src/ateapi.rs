@@ -5,9 +5,24 @@
 //! `ateapi-ca` certificate.
 
 use anyhow::{Context, Result};
+use opentelemetry::propagation::Injector;
 use prost::Message;
-use tonic::metadata::MetadataValue;
+use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+struct MetadataInjector<'a>(&'a mut MetadataMap);
+
+impl Injector for MetadataInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        if let (Ok(k), Ok(v)) = (
+            MetadataKey::from_bytes(key.as_bytes()),
+            MetadataValue::try_from(value),
+        ) {
+            self.0.insert(k, v);
+        }
+    }
+}
 
 /// Wire-compatible subset of `ateapi.ResourceMetadata`.
 #[derive(Clone, PartialEq, Message)]
@@ -201,6 +216,11 @@ pub struct AteApiClient {
 }
 
 impl AteApiClient {
+    #[tracing::instrument(
+        name = "ateapi.connect",
+        skip_all,
+        fields(endpoint = %cfg.endpoint, tls_domain = cfg.tls_domain.as_deref().unwrap_or(""))
+    )]
     pub async fn connect(cfg: AteApiConfig) -> Result<Self> {
         let mut ep = Endpoint::from_shared(cfg.endpoint.clone())
             .with_context(|| format!("parsing ateapi endpoint {}", cfg.endpoint))?
@@ -238,6 +258,10 @@ impl AteApiClient {
             .await
             .with_context(|| format!("waiting for ateapi channel before {path}"))?;
         let mut req = tonic::Request::new(msg);
+        let cx = tracing::Span::current().context();
+        opentelemetry::global::get_text_map_propagator(|prop| {
+            prop.inject_context(&cx, &mut MetadataInjector(req.metadata_mut()));
+        });
         if let Some(token) = &self.bearer_token {
             let header: MetadataValue<_> = format!("Bearer {token}")
                 .parse()
@@ -253,6 +277,7 @@ impl AteApiClient {
         Ok(resp.into_inner())
     }
 
+    #[tracing::instrument(name = "ateapi.ensure_atespace", skip(self), fields(atespace = name))]
     pub async fn ensure_atespace(&self, name: &str) -> Result<()> {
         let res: Result<Atespace> = self
             .unary(
@@ -282,6 +307,16 @@ impl AteApiClient {
         }
     }
 
+    #[tracing::instrument(
+        name = "ateapi.create_actor",
+        skip_all,
+        fields(
+            atespace = spec.atespace,
+            actor = spec.name,
+            template = spec.template_name,
+            worker_pool = spec.worker_pool.unwrap_or(""),
+        )
+    )]
     pub async fn create_actor(&self, spec: CreateActorSpec<'_>) -> Result<Actor> {
         self.unary(
             "/ateapi.Control/CreateActor",
@@ -307,6 +342,7 @@ impl AteApiClient {
         .await
     }
 
+    #[tracing::instrument(name = "ateapi.get_actor", skip(self), fields(atespace, actor = name))]
     pub async fn get_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         self.unary(
             "/ateapi.Control/GetActor",
@@ -320,6 +356,7 @@ impl AteApiClient {
         .await
     }
 
+    #[tracing::instrument(name = "ateapi.suspend_actor", skip(self), fields(atespace, actor = name))]
     pub async fn suspend_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         let resp: SuspendActorResponse = self
             .unary(
@@ -336,6 +373,7 @@ impl AteApiClient {
             .context("SuspendActor response omitted actor payload")
     }
 
+    #[tracing::instrument(name = "ateapi.resume_actor", skip(self), fields(atespace, actor = name))]
     pub async fn resume_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         let resp: ResumeActorResponse = self
             .unary(
@@ -353,6 +391,7 @@ impl AteApiClient {
             .context("ResumeActor response omitted actor payload")
     }
 
+    #[tracing::instrument(name = "ateapi.delete_actor", skip(self), fields(atespace, actor = name))]
     pub async fn delete_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         self.unary(
             "/ateapi.Control/DeleteActor",
