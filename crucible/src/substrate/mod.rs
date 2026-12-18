@@ -1130,4 +1130,53 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    #[ignore = "requires live Agent Substrate ate-api-server (e.g. kind crucible-substrate-spike)"]
+    async fn live_substrate_backend_hibernate_resume_destroy_round_trip() {
+        let cfg = SubstrateConfig::from_env().expect("CRUCIBLE_SUBSTRATE_* env vars");
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-live-smoke".into(), None);
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+        let provider_id = format!("live-smoke-{}", std::process::id());
+
+        let first = SessionTurn {
+            logical_name: "smoke".into(),
+            provider_id: provider_id.clone(),
+            completed_turns: 0,
+        };
+        let create_req = SandboxTurnRequest {
+            turn: &turn,
+            paths: &paths,
+            prompt: "smoke-1",
+            json: true,
+            session: Some(&first),
+            deadline: None,
+            disposition: Disposition::Hibernate,
+        };
+        let cost_1 = execute_turn(&cfg, &create_req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect("create and hibernate actor");
+        assert_eq!(cost_1, 0.0);
+
+        let second = SessionTurn {
+            logical_name: "smoke".into(),
+            provider_id,
+            completed_turns: 1,
+        };
+        let resume_req = SandboxTurnRequest {
+            turn: &turn,
+            paths: &paths,
+            prompt: "smoke-2",
+            json: true,
+            session: Some(&second),
+            deadline: None,
+            disposition: Disposition::Destroy,
+        };
+        let cost_2 = execute_turn(&cfg, &resume_req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect("resume and destroy actor");
+        assert_eq!(cost_2, 0.0);
+    }
 }
