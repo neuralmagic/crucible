@@ -193,13 +193,14 @@ impl TokenEndpoint {
             server: server.name.to_string(),
             source,
         };
+        let task = sanitize_task_name(task);
         let scope = server.scopes.join(" ");
         let mut form = vec![
             ("grant_type", TOKEN_EXCHANGE_GRANT),
             ("subject_token", self.pod_token.as_str()),
             ("subject_token_type", POD_TOKEN_TYPE),
             ("audience", server.url.as_str()),
-            ("task", task),
+            ("task", task.as_str()),
         ];
         if !scope.is_empty() {
             form.push(("scope", scope.as_str()));
@@ -232,6 +233,26 @@ impl TokenEndpoint {
         }
         response.json().map_err(http)
     }
+}
+
+fn sanitize_task_name(task: &str) -> String {
+    let limit = crucible_contract::task_servers::MAX_TASK_NAME_BYTES;
+    let mut out = String::with_capacity(task.len().min(limit));
+    for ch in task.chars() {
+        let ch = if ch.is_whitespace() || ch.is_control() {
+            '-'
+        } else {
+            ch
+        };
+        if out.len() + ch.len_utf8() > limit {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        out.push_str("task");
+    }
+    out
 }
 
 fn write_token(file: &Path, token: &str) -> std::io::Result<()> {
@@ -569,5 +590,25 @@ mod tests {
         .unwrap();
         let tokens = TaskTokens::grant(endpoint, Vec::new(), "probe").unwrap();
         assert!(tokens.servers().is_empty());
+    }
+
+    #[test]
+    fn a_task_name_with_spaces_is_sanitized_for_the_token_endpoint() {
+        let (url, seen) = endpoint(900, None);
+        let endpoint = TokenEndpoint::new(url, "crr_id_secret".into(), None).unwrap();
+        let _tokens =
+            TaskTokens::grant(endpoint, vec![kueue()], "backport[3.7 Fast-2]/fetch").unwrap();
+        let sent = form(&seen.recv().unwrap());
+        let sent_task = sent.get("task").unwrap();
+        assert_eq!(sent_task, "backport[3.7-Fast-2]/fetch");
+        assert!(crucible_contract::task_servers::is_task_name(sent_task));
+
+        let long = "a".repeat(crucible_contract::task_servers::MAX_TASK_NAME_BYTES + 32);
+        assert!(crucible_contract::task_servers::is_task_name(
+            &sanitize_task_name(&long)
+        ));
+        assert!(crucible_contract::task_servers::is_task_name(
+            &sanitize_task_name("")
+        ));
     }
 }
