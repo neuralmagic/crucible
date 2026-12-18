@@ -1,8 +1,9 @@
-//! Agent Substrate (`kagent-dev/substrate` v0.0.9) sandbox backend.
+//! Agent Substrate (`agent-substrate/substrate` v1.1.0) sandbox backend.
 //!
-//! Drives actor lifecycle over `ateapi.Control` gRPC (`EnsureAtespace`, `CreateActor`, `GetActor`,
-//! `SuspendActor`, `ResumeActor`, `DeleteActor`) and optionally streams turn output from
-//! `atenet-router` (`POST /turn`). Every failure is redacted and fails closed.
+//! Drives actor lifecycle over `substrate.ateapi.v1.Control` gRPC (`EnsureAtespace`, `CreateActor`,
+//! `GetActor`, `CreateActorEgressPolicy`, `UpdateActorEgressPolicy`, `SuspendActor`, `ResumeActor`,
+//! `DeleteActor`) and optionally streams turn output from `atenet-router` (`POST /turn`). Every
+//! failure is redacted and fails closed.
 
 pub(crate) mod egress;
 
@@ -41,6 +42,8 @@ pub(crate) const ENV_WORKER_POOL: &str = "CRUCIBLE_SUBSTRATE_WORKER_POOL";
 pub(crate) const ENV_ROUTER_URL: &str = "CRUCIBLE_SUBSTRATE_ROUTER_URL";
 pub(crate) const ENV_ACTOR_PORT: &str = "CRUCIBLE_SUBSTRATE_ACTOR_PORT";
 pub(crate) const ENV_CA_FILE: &str = "CRUCIBLE_SUBSTRATE_CA_FILE";
+pub(crate) const ENV_CLIENT_CERT_FILE: &str = "CRUCIBLE_SUBSTRATE_CLIENT_CERT_FILE";
+pub(crate) const ENV_CLIENT_KEY_FILE: &str = "CRUCIBLE_SUBSTRATE_CLIENT_KEY_FILE";
 pub(crate) const ENV_TLS_DOMAIN: &str = "CRUCIBLE_SUBSTRATE_TLS_DOMAIN";
 pub(crate) const ENV_TOKEN: &str = "CRUCIBLE_SUBSTRATE_TOKEN";
 pub(crate) const ENV_TOKEN_FILE: &str = "CRUCIBLE_SUBSTRATE_TOKEN_FILE";
@@ -49,6 +52,7 @@ pub(crate) const DEFAULT_ATESPACE: &str = "crucible-spike";
 pub(crate) const DEFAULT_ACTOR_PORT: u16 = 8080;
 const DEFAULT_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 const ACTOR_HOST_DOMAIN: &str = "actors.resources.substrate.ate.dev";
+const TARGET_ACTOR_HEADER: &str = "ate-target-actor";
 const ROUTER_TURN_PATH: &str = "/turn";
 const ROUTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CREDENTIAL_ENV_DENYLIST: &[&str] = &[
@@ -89,6 +93,8 @@ pub(crate) struct SubstrateConfig {
     pub router_url: Option<String>,
     pub actor_port: u16,
     pub ca_file: Option<String>,
+    pub client_cert_file: Option<String>,
+    pub client_key_file: Option<String>,
     pub tls_domain: Option<String>,
     pub token: Option<String>,
     pub token_file: Option<String>,
@@ -104,6 +110,8 @@ impl fmt::Debug for SubstrateConfig {
             .field("router_url", &self.router_url)
             .field("actor_port", &self.actor_port)
             .field("ca_file", &self.ca_file)
+            .field("client_cert_file", &self.client_cert_file)
+            .field("client_key_file", &self.client_key_file)
             .field("tls_domain", &self.tls_domain)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("token_file", &self.token_file)
@@ -205,6 +213,8 @@ impl SubstrateConfig {
             router_url: non_empty(lookup(ENV_ROUTER_URL)),
             actor_port,
             ca_file: non_empty(lookup(ENV_CA_FILE)),
+            client_cert_file: non_empty(lookup(ENV_CLIENT_CERT_FILE)),
+            client_key_file: non_empty(lookup(ENV_CLIENT_KEY_FILE)),
             tls_domain: non_empty(lookup(ENV_TLS_DOMAIN)),
             token: non_empty(lookup(ENV_TOKEN)),
             token_file: non_empty(lookup(ENV_TOKEN_FILE)),
@@ -335,6 +345,7 @@ async fn ensure_actor_running(
     client: &AteApiClient,
     cfg: &SubstrateConfig,
     actor_name: &str,
+    egress: &SubstrateEgressPolicy,
     is_resume: bool,
 ) -> Result<(), SubstrateError> {
     let actor = if is_resume {
@@ -362,9 +373,14 @@ async fn ensure_actor_running(
         }
     };
 
+    let _ = client
+        .upsert_actor_egress_policy(&cfg.atespace, actor_name, egress.to_proto_rules())
+        .await
+        .map_err(|err| ateapi_err("UpsertActorEgressPolicy", err))?;
+
     match actor.phase() {
         ActorPhase::Running => Ok(()),
-        ActorPhase::Crashed => Err(SubstrateError::ActorCrashed {
+        ActorPhase::Crashed | ActorPhase::Deleting => Err(SubstrateError::ActorCrashed {
             actor: actor_name.to_owned(),
             atespace: cfg.atespace.clone(),
         }),
@@ -372,13 +388,12 @@ async fn ensure_actor_running(
         | ActorPhase::Resuming
         | ActorPhase::Suspending
         | ActorPhase::Suspended
-        | ActorPhase::Pausing
-        | ActorPhase::Paused => {
+        | ActorPhase::Reverting => {
             let resumed = client
                 .resume_actor(&cfg.atespace, actor_name)
                 .await
                 .map_err(|err| ateapi_err("ResumeActor", err))?;
-            if resumed.phase() == ActorPhase::Crashed {
+            if matches!(resumed.phase(), ActorPhase::Crashed | ActorPhase::Deleting) {
                 return Err(SubstrateError::ActorCrashed {
                     actor: actor_name.to_owned(),
                     atespace: cfg.atespace.clone(),
@@ -392,15 +407,29 @@ async fn ensure_actor_running(
 #[tracing::instrument(
     name = "substrate.apply_disposition",
     skip(client),
-    fields(atespace, actor = actor_name, disposition = ?disposition)
+    fields(atespace, actor = actor_name, disposition = ?disposition, turn_failed)
 )]
 async fn apply_disposition(
     client: &AteApiClient,
     atespace: &str,
     actor_name: &str,
     disposition: Disposition,
+    turn_failed: bool,
 ) -> Result<(), SubstrateError> {
     match disposition {
+        Disposition::Hibernate if turn_failed => {
+            match client.revert_actor(atespace, actor_name).await {
+                Ok(_) => Ok(()),
+                Err(err) if is_grpc_code(&err, tonic::Code::FailedPrecondition) => {
+                    let _ = client
+                        .suspend_actor(atespace, actor_name)
+                        .await
+                        .map_err(|s_err| ateapi_err("SuspendActor", s_err))?;
+                    Ok(())
+                }
+                Err(err) => Err(ateapi_err("RevertActor", err)),
+            }
+        }
         Disposition::Hibernate => {
             let _ = client
                 .suspend_actor(atespace, actor_name)
@@ -448,7 +477,103 @@ struct RouterTarget<'a> {
     atespace: &'a str,
     actor_name: &'a str,
     actor_port: u16,
+    ca_file: Option<&'a str>,
+    client_cert_file: Option<&'a str>,
+    client_key_file: Option<&'a str>,
     retry: RouterRetryPolicy,
+}
+
+fn split_pem_bundle(bundle: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let text = std::str::from_utf8(bundle).ok()?;
+    let mut certs = String::new();
+    let mut key = String::new();
+    let mut in_cert = false;
+    let mut in_key = false;
+    for line in text.lines() {
+        if line.starts_with("-----BEGIN CERTIFICATE-----") {
+            in_cert = true;
+        } else if line.starts_with("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            in_key = true;
+        }
+        if in_cert {
+            certs.push_str(line);
+            certs.push('\n');
+            if line.starts_with("-----END CERTIFICATE-----") {
+                in_cert = false;
+            }
+        } else if in_key {
+            key.push_str(line);
+            key.push('\n');
+            if line.starts_with("-----END ") && line.contains("PRIVATE KEY-----") {
+                in_key = false;
+            }
+        }
+    }
+    if certs.is_empty() || key.is_empty() {
+        None
+    } else {
+        Some((certs.into_bytes(), key.into_bytes()))
+    }
+}
+
+fn build_router_http_client(
+    url: &str,
+    ca_file: Option<&str>,
+    client_cert_file: Option<&str>,
+    client_key_file: Option<&str>,
+) -> Result<reqwest::Client, SubstrateError> {
+    let mut builder = reqwest::Client::builder().connect_timeout(ROUTER_CONNECT_TIMEOUT);
+    if url.starts_with("https://") {
+        if let Some(ca_path) = ca_file {
+            let pem = std::fs::read(ca_path).map_err(|err| SubstrateError::ConfigRead {
+                var: ENV_CA_FILE,
+                path: ca_path.to_owned(),
+                reason: err.to_string(),
+            })?;
+            let cert =
+                reqwest::Certificate::from_pem(&pem).map_err(|err| SubstrateError::Router {
+                    url: url.to_owned(),
+                    message: format!("invalid router CA PEM at {ca_path}: {err}"),
+                })?;
+            builder = builder.add_root_certificate(cert);
+        }
+        if let Some(cert_path) = client_cert_file {
+            let cert_raw = std::fs::read(cert_path).map_err(|err| SubstrateError::ConfigRead {
+                var: ENV_CLIENT_CERT_FILE,
+                path: cert_path.to_owned(),
+                reason: err.to_string(),
+            })?;
+            let (cert_pem, key_pem) = match client_key_file {
+                Some(key_path) => {
+                    let key_raw =
+                        std::fs::read(key_path).map_err(|err| SubstrateError::ConfigRead {
+                            var: ENV_CLIENT_KEY_FILE,
+                            path: key_path.to_owned(),
+                            reason: err.to_string(),
+                        })?;
+                    (cert_raw, key_raw)
+                }
+                None => split_pem_bundle(&cert_raw).ok_or_else(|| SubstrateError::Router {
+                    url: url.to_owned(),
+                    message: format!(
+                        "router client bundle at {cert_path} must contain both certificate and private key PEM blocks (or set {ENV_CLIENT_KEY_FILE})"
+                    ),
+                })?,
+            };
+            let identity =
+                reqwest::Identity::from_pkcs8_pem(&cert_pem, &key_pem).map_err(|err| {
+                    SubstrateError::Router {
+                        url: url.to_owned(),
+                        message: format!("invalid router mTLS client identity: {err}"),
+                    }
+                })?;
+            builder = builder.identity(identity);
+        }
+    }
+    builder.build().map_err(|err| SubstrateError::Router {
+        url: url.to_owned(),
+        message: err.to_string(),
+    })
 }
 
 pub(crate) fn filtered_turn_env(
@@ -516,13 +641,13 @@ async fn stream_router_turn(
         "env": env,
     });
 
-    let http = reqwest::Client::builder()
-        .connect_timeout(ROUTER_CONNECT_TIMEOUT)
-        .build()
-        .map_err(|err| SubstrateError::Router {
-            url: url.clone(),
-            message: err.to_string(),
-        })?;
+    let http = build_router_http_client(
+        &url,
+        target.ca_file,
+        target.client_cert_file,
+        target.client_key_file,
+    )?;
+    let target_actor = format!("{}/{}", target.atespace, target.actor_name);
 
     let attempts = target.retry.max_attempts.max(1);
     let mut resp = None;
@@ -530,6 +655,7 @@ async fn stream_router_turn(
         let mut req_builder = http
             .post(&url)
             .header(reqwest::header::HOST, &host_header)
+            .header(TARGET_ACTOR_HEADER, &target_actor)
             .json(&payload);
         if let Some((ref tp, ref ts)) = trace_ctx {
             req_builder = req_builder.header("traceparent", tp);
@@ -692,7 +818,7 @@ pub(crate) async fn execute_turn_with_retry(
 
     with_deadline(
         deadline,
-        ensure_actor_running(&client, cfg, &actor_name, is_resume),
+        ensure_actor_running(&client, cfg, &actor_name, &egress, is_resume),
     )
     .await
     .map_err(|err| (0.0, err))?;
@@ -708,6 +834,9 @@ pub(crate) async fn execute_turn_with_retry(
                         atespace: &cfg.atespace,
                         actor_name: &actor_name,
                         actor_port: cfg.actor_port,
+                        ca_file: cfg.ca_file.as_deref(),
+                        client_cert_file: cfg.client_cert_file.as_deref(),
+                        client_key_file: cfg.client_key_file.as_deref(),
                         retry,
                     },
                     req,
@@ -721,8 +850,14 @@ pub(crate) async fn execute_turn_with_retry(
         None => Ok(()),
     };
 
-    let disposition_result =
-        apply_disposition(&client, &cfg.atespace, &actor_name, req.disposition).await;
+    let disposition_result = apply_disposition(
+        &client,
+        &cfg.atespace,
+        &actor_name,
+        req.disposition,
+        run_result.is_err(),
+    )
+    .await;
 
     match (run_result, disposition_result) {
         (Ok(()), Ok(())) => Ok(cost_usd),
@@ -796,7 +931,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use clap::Parser;
-    use crucible::ateapi::{Actor, ActorPhase, ObjectRef, ResourceMetadata};
+    use crucible::ateapi::{
+        Actor, ActorPhase, ActorStatus, AteApiClient, AteApiConfig, EgressPolicy, MintActorJwtSpec,
+        ObjectRef, ResourceMetadata,
+    };
     use crucible::deadline::Deadline;
     use crucible::sandbox::Disposition;
     use crucible_harness::redact::Redactor;
@@ -807,9 +945,10 @@ mod tests {
     use crate::args::{Args, Paths};
     use crate::substrate::{
         DEFAULT_ACTOR_PORT, DEFAULT_ATESPACE, ENV_ACTOR_PORT, ENV_ACTOR_TEMPLATE, ENV_ATESPACE,
-        ENV_CA_FILE, ENV_ENDPOINT, ENV_ROUTER_URL, ENV_TLS_DOMAIN, ENV_TOKEN, ENV_TOKEN_FILE,
-        ENV_WORKER_POOL, RouterRetryPolicy, SubstrateConfig, SubstrateError, TurnInput,
-        actor_name_for_key, execute_turn, execute_turn_with_retry, router_host_header,
+        ENV_CA_FILE, ENV_CLIENT_CERT_FILE, ENV_CLIENT_KEY_FILE, ENV_ENDPOINT, ENV_ROUTER_URL,
+        ENV_TLS_DOMAIN, ENV_TOKEN, ENV_TOKEN_FILE, ENV_WORKER_POOL, RouterRetryPolicy,
+        SubstrateConfig, SubstrateError, TARGET_ACTOR_HEADER, TurnInput, actor_name_for_key,
+        execute_turn, execute_turn_with_retry, router_host_header, split_pem_bundle,
     };
 
     struct Unary<F>(F);
@@ -870,10 +1009,71 @@ mod tests {
         actor: Option<Actor>,
     }
 
+    #[derive(Clone, PartialEq, Message)]
+    struct GetActorEgressPolicyRequest {
+        #[prost(message, optional, tag = "1")]
+        actor: Option<ObjectRef>,
+        #[prost(string, tag = "2")]
+        name: String,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct ActorEgressPolicyRequest {
+        #[prost(message, optional, tag = "1")]
+        actor: Option<ObjectRef>,
+        #[prost(message, optional, tag = "2")]
+        egress_policy: Option<EgressPolicy>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct ProtoTimestamp {
+        #[prost(int64, tag = "1")]
+        seconds: i64,
+        #[prost(int32, tag = "2")]
+        nanos: i32,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct MintActorJwtRequest {
+        #[prost(message, optional, tag = "1")]
+        actor: Option<ObjectRef>,
+        #[prost(string, repeated, tag = "2")]
+        audiences: Vec<String>,
+        #[prost(int64, tag = "3")]
+        expiration_seconds: i64,
+        #[prost(bytes = "vec", tag = "4")]
+        client_certificate_sha256: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct MintActorJwtResponse {
+        #[prost(string, tag = "1")]
+        actor_jwt: String,
+        #[prost(message, optional, tag = "2")]
+        expire_time: Option<ProtoTimestamp>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct MintActorCertificateRequest {
+        #[prost(message, optional, tag = "1")]
+        actor: Option<ObjectRef>,
+        #[prost(string, tag = "2")]
+        actor_uid: String,
+        #[prost(bytes = "vec", tag = "3")]
+        certificate_signing_request: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct MintActorCertificateResponse {
+        #[prost(bytes = "vec", repeated, tag = "1")]
+        actor_certificates: Vec<Vec<u8>>,
+    }
+
     #[derive(Default)]
     struct FakeAteState {
         calls: Vec<String>,
         actors: HashMap<String, Actor>,
+        egress_policies: HashMap<String, EgressPolicy>,
         bearer_headers: Vec<Option<String>>,
         created_pools: Vec<String>,
     }
@@ -902,14 +1102,33 @@ mod tests {
                         uid: "uid-1".into(),
                         version: 1,
                     }),
-                    actor_template_namespace: atespace.to_owned(),
-                    actor_template_name: "tmpl".into(),
-                    status: phase as i32,
-                    ateom_pod_namespace: String::new(),
-                    ateom_pod_name: String::new(),
-                    ateom_pod_ip: String::new(),
-                    latest_snapshot_info: None,
-                    worker_pool_name: String::new(),
+                    actor_template: Some(ObjectRef {
+                        atespace: atespace.to_owned(),
+                        name: "tmpl".into(),
+                    }),
+                    worker_selector: None,
+                    source_tag: None,
+                    status: Some(ActorStatus {
+                        state: phase as i32,
+                        worker_assignment: None,
+                        assigned_node: String::new(),
+                        snapshots: Vec::new(),
+                    }),
+                },
+            );
+        }
+
+        fn seed_egress_policy(&self, atespace: &str, actor: &str) {
+            self.lock().egress_policies.insert(
+                actor.to_owned(),
+                EgressPolicy {
+                    metadata: Some(ResourceMetadata {
+                        atespace: atespace.to_owned(),
+                        name: "default".into(),
+                        uid: "ep-uid-1".into(),
+                        version: 1,
+                    }),
+                    rules: Vec::new(),
                 },
             );
         }
@@ -938,7 +1157,7 @@ mod tests {
     }
 
     impl tonic::server::NamedService for FakeAteApi {
-        const NAME: &'static str = "ateapi.Control";
+        const NAME: &'static str = "substrate.ateapi.v1.Control";
     }
 
     impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for FakeAteApi {
@@ -957,7 +1176,7 @@ mod tests {
             let this = self.clone();
             Box::pin(async move {
                 Ok(match req.uri().path() {
-                    "/ateapi.Control/CreateAtespace" => {
+                    "/substrate.ateapi.v1.Control/CreateAtespace" => {
                         unary(
                             Unary(move |r: tonic::Request<CreateAtespaceRequest>| {
                                 this.record_auth(&r);
@@ -983,7 +1202,7 @@ mod tests {
                         )
                         .await
                     }
-                    "/ateapi.Control/CreateActor" => {
+                    "/substrate.ateapi.v1.Control/CreateActor" => {
                         unary(
                             Unary(move |r: tonic::Request<CreateActorRequest>| {
                                 this.record_auth(&r);
@@ -993,10 +1212,21 @@ mod tests {
                                     .as_ref()
                                     .map(|m| m.name.clone())
                                     .unwrap_or_default();
-                                actor.status = ActorPhase::Suspended as i32;
+                                let pool = actor
+                                    .worker_selector
+                                    .as_ref()
+                                    .and_then(|s| s.match_labels.get("ate.dev/worker-pool"))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                actor.status = Some(ActorStatus {
+                                    state: ActorPhase::Suspended as i32,
+                                    worker_assignment: None,
+                                    assigned_node: String::new(),
+                                    snapshots: Vec::new(),
+                                });
                                 let mut st = this.lock();
                                 st.calls.push(format!("CreateActor:{name}"));
-                                st.created_pools.push(actor.worker_pool_name.clone());
+                                st.created_pools.push(pool);
                                 st.actors.insert(name, actor.clone());
                                 async move { Ok(tonic::Response::new(actor)) }
                             }),
@@ -1004,7 +1234,7 @@ mod tests {
                         )
                         .await
                     }
-                    "/ateapi.Control/GetActor" => {
+                    "/substrate.ateapi.v1.Control/GetActor" => {
                         unary(
                             Unary(move |r: tonic::Request<ActorRefRequest>| {
                                 this.record_auth(&r);
@@ -1022,7 +1252,149 @@ mod tests {
                         )
                         .await
                     }
-                    "/ateapi.Control/ResumeActor" => {
+                    "/substrate.ateapi.v1.Control/CreateActorEgressPolicy" => {
+                        unary(
+                            Unary(move |r: tonic::Request<ActorEgressPolicyRequest>| {
+                                this.record_auth(&r);
+                                let inner = r.into_inner();
+                                let actor_name = inner.actor.map(|a| a.name).unwrap_or_default();
+                                let mut policy = inner.egress_policy.unwrap_or_default();
+                                let mut st = this.lock();
+                                st.calls
+                                    .push(format!("CreateActorEgressPolicy:{actor_name}"));
+                                let res = match st.egress_policies.entry(actor_name) {
+                                    std::collections::hash_map::Entry::Occupied(_) => {
+                                        Err(tonic::Status::already_exists("egress policy exists"))
+                                    }
+                                    std::collections::hash_map::Entry::Vacant(slot) => {
+                                        if let Some(meta) = policy.metadata.as_mut() {
+                                            meta.uid = "ep-uid-1".into();
+                                            meta.version = 1;
+                                        }
+                                        slot.insert(policy.clone());
+                                        Ok(policy)
+                                    }
+                                };
+                                async move { res.map(tonic::Response::new) }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/substrate.ateapi.v1.Control/GetActorEgressPolicy" => {
+                        unary(
+                            Unary(move |r: tonic::Request<GetActorEgressPolicyRequest>| {
+                                this.record_auth(&r);
+                                let actor_name =
+                                    r.into_inner().actor.map(|a| a.name).unwrap_or_default();
+                                let mut st = this.lock();
+                                st.calls.push(format!("GetActorEgressPolicy:{actor_name}"));
+                                let res =
+                                    st.egress_policies.get(&actor_name).cloned().ok_or_else(|| {
+                                        tonic::Status::not_found("policy not found")
+                                    });
+                                async move { res.map(tonic::Response::new) }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/substrate.ateapi.v1.Control/UpdateActorEgressPolicy" => {
+                        unary(
+                            Unary(move |r: tonic::Request<ActorEgressPolicyRequest>| {
+                                this.record_auth(&r);
+                                let inner = r.into_inner();
+                                let actor_name = inner.actor.map(|a| a.name).unwrap_or_default();
+                                let mut policy = inner.egress_policy.unwrap_or_default();
+                                let mut st = this.lock();
+                                st.calls
+                                    .push(format!("UpdateActorEgressPolicy:{actor_name}"));
+                                let res = match st.egress_policies.get(&actor_name) {
+                                    Some(existing) => {
+                                        let want_uid = existing
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.uid.as_str())
+                                            .unwrap_or("");
+                                        let want_ver = existing
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.version)
+                                            .unwrap_or(0);
+                                        let got_uid = policy
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.uid.as_str())
+                                            .unwrap_or("");
+                                        let got_ver = policy
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.version)
+                                            .unwrap_or(0);
+                                        if got_uid != want_uid || got_ver != want_ver {
+                                            Err(tonic::Status::failed_precondition(
+                                                "uid/version mismatch",
+                                            ))
+                                        } else {
+                                            if let Some(meta) = policy.metadata.as_mut() {
+                                                meta.version = want_ver + 1;
+                                            }
+                                            st.egress_policies.insert(actor_name, policy.clone());
+                                            Ok(policy)
+                                        }
+                                    }
+                                    None => Err(tonic::Status::not_found("policy not found")),
+                                };
+                                async move { res.map(tonic::Response::new) }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/substrate.ateapi.v1.Control/MintActorJwt" => {
+                        unary(
+                            Unary(move |r: tonic::Request<MintActorJwtRequest>| {
+                                this.record_auth(&r);
+                                let inner = r.into_inner();
+                                let actor_name = inner.actor.map(|a| a.name).unwrap_or_default();
+                                this.lock().calls.push(format!("MintActorJwt:{actor_name}"));
+                                async move {
+                                    Ok(tonic::Response::new(MintActorJwtResponse {
+                                        actor_jwt: format!(
+                                            "jwt-for-{actor_name}-{}",
+                                            inner.audiences.join(",")
+                                        ),
+                                        expire_time: Some(ProtoTimestamp {
+                                            seconds: 1_900_000_000 + inner.expiration_seconds,
+                                            nanos: 0,
+                                        }),
+                                    }))
+                                }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/substrate.ateapi.v1.Control/MintActorCertificate" => {
+                        unary(
+                            Unary(move |r: tonic::Request<MintActorCertificateRequest>| {
+                                this.record_auth(&r);
+                                let inner = r.into_inner();
+                                let actor_name = inner.actor.map(|a| a.name).unwrap_or_default();
+                                this.lock()
+                                    .calls
+                                    .push(format!("MintActorCertificate:{actor_name}"));
+                                async move {
+                                    Ok(tonic::Response::new(MintActorCertificateResponse {
+                                        actor_certificates: vec![inner.certificate_signing_request],
+                                    }))
+                                }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/substrate.ateapi.v1.Control/ResumeActor" => {
                         unary(
                             Unary(move |r: tonic::Request<ActorRefRequest>| {
                                 this.record_auth(&r);
@@ -1033,7 +1405,8 @@ mod tests {
                                     .actors
                                     .get_mut(&name)
                                     .map(|a| {
-                                        a.status = ActorPhase::Running as i32;
+                                        a.status.get_or_insert_with(Default::default).state =
+                                            ActorPhase::Running as i32;
                                         a.clone()
                                     })
                                     .ok_or_else(|| tonic::Status::not_found("actor not found"));
@@ -1047,7 +1420,7 @@ mod tests {
                         )
                         .await
                     }
-                    "/ateapi.Control/SuspendActor" => {
+                    "/substrate.ateapi.v1.Control/SuspendActor" => {
                         unary(
                             Unary(move |r: tonic::Request<ActorRefRequest>| {
                                 this.record_auth(&r);
@@ -1058,7 +1431,8 @@ mod tests {
                                     .actors
                                     .get_mut(&name)
                                     .map(|a| {
-                                        a.status = ActorPhase::Suspended as i32;
+                                        a.status.get_or_insert_with(Default::default).state =
+                                            ActorPhase::Suspended as i32;
                                         a.clone()
                                     })
                                     .ok_or_else(|| tonic::Status::not_found("actor not found"));
@@ -1072,7 +1446,33 @@ mod tests {
                         )
                         .await
                     }
-                    "/ateapi.Control/DeleteActor" => {
+                    "/substrate.ateapi.v1.Control/RevertActor" => {
+                        unary(
+                            Unary(move |r: tonic::Request<ActorRefRequest>| {
+                                this.record_auth(&r);
+                                let name = r.into_inner().actor.map(|a| a.name).unwrap_or_default();
+                                let mut st = this.lock();
+                                st.calls.push(format!("RevertActor:{name}"));
+                                let res = st
+                                    .actors
+                                    .get_mut(&name)
+                                    .map(|a| {
+                                        a.status.get_or_insert_with(Default::default).state =
+                                            ActorPhase::Suspended as i32;
+                                        a.clone()
+                                    })
+                                    .ok_or_else(|| tonic::Status::not_found("actor not found"));
+                                async move {
+                                    res.map(|actor| {
+                                        tonic::Response::new(ActorResponse { actor: Some(actor) })
+                                    })
+                                }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/substrate.ateapi.v1.Control/DeleteActor" => {
                         unary(
                             Unary(move |r: tonic::Request<ActorRefRequest>| {
                                 this.record_auth(&r);
@@ -1095,7 +1495,7 @@ mod tests {
         }
     }
 
-    type SeenRequests = Arc<Mutex<Vec<(String, String)>>>;
+    type SeenRequests = Arc<Mutex<Vec<(String, String, String)>>>;
 
     struct FakeRouterResponse {
         status_line: String,
@@ -1118,17 +1518,21 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let request_line = req.lines().next().unwrap_or_default().to_owned();
                 let mut host = String::new();
+                let mut target_actor = String::new();
                 for line in req.lines() {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("host")
-                    {
-                        host = v.trim().to_owned();
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("host") {
+                            host = v.trim().to_owned();
+                        } else if k.eq_ignore_ascii_case(TARGET_ACTOR_HEADER) {
+                            target_actor = v.trim().to_owned();
+                        }
                     }
                 }
-                seen_ref
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((request_line, host));
+                seen_ref.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    request_line,
+                    host,
+                    target_actor,
+                ));
                 if let Some(stall) = r.stall_after_body {
                     let head = format!(
                         "HTTP/1.1 {}\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
@@ -1207,6 +1611,8 @@ mod tests {
             ENV_ROUTER_URL => Some("http://127.0.0.1:8080".into()),
             ENV_ACTOR_PORT => Some("80".into()),
             ENV_CA_FILE => Some("/tmp/ca.pem".into()),
+            ENV_CLIENT_CERT_FILE => Some("/tmp/client.pem".into()),
+            ENV_CLIENT_KEY_FILE => Some("/tmp/client.key".into()),
             ENV_TLS_DOMAIN => Some("api.ate-system.svc".into()),
             ENV_TOKEN => Some("super-secret-jwt".into()),
             ENV_TOKEN_FILE => Some("/tmp/token".into()),
@@ -1224,7 +1630,15 @@ mod tests {
             "act-1.custom-space.actors.resources.substrate.ate.dev"
         );
         assert_eq!(full.ca_file.as_deref(), Some("/tmp/ca.pem"));
+        assert_eq!(full.client_cert_file.as_deref(), Some("/tmp/client.pem"));
+        assert_eq!(full.client_key_file.as_deref(), Some("/tmp/client.key"));
         assert_eq!(full.tls_domain.as_deref(), Some("api.ate-system.svc"));
+        let bundle = b"-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n\
+                       -----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n";
+        let (cert, key) = split_pem_bundle(bundle).expect("split combined pem bundle");
+        assert!(std::str::from_utf8(&cert).unwrap().contains("CERT"));
+        assert!(std::str::from_utf8(&key).unwrap().contains("KEY"));
+        assert!(split_pem_bundle(b"only-cert").is_none());
         assert_eq!(full.token.as_deref(), Some("super-secret-jwt"));
         assert_eq!(full.token_file.as_deref(), Some("/tmp/token"));
 
@@ -1260,6 +1674,10 @@ mod tests {
         assert_eq!(from_profile.worker_pool.as_deref(), Some("thick-microvm"));
     }
 
+    fn test_pat() -> String {
+        ["ghp", "_R2d9sXbQk7LmP4vT8wYzA1cE6fH3jN0uKoIq"].concat()
+    }
+
     #[test]
     fn filtered_turn_env_strips_declared_denied_and_redacted_secrets() {
         let mut args = test_args();
@@ -1269,10 +1687,7 @@ mod tests {
             ("RUST_LOG".into(), "info".into()),
             ("JIRA_API_TOKEN".into(), "plain-jira-token".into()),
             ("ANTHROPIC_API_KEY".into(), "anything".into()),
-            (
-                "CUSTOM_LEAK".into(),
-                "sk-ant-api03-1234567890abcdefghijklmnop".into(),
-            ),
+            ("CUSTOM_LEAK".into(), test_pat()),
         ];
         let turn = args.sandbox_turn();
         let redactor = Redactor::with_rules(args.secret_rules.clone());
@@ -1297,6 +1712,8 @@ mod tests {
             router_url: None,
             actor_port: DEFAULT_ACTOR_PORT,
             ca_file: Some(ca_path.display().to_string()),
+            client_cert_file: None,
+            client_key_file: None,
             tls_domain: Some("api.ate-system.svc".into()),
             token: None,
             token_file: Some(tok_path.display().to_string()),
@@ -1347,11 +1764,12 @@ mod tests {
     async fn execute_turn_creates_streams_redacted_ndjson_and_destroys_actor() {
         let fake = FakeAteApi::default();
         let endpoint = fake.serve().await;
-        let ndjson = concat!(
-            "{\"v\":1,\"kind\":\"log\",\"level\":\"info\",\"label\":\"Token\",\"value\":\"sk-ant-api03-1234567890abcdefghijklmnop\"}\n",
-            "{\"v\":1,\"kind\":\"result\",\"subtype\":\"success\",\"stop_reason\":\"end_turn\",\"turns\":1,\"cost_usd\":0.42}\n"
+        let leaked = test_pat();
+        let ndjson = format!(
+            "{{\"v\":1,\"kind\":\"log\",\"level\":\"info\",\"label\":\"Token\",\"value\":\"{leaked}\"}}\n\
+             {{\"v\":1,\"kind\":\"result\",\"subtype\":\"success\",\"stop_reason\":\"end_turn\",\"turns\":1,\"cost_usd\":0.42}}\n"
         );
-        let (router_url, seen) = spawn_fake_router("200 OK", ndjson);
+        let (router_url, seen) = spawn_fake_router("200 OK", &ndjson);
         let cfg = SubstrateConfig {
             endpoint,
             atespace: "crucible-test".into(),
@@ -1360,6 +1778,8 @@ mod tests {
             router_url: Some(router_url),
             actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
             tls_domain: None,
             token: Some("tok-123".into()),
             token_file: None,
@@ -1400,11 +1820,7 @@ mod tests {
             (cost - 0.42).abs() < 1e-9,
             "cost={cost} lines={lines:?} events={events:?}"
         );
-        assert!(
-            lines
-                .iter()
-                .all(|l| !l.contains("sk-ant-api03-1234567890abcdefghijklmnop"))
-        );
+        assert!(lines.iter().all(|l| !l.contains(&leaked)));
         assert!(matches!(
             events.last(),
             Some(AgentEvent::Result { cost_usd, .. }) if (*cost_usd - 0.42).abs() < 1e-9
@@ -1414,6 +1830,7 @@ mod tests {
             [(
                 "POST /turn HTTP/1.1".to_owned(),
                 router_host_header(&expected_actor, "crucible-test", DEFAULT_ACTOR_PORT),
+                format!("crucible-test/{expected_actor}"),
             )]
         );
         assert_eq!(
@@ -1421,6 +1838,7 @@ mod tests {
             vec![
                 "CreateAtespace:crucible-test".to_owned(),
                 format!("CreateActor:{expected_actor}"),
+                format!("CreateActorEgressPolicy:{expected_actor}"),
                 format!("ResumeActor:{expected_actor}"),
                 format!("SuspendActor:{expected_actor}"),
                 format!("DeleteActor:{expected_actor}"),
@@ -1437,7 +1855,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_turn_resumes_existing_session_actor_and_hibernates() {
+    async fn execute_turn_resumes_existing_session_actor_updates_egress_and_hibernates() {
         let fake = FakeAteApi::default();
         let session = SessionTurn {
             logical_name: "work".into(),
@@ -1446,6 +1864,7 @@ mod tests {
         };
         let expected_actor = actor_name_for_key(&session.provider_id);
         fake.seed_actor("crucible-test", &expected_actor, ActorPhase::Suspended);
+        fake.seed_egress_policy("crucible-test", &expected_actor);
         let endpoint = fake.serve().await;
 
         let cfg = SubstrateConfig {
@@ -1456,6 +1875,8 @@ mod tests {
             router_url: None,
             actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
             tls_domain: None,
             token: None,
             token_file: None,
@@ -1483,8 +1904,118 @@ mod tests {
             vec![
                 "CreateAtespace:crucible-test".to_owned(),
                 format!("GetActor:{expected_actor}"),
+                format!("CreateActorEgressPolicy:{expected_actor}"),
+                format!("GetActorEgressPolicy:{expected_actor}"),
+                format!("UpdateActorEgressPolicy:{expected_actor}"),
                 format!("ResumeActor:{expected_actor}"),
                 format!("SuspendActor:{expected_actor}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ateapi_mint_actor_jwt_and_certificate_round_trip_and_redact_jwt() {
+        let fake = FakeAteApi::default();
+        let endpoint = fake.serve().await;
+        let client = AteApiClient::connect(AteApiConfig {
+            endpoint,
+            ca_pem: None,
+            tls_domain: None,
+            bearer_token: Some("tok-mint".into()),
+        })
+        .await
+        .expect("connect fake ateapi");
+
+        let minted = client
+            .mint_actor_jwt(MintActorJwtSpec {
+                atespace: "crucible-test",
+                actor: "act-1",
+                audiences: vec!["https://controller.example/oauth".into()],
+                expiration_seconds: 600,
+            })
+            .await
+            .expect("mint actor jwt");
+        assert_eq!(
+            minted.actor_jwt,
+            "jwt-for-act-1-https://controller.example/oauth"
+        );
+        assert_eq!(minted.expire_unix_seconds, Some(1_900_000_600));
+        let dbg = format!("{minted:?}");
+        assert!(!dbg.contains(&minted.actor_jwt));
+        assert!(dbg.contains("<redacted>"));
+
+        let certs = client
+            .mint_actor_certificate("crucible-test", "act-1", "uid-1", vec![1, 2, 3])
+            .await
+            .expect("mint actor certificate");
+        assert_eq!(certs, vec![vec![1, 2, 3]]);
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "MintActorJwt:act-1".to_owned(),
+                "MintActorCertificate:act-1".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_reverts_actor_instead_of_checkpointing_on_failed_hibernate_turn() {
+        let fake = FakeAteApi::default();
+        let session = SessionTurn {
+            logical_name: "work".into(),
+            provider_id: "sess-revert-1".into(),
+            completed_turns: 1,
+        };
+        let expected_actor = actor_name_for_key(&session.provider_id);
+        fake.seed_actor("crucible-test", &expected_actor, ActorPhase::Suspended);
+        fake.seed_egress_policy("crucible-test", &expected_actor);
+        let endpoint = fake.serve().await;
+        let (router_url, _) = spawn_fake_router("500 Internal Server Error", "agent crashed");
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-smoke".into(),
+            worker_pool: None,
+            router_url: Some(router_url),
+            actor_port: DEFAULT_ACTOR_PORT,
+            ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
+            tls_domain: None,
+            token: None,
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let req = TurnInput {
+            turn: &turn,
+            paths: &paths,
+            prompt: "bad turn",
+            json: true,
+            session: Some(&session),
+            deadline: None,
+            disposition: Disposition::Hibernate,
+        };
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+
+        let (_, err) = execute_turn(&cfg, &req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect_err("failed turn must fail closed");
+        assert!(matches!(
+            err,
+            SubstrateError::RouterStatus { status: 500, .. }
+        ));
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "CreateAtespace:crucible-test".to_owned(),
+                format!("GetActor:{expected_actor}"),
+                format!("CreateActorEgressPolicy:{expected_actor}"),
+                format!("GetActorEgressPolicy:{expected_actor}"),
+                format!("UpdateActorEgressPolicy:{expected_actor}"),
+                format!("ResumeActor:{expected_actor}"),
+                format!("RevertActor:{expected_actor}"),
             ]
         );
     }
@@ -1502,6 +2033,8 @@ mod tests {
             router_url: Some(router_url),
             actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
             tls_domain: None,
             token: None,
             token_file: None,
@@ -1540,6 +2073,7 @@ mod tests {
             vec![
                 "CreateAtespace:crucible-test".to_owned(),
                 format!("CreateActor:{expected_actor}"),
+                format!("CreateActorEgressPolicy:{expected_actor}"),
                 format!("ResumeActor:{expected_actor}"),
                 format!("SuspendActor:{expected_actor}"),
                 format!("DeleteActor:{expected_actor}"),
@@ -1573,6 +2107,8 @@ mod tests {
             router_url: Some(router_url),
             actor_port: 80,
             ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
             tls_domain: None,
             token: None,
             token_file: None,
@@ -1620,6 +2156,8 @@ mod tests {
             router_url: Some(router_url),
             actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
             tls_domain: None,
             token: None,
             token_file: None,
@@ -1659,6 +2197,7 @@ mod tests {
             vec![
                 "CreateAtespace:crucible-test".to_owned(),
                 format!("CreateActor:{expected_actor}"),
+                format!("CreateActorEgressPolicy:{expected_actor}"),
                 format!("ResumeActor:{expected_actor}"),
                 format!("SuspendActor:{expected_actor}"),
                 format!("DeleteActor:{expected_actor}"),
@@ -1684,6 +2223,8 @@ mod tests {
             router_url: Some(router_url),
             actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
             tls_domain: None,
             token: None,
             token_file: None,
@@ -1718,6 +2259,7 @@ mod tests {
             vec![
                 "CreateAtespace:crucible-test".to_owned(),
                 format!("CreateActor:{expected_actor}"),
+                format!("CreateActorEgressPolicy:{expected_actor}"),
                 format!("ResumeActor:{expected_actor}"),
                 format!("SuspendActor:{expected_actor}"),
                 format!("DeleteActor:{expected_actor}"),
@@ -1726,7 +2268,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires live Agent Substrate ate-api-server (e.g. kind crucible-substrate-spike)"]
+    #[ignore = "requires live Agent Substrate v1.1.0 ate-api-server"]
     async fn live_substrate_backend_hibernate_resume_destroy_round_trip() {
         let cfg = SubstrateConfig::from_env().expect("CRUCIBLE_SUBSTRATE_* env vars");
         let mut args = crate::cli::Cli::parse_from([

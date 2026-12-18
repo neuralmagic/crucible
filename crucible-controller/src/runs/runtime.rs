@@ -200,20 +200,30 @@ impl AteApiGrpcRuntime {
         Ok((Self::new(atespace, client), actor_template, worker_pool))
     }
 
+    #[tracing::instrument(name = "substrate_runtime.revert", skip(self), fields(atespace = %self.atespace, actor = %id))]
+    pub async fn revert(&self, id: &ActorId) -> Result<()> {
+        let _ = self
+            .client
+            .revert_actor(&self.atespace, id.as_str())
+            .await
+            .context("reverting substrate actor to durable snapshot")?;
+        Ok(())
+    }
+
     fn map_state(actor: &crucible::ateapi::Actor) -> ActorState {
         match actor.phase() {
-            crucible::ateapi::ActorPhase::Resuming | crucible::ateapi::ActorPhase::Unspecified => {
-                ActorState::Starting
+            crucible::ateapi::ActorPhase::Resuming
+            | crucible::ateapi::ActorPhase::Reverting
+            | crucible::ateapi::ActorPhase::Unspecified => ActorState::Starting,
+            crucible::ateapi::ActorPhase::Running | crucible::ateapi::ActorPhase::Suspending => {
+                ActorState::Running
             }
-            crucible::ateapi::ActorPhase::Running
-            | crucible::ateapi::ActorPhase::Suspending
-            | crucible::ateapi::ActorPhase::Pausing => ActorState::Running,
-            crucible::ateapi::ActorPhase::Suspended | crucible::ateapi::ActorPhase::Paused => {
-                ActorState::Hibernated {
-                    snapshot_id: actor.snapshot_id(),
-                }
+            crucible::ateapi::ActorPhase::Suspended => ActorState::Hibernated {
+                snapshot_id: actor.snapshot_id(),
+            },
+            crucible::ateapi::ActorPhase::Crashed | crucible::ateapi::ActorPhase::Deleting => {
+                ActorState::Terminal
             }
-            crucible::ateapi::ActorPhase::Crashed => ActorState::Terminal,
         }
     }
 }
@@ -362,11 +372,13 @@ pub async fn drive_substrate_run(
         }
     };
 
+    let target_actor = format!("{}/{actor}", runtime.atespace);
     let mut resp = None;
     for attempt in 1..=15 {
         match client
             .post(&url)
             .header(reqwest::header::HOST, &host_header)
+            .header("ate-target-actor", &target_actor)
             .json(&payload)
             .send()
             .await

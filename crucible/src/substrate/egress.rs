@@ -66,6 +66,25 @@ pub(crate) enum EgressCompileError {
     InvalidEndpoint { entry: String, reason: &'static str },
 }
 
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && label.ends_with(|c: char| c.is_ascii_alphanumeric())
+        && label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn is_valid_substrate_hostname(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized == "*" {
+        return true;
+    }
+    let rest = normalized.strip_prefix("*.").unwrap_or(&normalized);
+    !rest.is_empty() && rest.split('.').all(is_valid_dns_label)
+}
+
 fn parse_rule(entry: &str) -> Result<EgressRule, EgressCompileError> {
     let trimmed = entry.trim();
     let mut parts = trimmed.split(':');
@@ -126,10 +145,33 @@ impl SubstrateEgressPolicy {
                 endpoint: skip.clone(),
             });
         }
-        let defaults = default_endpoints(harness);
+        let defaults: Vec<&'static str> = default_endpoints(harness)
+            .into_iter()
+            .filter(|entry| {
+                let ok = parse_rule(entry)
+                    .map(|r| is_valid_substrate_hostname(&r.host))
+                    .unwrap_or(false);
+                if !ok {
+                    tracing::warn!(
+                        entry,
+                        "omitting built-in default endpoint unsupported by Substrate EgressPolicy wildcard grammar"
+                    );
+                }
+                ok
+            })
+            .collect();
         let allow = resolve_endpoints(cfg, &defaults)
             .into_iter()
-            .map(|entry| parse_rule(&entry))
+            .map(|entry| {
+                let rule = parse_rule(&entry)?;
+                if !is_valid_substrate_hostname(&rule.host) {
+                    return Err(EgressCompileError::InvalidEndpoint {
+                        entry,
+                        reason: "hostname must be a DNS name, '*', or '*.<dns-name>' for Substrate EgressPolicy",
+                    });
+                }
+                Ok(rule)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let deny = cfg
             .deny_endpoints
@@ -148,6 +190,43 @@ impl SubstrateEgressPolicy {
     pub(crate) fn digest(&self) -> String {
         let json = serde_json::to_vec(self).unwrap_or_default();
         crucible_contract::artifact::sha256_hex(&json)
+    }
+
+    pub(crate) fn to_proto_rules(&self) -> Vec<crucible::ateapi::EgressRule> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(self.allow.len());
+        for rule in &self.allow {
+            let host = rule.host.trim_end_matches('.').to_ascii_lowercase();
+            if !seen.insert((host.clone(), rule.port)) {
+                continue;
+            }
+            let ports = Some(crucible::ateapi::Ports {
+                numbers: vec![i32::from(rule.port)],
+            });
+            let hostnames = vec![host];
+            let proto_rule = if rule.port == 80 {
+                crucible::ateapi::EgressRule {
+                    http: Some(crucible::ateapi::HttpRule {
+                        hostnames,
+                        ports,
+                        effects: None,
+                    }),
+                    https: None,
+                    tls_passthrough: None,
+                }
+            } else {
+                crucible::ateapi::EgressRule {
+                    http: None,
+                    https: None,
+                    tls_passthrough: Some(crucible::ateapi::TlsPassthroughRule {
+                        hostnames,
+                        ports,
+                    }),
+                }
+            };
+            out.push(proto_rule);
+        }
+        out
     }
 }
 
@@ -226,5 +305,61 @@ mod tests {
             SubstrateEgressPolicy::compile("ns", "act-1", &bad_port, Harness::Pi).unwrap_err(),
             EgressCompileError::InvalidEndpoint { .. }
         ));
+
+        let partial_wildcard = OpenshellCfg {
+            endpoints: vec!["*-custom.example.com:443:read-only".into()],
+            inherit_defaults: false,
+            ..OpenshellCfg::default()
+        };
+        assert!(matches!(
+            SubstrateEgressPolicy::compile("ns", "act-1", &partial_wildcard, Harness::Pi)
+                .unwrap_err(),
+            EgressCompileError::InvalidEndpoint { .. }
+        ));
+
+        let inherited =
+            SubstrateEgressPolicy::compile("ns", "act-1", &OpenshellCfg::default(), Harness::Pi)
+                .expect("inherited defaults omit partial wildcards without widening");
+        assert!(inherited.allow.iter().all(|r| !r.host.starts_with("*-")));
+    }
+
+    #[test]
+    fn converts_compiled_rules_to_ateapi_proto_rules() {
+        let cfg = OpenshellCfg {
+            endpoints: vec![
+                "api.anthropic.com:443:read-write".into(),
+                "mirror.internal:80:read-only".into(),
+            ],
+            inherit_defaults: false,
+            ..OpenshellCfg::default()
+        };
+        let policy = SubstrateEgressPolicy::compile("ns", "act-1", &cfg, Harness::Pi)
+            .expect("compile policy");
+        let rules = policy.to_proto_rules();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0].tls_passthrough.as_ref().map(|r| &r.hostnames),
+            Some(&vec!["api.anthropic.com".to_owned()])
+        );
+        assert_eq!(
+            rules[0]
+                .tls_passthrough
+                .as_ref()
+                .and_then(|r| r.ports.as_ref())
+                .map(|p| &p.numbers),
+            Some(&vec![443])
+        );
+        assert_eq!(
+            rules[1].http.as_ref().map(|r| &r.hostnames),
+            Some(&vec!["mirror.internal".to_owned()])
+        );
+        assert_eq!(
+            rules[1]
+                .http
+                .as_ref()
+                .and_then(|r| r.ports.as_ref())
+                .map(|p| &p.numbers),
+            Some(&vec![80])
+        );
     }
 }

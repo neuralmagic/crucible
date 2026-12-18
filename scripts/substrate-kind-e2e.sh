@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible end-to-end Agent Substrate (v0.0.9) spike harness on kind.
+# Reproducible end-to-end Agent Substrate (agent-substrate/substrate v1.1.0) harness on kind.
 #
 # Usage:
-#   scripts/substrate-kind-e2e.sh            # cluster + Substrate + live ateapi gRPC round-trip
+#   scripts/substrate-kind-e2e.sh            # cluster + Substrate v1.1.0 + live ateapi round-trip
 #   scripts/substrate-kind-e2e.sh --serve    # also boot standalone controller on 127.0.0.1:8879
 #   scripts/substrate-kind-e2e.sh --teardown # delete the kind cluster and temp state
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CLUSTER="${SUBSTRATE_KIND_CLUSTER:-crucible-substrate-spike}"
-KUBECONFIG_PATH="${SUBSTRATE_KUBECONFIG:-/tmp/substrate-spike-kubeconfig}"
+CLUSTER="${SUBSTRATE_KIND_CLUSTER:-crucible-substrate-v1}"
+KUBECONFIG_PATH="${SUBSTRATE_KUBECONFIG:-/tmp/substrate-v1-kubeconfig}"
 NAMESPACE="${SUBSTRATE_ATESPACE:-crucible-spike}"
-SUBSTRATE_VERSION="${SUBSTRATE_VERSION:-0.0.9}"
+SUBSTRATE_REPO="${SUBSTRATE_REPO:-https://github.com/agent-substrate/substrate.git}"
+SUBSTRATE_VERSION="${SUBSTRATE_VERSION:-v1.1.0}"
+SUBSTRATE_IMAGE_REPO="${SUBSTRATE_IMAGE_REPO:-ghcr.io/agent-substrate/substrate}"
+SUBSTRATE_CHECKOUT="${SUBSTRATE_CHECKOUT:-/tmp/agent-substrate-${SUBSTRATE_VERSION}}"
 PF_PORT="${SUBSTRATE_ATEAPI_PORT:-28443}"
 CTRL_PORT="${SUBSTRATE_CONTROLLER_PORT:-8879}"
 HOOKS_PORT="${SUBSTRATE_HOOKS_PORT:-8880}"
@@ -55,56 +58,97 @@ WRAP
   export KIND_EXPERIMENTAL_PROVIDER="${KIND_EXPERIMENTAL_PROVIDER:-podman}"
 fi
 
+if [[ ! -d "$SUBSTRATE_CHECKOUT/.git" ]]; then
+  git clone --depth 1 --branch "$SUBSTRATE_VERSION" "$SUBSTRATE_REPO" "$SUBSTRATE_CHECKOUT"
+fi
+
 if ! kind get clusters | grep -qx "$CLUSTER"; then
-  kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG_PATH" --wait 120s
+  cat <<EOF > /tmp/substrate-kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+featureGates:
+  ClusterTrustBundle: true
+  ClusterTrustBundleProjection: true
+  PodCertificateRequest: true
+runtimeConfig:
+  "certificates.k8s.io/v1beta1": "true"
+EOF
+  kind create cluster --name "$CLUSTER" --config /tmp/substrate-kind-config.yaml --kubeconfig "$KUBECONFIG_PATH" --wait 180s
 else
   kind export kubeconfig --name "$CLUSTER" --kubeconfig "$KUBECONFIG_PATH"
 fi
 
-helm upgrade --install substrate-crds \
-  oci://ghcr.io/kagent-dev/substrate/helm/substrate-crds \
-  --version "$SUBSTRATE_VERSION" \
-  --namespace ate-system --create-namespace --wait
-
-helm upgrade --install substrate \
-  oci://ghcr.io/kagent-dev/substrate/helm/substrate \
-  --version "$SUBSTRATE_VERSION" \
-  --namespace ate-system --wait --timeout 5m
+(
+  cd "$SUBSTRATE_CHECKOUT"
+  go run ./cmd/ate-setup deploy ate-system \
+    --kind \
+    --kubeconfig "$KUBECONFIG_PATH" \
+    --context "kind-${CLUSTER}" \
+    --sandbox-classes=gvisor \
+    --credential-provider='{"name":"k8s.io"}' \
+    --ingress-allowed-spiffe-ids="spiffe://cluster.local/ns/ate-system/sa/atenet-client" \
+    --image-repo "$SUBSTRATE_IMAGE_REPO" \
+    --image-tag "$SUBSTRATE_VERSION" \
+    --rollout-timeout 5m
+)
 
 kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
 
 cat <<EOF | kubectl apply -f -
-apiVersion: ate.dev/v1alpha1
+apiVersion: ate.dev/v1
 kind: WorkerPool
 metadata:
   name: crucible-workers
   namespace: ${NAMESPACE}
+  labels:
+    ate.dev/worker-pool: crucible-workers
 spec:
-  ateomImage: ghcr.io/kagent-dev/substrate/ateom-gvisor:v${SUBSTRATE_VERSION}
+  workerImage: ${SUBSTRATE_IMAGE_REPO}/ateworker-gvisor:${SUBSTRATE_VERSION}
   replicas: 2
-  sandboxClass: gvisor
----
-apiVersion: ate.dev/v1alpha1
-kind: ActorTemplate
-metadata:
-  name: crucible-smoke
-  namespace: ${NAMESPACE}
-spec:
-  pauseImage: registry.k8s.io/pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4
-  sandboxClass: gvisor
-  snapshotsConfig:
-    location: s3://ate-snapshots/${NAMESPACE}
-    onPause: Full
-    onCommit: Full
-  containers:
-    - name: agent
-      image: docker.io/library/busybox:1.36@sha256:6d9ac9237a84afe1516540f40a0fafdc86859b2141954b4d643af7066d598b74
-      command: ["sh", "-c", "sleep 3600"]
+  sandboxClasses:
+    - name: gvisor
+  template:
+    resources:
+      limits:
+        cpu: "1"
+        memory: 1Gi
+      requests:
+        cpu: 250m
+        memory: 1Gi
 EOF
 
-kubectl rollout status deployment/crucible-workers-deployment -n "$NAMESPACE" --timeout=120s
-kubectl get cm ateapi-ca -n ate-system -o jsonpath='{.data.ca\.crt}' > "$CA_FILE"
-kubectl create token default -n "$NAMESPACE" --audience api.ate-system.svc > "$TOKEN_FILE"
+kubectl rollout status deployment/crucible-workers -n "$NAMESPACE" --timeout=180s
+
+(
+  cd "$SUBSTRATE_CHECKOUT"
+  go run ./cmd/kubectl-ate --kubeconfig "$KUBECONFIG_PATH" --context "kind-${CLUSTER}" \
+    create atespace "$NAMESPACE" || true
+  cat <<EOF | go run ./cmd/kubectl-ate --kubeconfig "$KUBECONFIG_PATH" --context "kind-${CLUSTER}" \
+    create actor-template -f - || true
+metadata:
+  atespace: ${NAMESPACE}
+  name: crucible-smoke
+workerSelector:
+  matchLabels:
+    ate.dev/worker-pool: crucible-workers
+containers:
+- name: agent
+  image: docker.io/library/busybox:1.36@sha256:6d9ac9237a84afe1516540f40a0fafdc86859b2141954b4d643af7066d598b74
+  command: ["sh", "-c", "sleep 3600"]
+resources:
+  limits:
+    cpuMillicores: 500
+    memoryBytes: 268435456
+snapshotConfig:
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
+EOF
+)
+
+kubectl get clustertrustbundle servicedns.podcert.ate.dev:identity:primary-bundle \
+  -o jsonpath='{.spec.trustBundle}' > "$CA_FILE"
+kubectl create token ate-client -n ate-system --audience api.ate-system.svc > "$TOKEN_FILE"
 
 kubectl port-forward svc/api "${PF_PORT}:443" -n ate-system >/tmp/ateapi-pf.log 2>&1 &
 PF_PID=$!
@@ -165,32 +209,31 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 
-curl -fsS -X POST "http://127.0.0.1:${CTRL_PORT}/api/providers" \
-  -H 'content-type: application/json' \
-  -d '{
-    "id": "ai-enmaas",
-    "display_name": "EnMaaS",
-    "kind": "custom",
-    "protocol": "chat_completions",
-    "endpoint": "https://api.enmaas.devshift.net/v1",
-    "harness": "pi",
-    "default_model": "rits/zai-org/glm-5-3",
-    "models": [
-      "rits/zai-org/glm-5-3",
-      "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
-      "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
-    ]
-  }' >/dev/null || true
+if [[ -n "${SUBSTRATE_PROVIDER_ENDPOINT:-}" && -n "${SUBSTRATE_PROVIDER_MODEL:-}" ]]; then
+  PROVIDER_ID="${SUBSTRATE_PROVIDER_ID:-custom-model}"
+  curl -fsS -X POST "http://127.0.0.1:${CTRL_PORT}/api/providers" \
+    -H 'content-type: application/json' \
+    -d "{
+      \"id\": \"${PROVIDER_ID}\",
+      \"display_name\": \"${PROVIDER_ID}\",
+      \"kind\": \"custom\",
+      \"protocol\": \"chat_completions\",
+      \"endpoint\": \"${SUBSTRATE_PROVIDER_ENDPOINT}\",
+      \"harness\": \"pi\",
+      \"default_model\": \"${SUBSTRATE_PROVIDER_MODEL}\",
+      \"models\": [\"${SUBSTRATE_PROVIDER_MODEL}\"]
+    }" >/dev/null || true
 
-curl -fsS -X PUT "http://127.0.0.1:${CTRL_PORT}/api/config/dispatch-defaults" \
-  -H 'content-type: application/json' \
-  -d '{
-    "scope_kind": "platform",
-    "scope_ref": "",
-    "role": "agent",
-    "provider": "ai-enmaas",
-    "model": "rits/zai-org/glm-5-3"
-  }' >/dev/null
+  curl -fsS -X PUT "http://127.0.0.1:${CTRL_PORT}/api/config/dispatch-defaults" \
+    -H 'content-type: application/json' \
+    -d "{
+      \"scope_kind\": \"platform\",
+      \"scope_ref\": \"\",
+      \"role\": \"agent\",
+      \"provider\": \"${PROVIDER_ID}\",
+      \"model\": \"${SUBSTRATE_PROVIDER_MODEL}\"
+    }" >/dev/null
+fi
 
 if command -v crux >/dev/null 2>&1; then
   crux --config /dev/null --url "http://127.0.0.1:${CTRL_PORT}" \

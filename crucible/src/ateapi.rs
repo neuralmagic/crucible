@@ -1,8 +1,9 @@
-//! Native gRPC client for Agent Substrate's `ateapi.Control` service (`v0.6` / chart `v0.0.9`).
+//! Native gRPC client for Agent Substrate's `substrate.ateapi.v1.Control` service (`v1.1.0`).
 //!
-//! Speaks protobuf over tonic directly to `/ateapi.Control/{CreateActor,GetActor,SuspendActor,
-//! ResumeActor,DeleteActor}` using Kubernetes ServiceAccount JWT bearer auth and the cluster's
-//! `ateapi-ca` certificate.
+//! Speaks protobuf over tonic using system OpenSSL TLS (`crucible_crypto::tonic_mtls`) and
+//! Kubernetes ServiceAccount JWT bearer auth with W3C `traceparent` propagation.
+
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use opentelemetry::propagation::Injector;
@@ -24,7 +25,7 @@ impl Injector for MetadataInjector<'_> {
     }
 }
 
-/// Wire-compatible subset of `ateapi.ResourceMetadata`.
+/// Wire-compatible subset of `substrate.ateapi.v1.ResourceMetadata`.
 #[derive(Clone, PartialEq, Message)]
 pub struct ResourceMetadata {
     #[prost(string, tag = "1")]
@@ -37,7 +38,7 @@ pub struct ResourceMetadata {
     pub version: i64,
 }
 
-/// Wire-compatible subset of `ateapi.ObjectRef`.
+/// Wire-compatible `substrate.ateapi.v1.ObjectRef`.
 #[derive(Clone, PartialEq, Message)]
 pub struct ObjectRef {
     #[prost(string, tag = "1")]
@@ -46,7 +47,14 @@ pub struct ObjectRef {
     pub name: String,
 }
 
-/// Wire-compatible `ateapi.Actor.Status` values (`kagent-dev/substrate` v0.0.9).
+/// Wire-compatible `substrate.ateapi.v1.Selector`.
+#[derive(Clone, PartialEq, Message)]
+pub struct Selector {
+    #[prost(btree_map = "string, string", tag = "1")]
+    pub match_labels: BTreeMap<String, String>,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.ActorState` values (`agent-substrate/substrate` v1.1.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ActorPhase {
@@ -55,9 +63,9 @@ pub enum ActorPhase {
     Running = 2,
     Suspending = 3,
     Suspended = 4,
-    Pausing = 5,
-    Paused = 6,
-    Crashed = 7,
+    Crashed = 5,
+    Deleting = 6,
+    Reverting = 7,
 }
 
 impl ActorPhase {
@@ -67,66 +75,233 @@ impl ActorPhase {
             2 => Self::Running,
             3 => Self::Suspending,
             4 => Self::Suspended,
-            5 => Self::Pausing,
-            6 => Self::Paused,
-            7 => Self::Crashed,
+            5 => Self::Crashed,
+            6 => Self::Deleting,
+            7 => Self::Reverting,
             _ => Self::Unspecified,
         }
     }
 }
 
-/// Wire-compatible subset of `ateapi.ExternalSnapshotInfo` / `LocalSnapshotInfo`.
+/// Wire-compatible subset of `substrate.ateapi.v1.Snapshot`.
 #[derive(Clone, PartialEq, Message)]
-pub struct SnapshotLocation {
+pub struct Snapshot {
     #[prost(string, tag = "1")]
-    pub location: String,
+    pub uuid: String,
+    #[prost(int32, tag = "2")]
+    pub generation: i32,
 }
 
-/// Wire-compatible subset of `ateapi.SnapshotInfo`.
+/// Wire-compatible subset of `substrate.ateapi.v1.WorkerAssignment`.
 #[derive(Clone, PartialEq, Message)]
-pub struct SnapshotInfo {
-    #[prost(message, optional, tag = "2")]
-    pub external: Option<SnapshotLocation>,
-    #[prost(message, optional, tag = "3")]
-    pub local: Option<SnapshotLocation>,
+pub struct WorkerAssignment {
+    #[prost(string, tag = "1")]
+    pub worker_namespace: String,
+    #[prost(string, tag = "2")]
+    pub worker_pool: String,
+    #[prost(string, tag = "3")]
+    pub worker_pod: String,
+    #[prost(string, tag = "4")]
+    pub worker_pod_uid: String,
+    #[prost(string, repeated, tag = "5")]
+    pub worker_pod_ips: Vec<String>,
+    #[prost(string, tag = "7")]
+    pub node_name: String,
+    #[prost(string, tag = "10")]
+    pub worker_spiffe_id: String,
+    #[prost(string, tag = "11")]
+    pub actor_activation_uid: String,
 }
 
-/// Wire-compatible subset of `ateapi.Actor` (`kagent-dev/substrate` v0.0.9).
+/// Wire-compatible subset of `substrate.ateapi.v1.ActorStatus`.
+#[derive(Clone, PartialEq, Message)]
+pub struct ActorStatus {
+    #[prost(int32, tag = "1")]
+    pub state: i32,
+    #[prost(message, optional, tag = "2")]
+    pub worker_assignment: Option<WorkerAssignment>,
+    #[prost(string, tag = "5")]
+    pub assigned_node: String,
+    #[prost(message, repeated, tag = "6")]
+    pub snapshots: Vec<Snapshot>,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.Actor` (`v1.1.0`).
 #[derive(Clone, PartialEq, Message)]
 pub struct Actor {
     #[prost(message, optional, tag = "1")]
     pub metadata: Option<ResourceMetadata>,
-    #[prost(string, tag = "2")]
-    pub actor_template_namespace: String,
-    #[prost(string, tag = "3")]
-    pub actor_template_name: String,
-    #[prost(int32, tag = "4")]
-    pub status: i32,
-    #[prost(string, tag = "5")]
-    pub ateom_pod_namespace: String,
-    #[prost(string, tag = "6")]
-    pub ateom_pod_name: String,
-    #[prost(string, tag = "7")]
-    pub ateom_pod_ip: String,
-    #[prost(message, optional, tag = "10")]
-    pub latest_snapshot_info: Option<SnapshotInfo>,
-    #[prost(string, tag = "12")]
-    pub worker_pool_name: String,
+    #[prost(message, optional, tag = "2")]
+    pub actor_template: Option<ObjectRef>,
+    #[prost(message, optional, tag = "3")]
+    pub worker_selector: Option<Selector>,
+    #[prost(message, optional, tag = "4")]
+    pub source_tag: Option<ObjectRef>,
+    #[prost(message, optional, tag = "5")]
+    pub status: Option<ActorStatus>,
 }
 
 impl Actor {
     pub fn phase(&self) -> ActorPhase {
-        ActorPhase::from_i32(self.status)
+        self.status
+            .as_ref()
+            .map(|s| ActorPhase::from_i32(s.state))
+            .unwrap_or(ActorPhase::Unspecified)
     }
 
     pub fn snapshot_id(&self) -> Option<String> {
-        let info = self.latest_snapshot_info.as_ref()?;
-        info.external
-            .as_ref()
-            .or(info.local.as_ref())
-            .map(|s| s.location.clone())
+        let status = self.status.as_ref()?;
+        status
+            .snapshots
+            .iter()
+            .max_by_key(|s| s.generation)
+            .map(|s| s.uuid.clone())
             .filter(|s| !s.is_empty())
     }
+
+    pub fn worker_pod(&self) -> Option<(&str, &str)> {
+        let assignment = self.status.as_ref()?.worker_assignment.as_ref()?;
+        Some((
+            assignment.worker_namespace.as_str(),
+            assignment.worker_pod.as_str(),
+        ))
+    }
+
+    pub fn worker_ip(&self) -> Option<&str> {
+        self.status
+            .as_ref()?
+            .worker_assignment
+            .as_ref()?
+            .worker_pod_ips
+            .first()
+            .map(String::as_str)
+    }
+
+    pub fn worker_pool(&self) -> Option<&str> {
+        self.status
+            .as_ref()?
+            .worker_assignment
+            .as_ref()
+            .map(|a| a.worker_pool.as_str())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Wire-compatible subset of `substrate.ateapi.v1.Ports`.
+#[derive(Clone, PartialEq, Message)]
+pub struct Ports {
+    #[prost(int32, repeated, tag = "2")]
+    pub numbers: Vec<i32>,
+}
+
+/// Wire-compatible subset of `substrate.ateapi.v1.FormEntry`.
+#[derive(Clone, PartialEq, Message)]
+pub struct FormEntry {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.ActorJwtSource`.
+#[derive(Clone, PartialEq, Message)]
+pub struct ActorJwtSource {
+    #[prost(string, repeated, tag = "1")]
+    pub audiences: Vec<String>,
+    #[prost(int64, tag = "2")]
+    pub expiration_seconds: i64,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.TokenExchangeSource`.
+#[derive(Clone, PartialEq, Message)]
+pub struct TokenExchangeSource {
+    #[prost(string, tag = "1")]
+    pub token_url: String,
+    #[prost(message, optional, tag = "2")]
+    pub subject_actor_jwt: Option<ActorJwtSource>,
+    #[prost(string, repeated, tag = "3")]
+    pub resources: Vec<String>,
+    #[prost(string, repeated, tag = "4")]
+    pub audiences: Vec<String>,
+    #[prost(string, repeated, tag = "5")]
+    pub scopes: Vec<String>,
+    #[prost(string, tag = "6")]
+    pub requested_token_type: String,
+    #[prost(message, repeated, tag = "7")]
+    pub additional_parameters: Vec<FormEntry>,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.CredentialHeader`.
+#[derive(Clone, PartialEq, Message)]
+pub struct CredentialHeader {
+    #[prost(string, tag = "1")]
+    pub header: String,
+    #[prost(string, tag = "2")]
+    pub prefix: String,
+    #[prost(string, tag = "3")]
+    pub credential_uri: String,
+    #[prost(message, optional, tag = "4")]
+    pub actor_jwt: Option<ActorJwtSource>,
+    #[prost(message, optional, tag = "5")]
+    pub token_exchange: Option<TokenExchangeSource>,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.HttpRuleEffects`.
+#[derive(Clone, PartialEq, Message)]
+pub struct HttpRuleEffects {
+    #[prost(message, repeated, tag = "1")]
+    pub replace_headers: Vec<CredentialHeader>,
+}
+
+/// Wire-compatible subset of `substrate.ateapi.v1.HttpRule`.
+#[derive(Clone, PartialEq, Message)]
+pub struct HttpRule {
+    #[prost(string, repeated, tag = "1")]
+    pub hostnames: Vec<String>,
+    #[prost(message, optional, tag = "2")]
+    pub ports: Option<Ports>,
+    #[prost(message, optional, tag = "3")]
+    pub effects: Option<HttpRuleEffects>,
+}
+
+/// Wire-compatible subset of `substrate.ateapi.v1.HttpsRule`.
+#[derive(Clone, PartialEq, Message)]
+pub struct HttpsRule {
+    #[prost(string, repeated, tag = "1")]
+    pub hostnames: Vec<String>,
+    #[prost(message, optional, tag = "2")]
+    pub ports: Option<Ports>,
+    #[prost(message, optional, tag = "3")]
+    pub effects: Option<HttpRuleEffects>,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.TlsPassthroughRule`.
+#[derive(Clone, PartialEq, Message)]
+pub struct TlsPassthroughRule {
+    #[prost(string, repeated, tag = "1")]
+    pub hostnames: Vec<String>,
+    #[prost(message, optional, tag = "2")]
+    pub ports: Option<Ports>,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.EgressRule`.
+#[derive(Clone, PartialEq, Message)]
+pub struct EgressRule {
+    #[prost(message, optional, tag = "1")]
+    pub http: Option<HttpRule>,
+    #[prost(message, optional, tag = "2")]
+    pub https: Option<HttpsRule>,
+    #[prost(message, optional, tag = "3")]
+    pub tls_passthrough: Option<TlsPassthroughRule>,
+}
+
+/// Wire-compatible `substrate.ateapi.v1.EgressPolicy`.
+#[derive(Clone, PartialEq, Message)]
+pub struct EgressPolicy {
+    #[prost(message, optional, tag = "1")]
+    pub metadata: Option<ResourceMetadata>,
+    #[prost(message, repeated, tag = "2")]
+    pub rules: Vec<EgressRule>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -169,12 +344,24 @@ struct SuspendActorResponse {
 struct ResumeActorRequest {
     #[prost(message, optional, tag = "1")]
     actor: Option<ObjectRef>,
-    #[prost(bool, tag = "2")]
-    boot: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
 struct ResumeActorResponse {
+    #[prost(message, optional, tag = "1")]
+    actor: Option<Actor>,
+    #[prost(bool, tag = "2")]
+    resumed: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RevertActorRequest {
+    #[prost(message, optional, tag = "1")]
+    actor: Option<ObjectRef>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RevertActorResponse {
     #[prost(message, optional, tag = "1")]
     actor: Option<Actor>,
 }
@@ -183,6 +370,99 @@ struct ResumeActorResponse {
 struct DeleteActorRequest {
     #[prost(message, optional, tag = "1")]
     actor: Option<ObjectRef>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetActorEgressPolicyRequest {
+    #[prost(message, optional, tag = "1")]
+    actor: Option<ObjectRef>,
+    #[prost(string, tag = "2")]
+    name: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct CreateActorEgressPolicyRequest {
+    #[prost(message, optional, tag = "1")]
+    actor: Option<ObjectRef>,
+    #[prost(message, optional, tag = "2")]
+    egress_policy: Option<EgressPolicy>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct UpdateActorEgressPolicyRequest {
+    #[prost(message, optional, tag = "1")]
+    actor: Option<ObjectRef>,
+    #[prost(message, optional, tag = "2")]
+    egress_policy: Option<EgressPolicy>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ProtoTimestamp {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct MintActorJwtRequest {
+    #[prost(message, optional, tag = "1")]
+    actor: Option<ObjectRef>,
+    #[prost(string, repeated, tag = "2")]
+    audiences: Vec<String>,
+    #[prost(int64, tag = "3")]
+    expiration_seconds: i64,
+    #[prost(bytes = "vec", tag = "4")]
+    client_certificate_sha256: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct MintActorJwtWireResponse {
+    #[prost(string, tag = "1")]
+    actor_jwt: String,
+    #[prost(message, optional, tag = "2")]
+    expire_time: Option<ProtoTimestamp>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct MintActorCertificateRequest {
+    #[prost(message, optional, tag = "1")]
+    actor: Option<ObjectRef>,
+    #[prost(string, tag = "2")]
+    actor_uid: String,
+    #[prost(bytes = "vec", tag = "3")]
+    certificate_signing_request: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct MintActorCertificateWireResponse {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    actor_certificates: Vec<Vec<u8>>,
+}
+
+/// Parameters for minting a Substrate actor identity JWT via [`AteApiClient::mint_actor_jwt`].
+#[derive(Clone, Debug)]
+pub struct MintActorJwtSpec<'a> {
+    pub atespace: &'a str,
+    pub actor: &'a str,
+    pub audiences: Vec<String>,
+    pub expiration_seconds: i64,
+}
+
+/// Signed actor identity JWT returned by `MintActorJwt`; redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct MintedActorJwt {
+    pub actor_jwt: String,
+    pub expire_unix_seconds: Option<i64>,
+}
+
+impl std::fmt::Debug for MintedActorJwt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedActorJwt")
+            .field("actor_jwt", &"<redacted>")
+            .field("expire_unix_seconds", &self.expire_unix_seconds)
+            .finish()
+    }
 }
 
 /// Connection parameters for [`AteApiClient`].
@@ -204,12 +484,15 @@ pub struct CreateActorSpec<'a> {
     pub worker_pool: Option<&'a str>,
 }
 
-/// Typed gRPC client for `ateapi.Control`.
+/// Typed gRPC client for `substrate.ateapi.v1.Control`.
 #[derive(Clone, Debug)]
 pub struct AteApiClient {
     channel: Channel,
     bearer_token: Option<String>,
 }
+
+const DEFAULT_EGRESS_POLICY_NAME: &str = "default";
+const WORKER_POOL_LABEL: &str = "ate.dev/worker-pool";
 
 impl AteApiClient {
     #[tracing::instrument(
@@ -278,7 +561,7 @@ impl AteApiClient {
     pub async fn ensure_atespace(&self, name: &str) -> Result<()> {
         let res: Result<Atespace> = self
             .unary(
-                "/ateapi.Control/CreateAtespace",
+                "/substrate.ateapi.v1.Control/CreateAtespace",
                 CreateAtespaceRequest {
                     atespace: Some(Atespace {
                         metadata: Some(ResourceMetadata {
@@ -315,8 +598,15 @@ impl AteApiClient {
         )
     )]
     pub async fn create_actor(&self, spec: CreateActorSpec<'_>) -> Result<Actor> {
+        let worker_selector = spec
+            .worker_pool
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|pool| Selector {
+                match_labels: BTreeMap::from([(WORKER_POOL_LABEL.to_owned(), pool.to_owned())]),
+            });
         self.unary(
-            "/ateapi.Control/CreateActor",
+            "/substrate.ateapi.v1.Control/CreateActor",
             CreateActorRequest {
                 actor: Some(Actor {
                     metadata: Some(ResourceMetadata {
@@ -325,14 +615,13 @@ impl AteApiClient {
                         uid: String::new(),
                         version: 0,
                     }),
-                    actor_template_namespace: spec.template_namespace.to_owned(),
-                    actor_template_name: spec.template_name.to_owned(),
-                    status: 0,
-                    ateom_pod_namespace: String::new(),
-                    ateom_pod_name: String::new(),
-                    ateom_pod_ip: String::new(),
-                    latest_snapshot_info: None,
-                    worker_pool_name: spec.worker_pool.unwrap_or_default().to_owned(),
+                    actor_template: Some(ObjectRef {
+                        atespace: spec.template_namespace.to_owned(),
+                        name: spec.template_name.to_owned(),
+                    }),
+                    worker_selector,
+                    source_tag: None,
+                    status: None,
                 }),
             },
         )
@@ -342,7 +631,7 @@ impl AteApiClient {
     #[tracing::instrument(name = "ateapi.get_actor", skip(self), fields(atespace, actor = name))]
     pub async fn get_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         self.unary(
-            "/ateapi.Control/GetActor",
+            "/substrate.ateapi.v1.Control/GetActor",
             GetActorRequest {
                 actor: Some(ObjectRef {
                     atespace: atespace.to_owned(),
@@ -357,7 +646,7 @@ impl AteApiClient {
     pub async fn suspend_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         let resp: SuspendActorResponse = self
             .unary(
-                "/ateapi.Control/SuspendActor",
+                "/substrate.ateapi.v1.Control/SuspendActor",
                 SuspendActorRequest {
                     actor: Some(ObjectRef {
                         atespace: atespace.to_owned(),
@@ -374,13 +663,12 @@ impl AteApiClient {
     pub async fn resume_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         let resp: ResumeActorResponse = self
             .unary(
-                "/ateapi.Control/ResumeActor",
+                "/substrate.ateapi.v1.Control/ResumeActor",
                 ResumeActorRequest {
                     actor: Some(ObjectRef {
                         atespace: atespace.to_owned(),
                         name: name.to_owned(),
                     }),
-                    boot: false,
                 },
             )
             .await?;
@@ -388,10 +676,27 @@ impl AteApiClient {
             .context("ResumeActor response omitted actor payload")
     }
 
+    #[tracing::instrument(name = "ateapi.revert_actor", skip(self), fields(atespace, actor = name))]
+    pub async fn revert_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
+        let resp: RevertActorResponse = self
+            .unary(
+                "/substrate.ateapi.v1.Control/RevertActor",
+                RevertActorRequest {
+                    actor: Some(ObjectRef {
+                        atespace: atespace.to_owned(),
+                        name: name.to_owned(),
+                    }),
+                },
+            )
+            .await?;
+        resp.actor
+            .context("RevertActor response omitted actor payload")
+    }
+
     #[tracing::instrument(name = "ateapi.delete_actor", skip(self), fields(atespace, actor = name))]
     pub async fn delete_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         self.unary(
-            "/ateapi.Control/DeleteActor",
+            "/substrate.ateapi.v1.Control/DeleteActor",
             DeleteActorRequest {
                 actor: Some(ObjectRef {
                     atespace: atespace.to_owned(),
@@ -401,14 +706,148 @@ impl AteApiClient {
         )
         .await
     }
+
+    #[tracing::instrument(
+        name = "ateapi.upsert_actor_egress_policy",
+        skip(self, rules),
+        fields(atespace, actor, rules = rules.len())
+    )]
+    pub async fn upsert_actor_egress_policy(
+        &self,
+        atespace: &str,
+        actor: &str,
+        rules: Vec<EgressRule>,
+    ) -> Result<EgressPolicy> {
+        let actor_ref = ObjectRef {
+            atespace: atespace.to_owned(),
+            name: actor.to_owned(),
+        };
+        let created: Result<EgressPolicy> = self
+            .unary(
+                "/substrate.ateapi.v1.Control/CreateActorEgressPolicy",
+                CreateActorEgressPolicyRequest {
+                    actor: Some(actor_ref.clone()),
+                    egress_policy: Some(EgressPolicy {
+                        metadata: Some(ResourceMetadata {
+                            atespace: atespace.to_owned(),
+                            name: DEFAULT_EGRESS_POLICY_NAME.to_owned(),
+                            uid: String::new(),
+                            version: 0,
+                        }),
+                        rules: rules.clone(),
+                    }),
+                },
+            )
+            .await;
+        match created {
+            Ok(policy) => Ok(policy),
+            Err(err)
+                if err
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|s| s.code() == tonic::Code::AlreadyExists) =>
+            {
+                let existing: EgressPolicy = self
+                    .unary(
+                        "/substrate.ateapi.v1.Control/GetActorEgressPolicy",
+                        GetActorEgressPolicyRequest {
+                            actor: Some(actor_ref.clone()),
+                            name: DEFAULT_EGRESS_POLICY_NAME.to_owned(),
+                        },
+                    )
+                    .await?;
+                let meta = existing
+                    .metadata
+                    .context("GetActorEgressPolicy response omitted metadata")?;
+                self.unary(
+                    "/substrate.ateapi.v1.Control/UpdateActorEgressPolicy",
+                    UpdateActorEgressPolicyRequest {
+                        actor: Some(actor_ref),
+                        egress_policy: Some(EgressPolicy {
+                            metadata: Some(ResourceMetadata {
+                                atespace: atespace.to_owned(),
+                                name: DEFAULT_EGRESS_POLICY_NAME.to_owned(),
+                                uid: meta.uid,
+                                version: meta.version,
+                            }),
+                            rules,
+                        }),
+                    },
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[tracing::instrument(
+        name = "ateapi.mint_actor_jwt",
+        skip_all,
+        fields(
+            atespace = spec.atespace,
+            actor = spec.actor,
+            audiences = spec.audiences.len(),
+            expiration_seconds = spec.expiration_seconds,
+        )
+    )]
+    pub async fn mint_actor_jwt(&self, spec: MintActorJwtSpec<'_>) -> Result<MintedActorJwt> {
+        let resp: MintActorJwtWireResponse = self
+            .unary(
+                "/substrate.ateapi.v1.Control/MintActorJwt",
+                MintActorJwtRequest {
+                    actor: Some(ObjectRef {
+                        atespace: spec.atespace.to_owned(),
+                        name: spec.actor.to_owned(),
+                    }),
+                    audiences: spec.audiences,
+                    expiration_seconds: spec.expiration_seconds,
+                    client_certificate_sha256: Vec::new(),
+                },
+            )
+            .await?;
+        Ok(MintedActorJwt {
+            actor_jwt: resp.actor_jwt,
+            expire_unix_seconds: resp.expire_time.map(|t| t.seconds),
+        })
+    }
+
+    #[tracing::instrument(
+        name = "ateapi.mint_actor_certificate",
+        skip(self, csr_der),
+        fields(atespace, actor, actor_uid, csr_bytes = csr_der.len())
+    )]
+    pub async fn mint_actor_certificate(
+        &self,
+        atespace: &str,
+        actor: &str,
+        actor_uid: &str,
+        csr_der: Vec<u8>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let resp: MintActorCertificateWireResponse = self
+            .unary(
+                "/substrate.ateapi.v1.Control/MintActorCertificate",
+                MintActorCertificateRequest {
+                    actor: Some(ObjectRef {
+                        atespace: atespace.to_owned(),
+                        name: actor.to_owned(),
+                    }),
+                    actor_uid: actor_uid.to_owned(),
+                    certificate_signing_request: csr_der,
+                },
+            )
+            .await?;
+        Ok(resp.actor_certificates)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::ateapi::{ActorPhase, AteApiClient, AteApiConfig, CreateActorSpec};
+    use crate::ateapi::{
+        ActorPhase, AteApiClient, AteApiConfig, CreateActorSpec, EgressRule, MintActorJwtSpec,
+        Ports, TlsPassthroughRule,
+    };
 
     #[tokio::test]
-    #[ignore = "requires live Agent Substrate ate-api-server (e.g. kind crucible-substrate-spike)"]
+    #[ignore = "requires live Agent Substrate v1.1.0 ate-api-server"]
     async fn live_ateapi_actor_create_suspend_resume_delete_round_trip() {
         let endpoint = std::env::var("CRUCIBLE_ATEAPI_LIVE_ENDPOINT").expect("endpoint");
         let ca_path = std::env::var("CRUCIBLE_ATEAPI_LIVE_CA").expect("ca path");
@@ -445,23 +884,78 @@ mod tests {
             .await
             .expect("create actor");
         eprintln!(
-            "CreateActor: phase={:?} pod={}/{} pool={}",
+            "CreateActor: phase={:?} pod={:?} pool={:?}",
             created.phase(),
-            created.ateom_pod_namespace,
-            created.ateom_pod_name,
-            created.worker_pool_name
+            created.worker_pod(),
+            created.worker_pool()
         );
+
+        let policy = client
+            .upsert_actor_egress_policy(
+                &atespace,
+                &name,
+                vec![EgressRule {
+                    http: None,
+                    https: None,
+                    tls_passthrough: Some(TlsPassthroughRule {
+                        hostnames: vec!["api.anthropic.com".into()],
+                        ports: Some(Ports { numbers: vec![443] }),
+                    }),
+                }],
+            )
+            .await
+            .expect("create actor egress policy");
+        assert_eq!(policy.rules.len(), 1);
+        let updated_policy = client
+            .upsert_actor_egress_policy(
+                &atespace,
+                &name,
+                vec![
+                    EgressRule {
+                        http: None,
+                        https: None,
+                        tls_passthrough: Some(TlsPassthroughRule {
+                            hostnames: vec!["api.anthropic.com".into()],
+                            ports: Some(Ports { numbers: vec![443] }),
+                        }),
+                    },
+                    EgressRule {
+                        http: None,
+                        https: None,
+                        tls_passthrough: Some(TlsPassthroughRule {
+                            hostnames: vec!["github.com".into()],
+                            ports: Some(Ports { numbers: vec![443] }),
+                        }),
+                    },
+                ],
+            )
+            .await
+            .expect("update actor egress policy");
+        assert_eq!(updated_policy.rules.len(), 2);
+
+        if std::env::var("CRUCIBLE_ATEAPI_LIVE_TEST_MINT").is_ok() {
+            let minted = client
+                .mint_actor_jwt(MintActorJwtSpec {
+                    atespace: &atespace,
+                    actor: &name,
+                    audiences: vec!["https://crucible.example/test".into()],
+                    expiration_seconds: 300,
+                })
+                .await
+                .expect("mint actor jwt");
+            assert!(minted.actor_jwt.split('.').count() == 3);
+            eprintln!("MintActorJwt: ok exp={:?}", minted.expire_unix_seconds);
+        }
 
         let resumed_boot = client
             .resume_actor(&atespace, &name)
             .await
             .expect("resume/boot actor");
         eprintln!(
-            "ResumeActor (boot): phase={:?} pod={}/{} ip={}",
+            "ResumeActor (boot): phase={:?} pod={:?} ip={:?}",
             resumed_boot.phase(),
-            resumed_boot.ateom_pod_namespace,
-            resumed_boot.ateom_pod_name,
-            resumed_boot.ateom_pod_ip
+            resumed_boot.worker_pod(),
+            resumed_boot.worker_ip()
         );
         assert_eq!(resumed_boot.phase(), ActorPhase::Running);
 
@@ -474,28 +968,31 @@ mod tests {
             suspended.phase(),
             suspended.snapshot_id()
         );
-        assert!(matches!(
-            suspended.phase(),
-            ActorPhase::Suspended | ActorPhase::Paused
-        ));
+        assert_eq!(suspended.phase(), ActorPhase::Suspended);
 
         let resumed = client
             .resume_actor(&atespace, &name)
             .await
             .expect("resume actor from snapshot");
         eprintln!(
-            "ResumeActor (from snapshot): phase={:?} pod={}/{} ip={}",
+            "ResumeActor (from snapshot): phase={:?} pod={:?} ip={:?}",
             resumed.phase(),
-            resumed.ateom_pod_namespace,
-            resumed.ateom_pod_name,
-            resumed.ateom_pod_ip
+            resumed.worker_pod(),
+            resumed.worker_ip()
         );
         assert_eq!(resumed.phase(), ActorPhase::Running);
 
-        let _ = client
-            .suspend_actor(&atespace, &name)
+        let reverted = client
+            .revert_actor(&atespace, &name)
             .await
-            .expect("suspend actor before delete");
+            .expect("revert running actor to durable snapshot");
+        eprintln!(
+            "RevertActor: phase={:?} snapshot={:?}",
+            reverted.phase(),
+            reverted.snapshot_id()
+        );
+        assert_eq!(reverted.phase(), ActorPhase::Suspended);
+
         let _ = client
             .delete_actor(&atespace, &name)
             .await
