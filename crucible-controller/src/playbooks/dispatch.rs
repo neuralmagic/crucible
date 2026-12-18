@@ -296,7 +296,7 @@ impl DispatchCapability {
             ));
         }
         match self.executor {
-            PlaybookExecutor::Local => None,
+            PlaybookExecutor::Local | PlaybookExecutor::Substrate => None,
             PlaybookExecutor::Pod if !self.cluster => Some(
                 "this deployment cannot dispatch a work pod (no CONTROLLER_DEPLOY_PROFILE) and \
                  local dispatch is off (CONTROLLER_PLAYBOOK_EXECUTOR=pod)"

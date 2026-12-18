@@ -41,9 +41,9 @@ mod schedule;
 mod types;
 
 pub use crate::plan::exec::types::{
-    DEFAULT_DISPATCH_CEILING, Echo, ExecCfg, FanoutSummary, PlanExit, PlanOutcome, Prior,
-    Substrate, TaskResult, blocks_of, declared_completion, emits_violations, required_tasks_held,
-    row_task,
+    DEFAULT_DISPATCH_CEILING, Echo, ExecCfg, FanoutSummary, ParkAction, ParkEvent, ParkHook,
+    PlanExit, PlanOutcome, Prior, Substrate, TaskResult, blocks_of, declared_completion,
+    emits_violations, required_tasks_held, row_task,
 };
 
 /// Execute a plan; report each terminal result in dispatch order.

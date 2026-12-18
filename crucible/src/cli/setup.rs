@@ -174,7 +174,7 @@ pub(crate) fn apply_agent_cfg(
     // run's commits cross the same way. A manifest value wins over every relay.
     let mut env =
         SandboxEnv::from_manifest(agent.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    if args.agent_backend == manifest::AgentBackend::Openshell
+    if args.agent_backend.is_sandboxed()
         && crate::agent::harness::resolve_auth(
             args.harness(),
             &crate::agent::inference::InferenceEnv::from_process_env()?,
@@ -202,7 +202,7 @@ pub(crate) fn apply_agent_cfg(
     args.output_bounds = frozen.bounds.clone();
     args.openshell = agent.openshell.clone();
     args.tool_plugins = agent.tool_plugins.clone();
-    if !agent.resources.is_empty() && args.agent_backend != manifest::AgentBackend::Openshell {
+    if !agent.resources.is_empty() && !args.agent_backend.is_sandboxed() {
         return Err(ResourcesWithoutSandbox {
             backend: args.agent_backend,
         }
@@ -218,7 +218,7 @@ pub(crate) fn start_mcp(
     args: &mut Args,
     table: &std::collections::BTreeMap<String, manifest::McpCfg>,
 ) -> Result<()> {
-    if args.agent_backend == manifest::AgentBackend::Openshell {
+    if args.agent_backend.is_sandboxed() {
         let vars: Vec<(String, String)> = std::env::vars().collect();
         args.mcp =
             crate::control::mcp::start(table, &vars).context("starting the [mcp] servers")?;

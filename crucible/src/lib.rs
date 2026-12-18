@@ -2,6 +2,7 @@
 //! renderers, everything a controller links to produce a render in its own process (RFC-0004).
 //! The loop runtime stays in the `crucible` binary.
 
+pub mod ateapi;
 pub mod controller;
 pub mod crucible;
 pub mod deadline;
@@ -21,6 +22,7 @@ pub mod outputs;
 pub mod paths;
 pub mod plan;
 pub(crate) mod podman;
+pub mod sandbox;
 pub mod turn_trace;
 pub mod workspace;
 

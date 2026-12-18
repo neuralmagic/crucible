@@ -11,9 +11,8 @@
 //! - [`AgentSource::LocalClaude`]: spawn `claude` here on this machine and parse its
 //!   `--output-format stream-json` directly. Default for the `local`
 //!   backend; see [`crate::stream_json`].
-//! - [`AgentSource::OpenshellDriver`]: drive the OpenShell gateway over its gRPC API
-//!   (the CLI remains only for file transfer) and parse Claude's `stream-json` from
-//!   inside the sandbox.
+//! - [`AgentSource::Sandbox`]: drive an isolated sandbox substrate (`openshell` or `substrate`)
+//!   through [`crate::agent::sandbox::SandboxBackend`].
 //! - [`AgentSource::Command`]: run a deterministic shell command in the workspace for
 //!   examples/tests; native `AgentEvent` JSON lines are decoded, everything else is raw.
 
@@ -23,6 +22,7 @@ pub(crate) mod event;
 pub(crate) mod harness;
 pub(crate) mod inference;
 pub(crate) mod relay;
+pub(crate) mod sandbox;
 pub(crate) mod sandbox_env;
 pub(crate) mod tool_chain;
 pub(crate) mod turn;
@@ -51,11 +51,10 @@ use crate::agent::turn::{
 pub enum AgentSource {
     /// Spawn `claude` directly and parse its `stream-json` (the `local` backend).
     LocalClaude,
-    /// Drive the OpenShell gateway over its gRPC API for a sandboxed turn (the `openshell`
-    /// backend; the CLI is used only for file transfer). Has its own multi-step flow, so
-    /// [`run_turn`] delegates to [`crate::openshell::run::turn`] rather than the generic
-    /// spawn/stream path.
-    OpenshellDriver,
+    /// Drive an isolated sandbox substrate (`openshell` or `substrate`). Has its own multi-step
+    /// flow, so [`run_turn_with_session`] delegates to [`crate::agent::sandbox::dispatch_sandbox_turn`]
+    /// rather than the generic spawn/stream path.
+    Sandbox(crate::manifest::AgentBackend),
     /// The `command` backend: run a fixed shell command in the workspace as the proposal
     /// (deterministic, no LLM). Its stdout flows through the same sink; cost is 0.
     Command(String),
@@ -84,12 +83,12 @@ impl AgentSource {
         let mut cmd = match self {
             AgentSource::LocalClaude => local_command(args, p, prompt, extra_env, session)?,
             AgentSource::Command(cmd) => command_backend(cmd, args, p, prompt, extra_env, session),
-            // The openshell driver runs a multi-step flow, not a single child; `run_turn`
-            // intercepts it before `spawn`, so this is never reached.
-            AgentSource::OpenshellDriver => {
-                return Err(std::io::Error::other(
-                    "OpenshellDriver is driven by openshell::run::turn, not spawn",
-                ));
+            // Sandbox substrates run a multi-step flow, not a single child; `run_turn_with_session`
+            // intercepts them before `spawn`, so this is never reached.
+            AgentSource::Sandbox(backend) => {
+                return Err(std::io::Error::other(format!(
+                    "Sandbox({backend}) is driven by agent::sandbox::dispatch_sandbox_turn, not spawn",
+                )));
             }
         };
         let mut child = Supervised::spawn(&mut cmd, deadline)?;
@@ -230,17 +229,26 @@ pub(crate) fn run_turn_with_session(
     sink: impl FnMut(&str, RawStream, Option<&AgentEvent>),
 ) -> TurnOutcome {
     let source = args.agent_source();
-    // The openshell driver owns a multi-step turn (gateway/provider/sandbox/exec/download),
-    // not a single streamed child, delegate to its module rather than the generic path. It
-    // reaches the engine runtime handle itself (see `crate::agent::engine::handle`).
-    if source == AgentSource::OpenshellDriver {
-        return crate::openshell::run::turn(
-            &args.sandbox_turn(),
-            p,
-            prompt,
-            json,
-            session,
-            deadline,
+    if let AgentSource::Sandbox(kind) = source
+        && let Some(backend) = crate::agent::sandbox::resolve_backend(kind)
+    {
+        let sandbox_turn = args.sandbox_turn();
+        let disposition = if session.is_some() {
+            crucible::sandbox::Disposition::Hibernate
+        } else {
+            crucible::sandbox::Disposition::Destroy
+        };
+        return crate::agent::sandbox::dispatch_sandbox_turn(
+            backend.as_ref(),
+            crate::agent::sandbox::SandboxTurnRequest {
+                turn: &sandbox_turn,
+                paths: p,
+                prompt,
+                json,
+                session,
+                deadline,
+                disposition,
+            },
             sink,
         );
     }
@@ -465,7 +473,7 @@ impl Args {
             return AgentSource::Command(self.agent_cmd.clone().unwrap_or_default());
         }
         match self.agent_backend {
-            crate::manifest::AgentBackend::Openshell => AgentSource::OpenshellDriver,
+            backend if backend.is_sandboxed() => AgentSource::Sandbox(backend),
             // Local (and the Command case handled above) spawn claude directly.
             _ => AgentSource::LocalClaude,
         }
@@ -495,7 +503,19 @@ mod tests {
     #[test]
     fn openshell_backend_routes_to_the_in_rust_driver() {
         let src = args(&["--agent-backend", "openshell"]).agent_source();
-        assert_eq!(src, AgentSource::OpenshellDriver);
+        assert_eq!(
+            src,
+            AgentSource::Sandbox(crate::manifest::AgentBackend::Openshell)
+        );
+    }
+
+    #[test]
+    fn substrate_backend_routes_to_the_sandbox_driver() {
+        let src = args(&["--agent-backend", "substrate"]).agent_source();
+        assert_eq!(
+            src,
+            AgentSource::Sandbox(crate::manifest::AgentBackend::Substrate)
+        );
     }
 
     #[test]
@@ -769,7 +789,7 @@ mod tests {
         let p = workspace("nospawn");
         let mut errors = Vec::new();
         let outcome = run_turn_with(
-            &AgentSource::OpenshellDriver,
+            &AgentSource::Sandbox(crate::manifest::AgentBackend::Openshell),
             &a,
             &p,
             "prompt",

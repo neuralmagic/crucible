@@ -4,7 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("agent backend must be local|openshell|command, got {got:?}")]
+#[error("agent backend must be local|openshell|substrate|command, got {got:?}")]
 pub struct UnknownBackend {
     pub got: String,
 }
@@ -25,6 +25,7 @@ pub enum AgentBackend {
     #[default]
     Local,
     Openshell,
+    Substrate,
     Command,
 }
 
@@ -33,8 +34,14 @@ impl AgentBackend {
         match self {
             AgentBackend::Local => "local",
             AgentBackend::Openshell => "openshell",
+            AgentBackend::Substrate => "substrate",
             AgentBackend::Command => "command",
         }
+    }
+
+    /// True for backends that isolate each turn inside a managed sandbox substrate.
+    pub const fn is_sandboxed(self) -> bool {
+        matches!(self, AgentBackend::Openshell | AgentBackend::Substrate)
     }
 }
 
@@ -45,6 +52,7 @@ impl FromStr for AgentBackend {
         match s {
             "local" => Ok(AgentBackend::Local),
             "openshell" => Ok(AgentBackend::Openshell),
+            "substrate" => Ok(AgentBackend::Substrate),
             "command" => Ok(AgentBackend::Command),
             other => Err(UnknownBackend {
                 got: other.to_owned(),
@@ -68,6 +76,7 @@ mod tests {
         for backend in [
             AgentBackend::Local,
             AgentBackend::Openshell,
+            AgentBackend::Substrate,
             AgentBackend::Command,
         ] {
             assert_eq!(AgentBackend::from_str(backend.as_str()), Ok(backend));
@@ -83,7 +92,19 @@ mod tests {
     fn an_unknown_spelling_names_what_it_got() {
         let error = AgentBackend::from_str("openshel").expect_err("unknown");
         assert_eq!(error.got, "openshel");
-        assert!(error.to_string().contains("local|openshell|command"));
+        assert!(
+            error
+                .to_string()
+                .contains("local|openshell|substrate|command")
+        );
+    }
+
+    #[test]
+    fn openshell_and_substrate_are_sandboxed_backends() {
+        assert!(!AgentBackend::Local.is_sandboxed());
+        assert!(!AgentBackend::Command.is_sandboxed());
+        assert!(AgentBackend::Openshell.is_sandboxed());
+        assert!(AgentBackend::Substrate.is_sandboxed());
     }
 
     /// The manifest's `[agent].backend` and the type's own default are one fact.

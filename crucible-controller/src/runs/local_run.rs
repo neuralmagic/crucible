@@ -108,7 +108,7 @@ impl Tail {
 }
 
 /// Where the engine publishes its session log inside a local run's directory.
-fn session_log(dir: &Path) -> PathBuf {
+pub(crate) fn session_log(dir: &Path) -> PathBuf {
     dir.join("pack").join("state").join("session.jsonl")
 }
 

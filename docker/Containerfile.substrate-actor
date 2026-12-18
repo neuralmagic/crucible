@@ -1,0 +1,25 @@
+# Lightweight linux/arm64 Agent Substrate actor image: crucible engine + pi + actor HTTP runner.
+FROM docker.io/library/rust:1-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config libssl-dev cmake git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+RUN CARGO_INCREMENTAL=0 cargo build -p crucible --bin crucible
+
+FROM docker.io/library/node:22-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git python3 curl ca-certificates libssl3 tar gzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g @mariozechner/pi-coding-agent \
+    && npm cache clean --force
+
+COPY --from=builder /src/target/debug/crucible /usr/local/bin/crucible
+COPY docker/substrate-actor-runner.mjs /usr/local/bin/actor-runner.mjs
+
+EXPOSE 8080
+ENTRYPOINT ["node", "/usr/local/bin/actor-runner.mjs"]

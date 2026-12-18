@@ -78,7 +78,7 @@ pub(crate) enum SandboxError {
 /// Point a turn at its named sandbox: the profile's image, its endpoints added to the pack's
 /// egress, and every relayed secret, relay file, and MCP server it does not list withheld.
 pub(crate) fn enter_sandbox(args: &mut Args, name: &str) -> Result<(), SandboxError> {
-    if args.agent_backend != crate::manifest::AgentBackend::Openshell {
+    if !args.agent_backend.is_sandboxed() {
         return Err(SandboxError::NotOpenshell {
             name: name.to_string(),
             backend: args.agent_backend.as_str().to_string(),

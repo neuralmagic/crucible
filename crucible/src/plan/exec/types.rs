@@ -42,6 +42,27 @@ impl Substrate {
     }
 }
 
+/// What the executor is waiting on when every runnable task is parked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParkEvent<'a> {
+    pub waiting_tasks: &'a [TaskName],
+    pub poll_interval: Duration,
+}
+
+/// How the executor handles a parked wait boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkAction {
+    /// Sleep for the duration and poll again in-process.
+    Sleep(Duration),
+    /// Yield cleanly at this checkpoint so an outer actor runtime can hibernate and resume later.
+    Hibernate,
+}
+
+/// Hook invoked when all runnable tasks are parked waiting on an external event.
+pub trait ParkHook: Sync {
+    fn on_park(&self, event: ParkEvent<'_>) -> ParkAction;
+}
+
 #[derive(Clone, Copy)]
 pub struct ExecCfg<'a> {
     /// Bounded auto-retry for transport failures (measured failures never retry).
@@ -80,6 +101,9 @@ pub struct ExecCfg<'a> {
     pub dispatch_ceiling: Option<NonZeroU64>,
     /// Whether a stop signal asked the run to settle at its next checkpoint.
     pub stop: Option<&'a dyn Fn() -> bool>,
+    /// Optional hook called when every runnable task is parked, letting an actor runtime
+    /// hibernate instead of sleeping in-process.
+    pub park: Option<&'a dyn ParkHook>,
 }
 
 pub const DEFAULT_DISPATCH_CEILING: NonZeroU64 = NonZeroU64::MIN.saturating_add(9_999);
@@ -103,6 +127,7 @@ impl Default for ExecCfg<'_> {
             ensure_grace: crate::duration::EnsureGrace::DEFAULT.get(),
             dispatch_ceiling: None,
             stop: None,
+            park: None,
         }
     }
 }

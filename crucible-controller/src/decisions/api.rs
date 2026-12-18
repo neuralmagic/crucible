@@ -549,6 +549,11 @@ pub(crate) async fn answer_decision(
         Ok(Some(answered)) => {
             if recorded == Ok(true) {
                 publish(&state.db, &answered, "answered").await;
+                let run_id = answered.run_id.clone();
+                let trigger = format!("decision_answered:{id}");
+                tokio::spawn(async move {
+                    crate::runs::runtime::wake_run_if_substrate(&run_id, &trigger).await;
+                });
             }
             Json(dto(answered, false)).into_response()
         }
