@@ -30,7 +30,7 @@ mod scrape;
 mod sweep;
 #[cfg(test)]
 mod tests;
-mod trace;
+pub(crate) mod trace;
 
 /// The cluster this issue's next pod dispatches onto, in precedence order: the target its launch
 /// pinned, else the cluster its GPU-measured contract routes to, else the controller's configured

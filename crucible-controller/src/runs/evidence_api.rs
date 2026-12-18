@@ -17,7 +17,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::put;
+use axum::routing::{post, put};
 use axum::{Extension, Json, Router};
 use crucible_contract::{ArtifactKind, EvidenceRefused, EvidenceStored};
 use std::path::PathBuf;
@@ -34,11 +34,68 @@ pub(crate) fn router(state: EvidenceState) -> Router {
     Router::new()
         .route("/api/evidence/runs/{run_id}/{kind}", put(upload).get(fetch))
         .route("/api/runs/{run_id}/evidence/{kind}", put(upload).get(fetch))
+        .route("/api/evidence/otlp/v1/traces", post(relay_otlp_traces))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_pod_token_or_human,
         ))
         .with_state(state)
+}
+
+const MAX_OTLP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+async fn relay_otlp_traces(
+    grant: Option<Extension<Grant>>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+) -> Response {
+    if grant.is_none() {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "OTLP trace relay requires a run pod token".to_string(),
+        );
+    }
+    let upstream = match std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+        Ok(ep) if !ep.trim().is_empty() => crate::telemetry::traces_url(ep.trim()),
+        _ => return StatusCode::ACCEPTED.into_response(),
+    };
+    let bytes = match axum::body::to_bytes(body, MAX_OTLP_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("OTLP payload exceeds {MAX_OTLP_BODY_BYTES} bytes"),
+            );
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "otlp relay: failed to build http client");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let mut req = client.post(&upstream).body(bytes);
+    if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+        req = req.header(header::CONTENT_TYPE, ct);
+    }
+    if let Some(ce) = headers.get(header::CONTENT_ENCODING) {
+        req = req.header(header::CONTENT_ENCODING, ce);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            status.into_response()
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "otlp relay: upstream forward failed");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
 }
 
 /// Admit a pod token with its grant, or hand the request to the human guard.

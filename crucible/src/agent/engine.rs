@@ -13,7 +13,7 @@
 
 use anyhow::{Context, Result};
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_otlp::WithExportConfig as _;
+use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -490,14 +490,48 @@ fn resolve_logs_endpoint(logs: Option<String>, base: Option<String>) -> Option<S
     Some(format!("{}/v1/logs", base.trim_end_matches('/')))
 }
 
-/// Build a batch-exporting tracer provider aimed at `endpoint` (OTLP over grpc/tonic).
+fn use_http_traces(endpoint: &str) -> bool {
+    let proto = std::env::var("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+        .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL"))
+        .unwrap_or_default();
+    proto.eq_ignore_ascii_case("http/protobuf")
+        || endpoint.contains("/v1/traces")
+        || endpoint.contains("/api/evidence/otlp")
+}
+
 fn build_provider(endpoint: &str) -> Result<SdkTracerProvider> {
-    let exporter = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(endpoint)
-        .build()
-        .context("building the OTLP gRPC span exporter")?;
-    let resource = Resource::builder().with_service_name(SERVICE_NAME).build();
+    let exporter = if use_http_traces(endpoint) {
+        let mut builder = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_endpoint(endpoint);
+        if endpoint.contains("/api/evidence/otlp")
+            && let Ok(token) = std::env::var(crucible_contract::ENV_POD_TOKEN)
+            && !token.trim().is_empty()
+        {
+            let mut headers = std::collections::HashMap::with_capacity(1);
+            headers.insert(
+                "Authorization".to_string(),
+                format!("Bearer {}", token.trim()),
+            );
+            builder = builder.with_headers(headers);
+        }
+        builder
+            .build()
+            .context("building the OTLP HTTP span exporter")?
+    } else {
+        opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint(endpoint)
+            .build()
+            .context("building the OTLP gRPC span exporter")?
+    };
+    let resource = Resource::builder()
+        .with_service_name(SERVICE_NAME)
+        .with_attribute(opentelemetry::KeyValue::new(
+            "service.version",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .build();
     Ok(SdkTracerProvider::builder()
         .with_batch_exporter(exporter)
         .with_resource(resource)

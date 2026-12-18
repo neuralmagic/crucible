@@ -362,6 +362,12 @@ pub(crate) fn sandbox_env(
             turn_env.set(EnvSource::Otel, &k, &v);
         }
     }
+    if let Some((traceparent, tracestate)) = crate::agent::engine::current_trace_env() {
+        turn_env.set(EnvSource::Otel, "TRACEPARENT", &traceparent);
+        if let Some(ts) = tracestate {
+            turn_env.set(EnvSource::Otel, "TRACESTATE", &ts);
+        }
+    }
     if let Some(tunnel) = kueue_tunnel {
         turn_env.set(
             EnvSource::KueueTunnel,

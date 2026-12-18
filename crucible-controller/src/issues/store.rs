@@ -193,6 +193,33 @@ pub(crate) async fn set_agent_dispatch(
     Ok(())
 }
 
+pub(crate) async fn set_traceparent(
+    ex: impl PgExecutor<'_>,
+    issue_key: &str,
+    traceparent: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE issues SET traceparent = $2 WHERE key = $1 AND traceparent IS NULL")
+        .bind(issue_key)
+        .bind(traceparent)
+        .execute(ex)
+        .await
+        .context("set_traceparent")?;
+    Ok(())
+}
+
+pub(crate) async fn get_traceparent(
+    ex: impl PgExecutor<'_>,
+    issue_key: &str,
+) -> Result<Option<String>> {
+    let tp: Option<Option<String>> =
+        sqlx::query_scalar("SELECT traceparent FROM issues WHERE key = $1")
+            .bind(issue_key)
+            .fetch_optional(ex)
+            .await
+            .context("get_traceparent")?;
+    Ok(tp.flatten().filter(|s| !s.trim().is_empty()))
+}
+
 /// What an issue offers the dispatch-cluster decision: the target its launch pinned, and the
 /// contract it is measured under. Both `None` is an issue that never chose and is not GPU-measured,
 /// which takes the controller's configured default.

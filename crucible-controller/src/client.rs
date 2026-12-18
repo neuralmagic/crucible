@@ -646,6 +646,10 @@ mod tests {
                 "0105_token_ledger.sql",
                 "b7d2751021f44e3fb3d5df0328539cb6f56720b1cb2f5d3820a415df43f38768",
             ),
+            (
+                "0106_launch_traceparent.sql",
+                "727efef5591410296f959d761708708f404e05143b59049d67dda855a4fee62a",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {
