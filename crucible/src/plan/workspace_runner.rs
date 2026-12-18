@@ -377,7 +377,9 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
             &self.staged,
             &self.param_files,
         );
+        let parent_span = tracing::Span::current();
         admission.run_all(batch, |b, lane| {
+            let _parent = parent_span.enter();
             run_task(
                 &Cx {
                     dispatch,
@@ -432,6 +434,23 @@ fn run_task<D: Dispatch>(
     job: Job<'_>,
     pending: Option<&str>,
 ) -> Attempt {
+    let task_kind = match task.task {
+        TaskKind::Agent { .. } => "agent",
+        TaskKind::Command { .. } => "command",
+        TaskKind::Evaluate { .. } => "evaluate",
+        TaskKind::Report { .. } => "report",
+        TaskKind::Route { .. } => "route",
+        TaskKind::TopK { .. } => "top_k",
+        TaskKind::Call { .. } => "call",
+        TaskKind::Block(_) => "block",
+    };
+    let task_span = tracing::info_span!(
+        "crucible.task",
+        task = %task.name,
+        kind = task_kind,
+        attempt = job.attempt,
+    );
+    let _task_entered = task_span.enter();
     let Cx {
         dispatch,
         paths,

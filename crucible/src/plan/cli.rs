@@ -980,6 +980,14 @@ pub fn run(
         graph_cfg: None,
         graph: None,
     };
+    let run_id = std::env::var("CRUCIBLE_RUN_ID").unwrap_or_default();
+    let run_span = tracing::info_span!(
+        "crucible.run",
+        otel.kind = "consumer",
+        crucible.run_id = %run_id,
+    );
+    crate::agent::engine::attach_env_traceparent(&run_span);
+    let _run_entered = run_span.enter();
     let result = crate::plan::run::run(
         &mut engine,
         source,
