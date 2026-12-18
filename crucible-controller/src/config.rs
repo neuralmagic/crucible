@@ -40,6 +40,7 @@ pub enum GitlabToken {
 pub enum PlaybookExecutor {
     Pod,
     Local,
+    Substrate,
 }
 
 /// Discovery cadence + the four unattended-run caps. The TOML shape of the deploy

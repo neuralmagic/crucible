@@ -260,6 +260,7 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
         PlaybookExecutor::Local => {
             start_local(db, cfg, issue, &claim, opts, secrets.as_ref()).await
         }
+        PlaybookExecutor::Substrate => start_substrate(db, cfg, issue, &claim, opts).await,
     };
     let started = match started {
         Ok(started) => started,
@@ -281,7 +282,7 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
             Ok(())
         }
         Started::ContractRejected | Started::ClaimLost => Ok(()),
-        Started::Pod => {
+        Started::Pod | Started::Substrate => {
             crate::runs::agent_tools::attribute_launched(db, cfg, &issue.key, &run_id).await;
             Ok(())
         }
@@ -294,6 +295,156 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
             tokio::spawn(async move { crate::runs::local_run::supervise(db, key, *run).await });
             Ok(())
         }
+    }
+}
+
+async fn start_substrate(
+    db: &Db,
+    cfg: &ControllerCfg,
+    issue: &Issue,
+    claim: &RunClaim<'_>,
+    opts: crate::runs::workpod::RunRenderOpts,
+) -> Result<Started> {
+    if u32::try_from(crate::runs::store::count_running(db.pool()).await?).unwrap_or(u32::MAX)
+        >= cfg.effective().max_concurrent_pods
+    {
+        return Ok(Started::Capped);
+    }
+    let name = crate::runs::names::reserve(db.pool()).await?;
+    let claimed = claim
+        .claim(
+            db,
+            &RunPlacement {
+                name: &name,
+                dispatch: RunDispatch::Local,
+                location: &RunLocation::hub(),
+                work_pod: None,
+                stamp_dispatcher: cfg.issues_run_tokens(),
+            },
+        )
+        .await?;
+    if !claimed {
+        return Ok(Started::ClaimLost);
+    }
+    let launch_result: Result<()> = async {
+        use crate::runs::runtime::{AteApiGrpcRuntime, RunSpec, WorkRuntime};
+        let (runtime, actor_template, worker_pool) = AteApiGrpcRuntime::from_env().await?;
+        let spec = RunSpec {
+            run_id: claim.run_id.to_owned(),
+            issue_key: issue.key.clone(),
+            actor_template,
+            worker_pool,
+            env: std::collections::BTreeMap::new(),
+        };
+        let actor = runtime.launch(&spec).await?;
+        runtime.wake(&actor, "launch").await?;
+        tracing::info!(
+            run_id = claim.run_id,
+            issue_key = %issue.key,
+            actor = %actor,
+            "launched and booted substrate actor"
+        );
+
+        if let Some(router_url) = std::env::var("CRUCIBLE_SUBSTRATE_ROUTER_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            && let Some(pack) =
+                crate::playbooks::packs::materialize_pack(db.pool(), &issue.key).await?
+        {
+            let run_dir = crate::runs::task_evidence::run_dir(cfg.scratch_root(), claim.run_id);
+            std::fs::create_dir_all(&run_dir)
+                .with_context(|| format!("creating substrate run dir {}", run_dir.display()))?;
+            let session_path = crate::runs::local_run::session_log(&run_dir);
+            if let Some(parent) = session_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating session dir {}", parent.display()))?;
+            }
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&session_path)?;
+
+            let mut tar_gz = Vec::new();
+            {
+                let enc = flate2::write::GzEncoder::new(&mut tar_gz, flate2::Compression::fast());
+                let mut builder = tar::Builder::new(enc);
+                builder
+                    .append_dir_all(".", pack.path())
+                    .context("packing playbook tree for substrate actor")?;
+                builder
+                    .finish()
+                    .context("finishing substrate pack archive")?;
+            }
+            use base64::Engine as _;
+            let pack_b64 = base64::engine::general_purpose::STANDARD.encode(&tar_gz);
+
+            let mut extra_args = vec![
+                "--max-cost".to_owned(),
+                format!("{}", opts.bounds.max_cost),
+                "--max-time".to_owned(),
+                opts.bounds.max_time.as_str().to_owned(),
+            ];
+            if let Some(variant) = &opts.variant {
+                extra_args.push("--variant".to_owned());
+                extra_args.push(variant.to_string());
+            }
+            for (k, v) in &opts.params {
+                extra_args.push("--param".to_owned());
+                extra_args.push(format!("{k}={v}"));
+            }
+            if let Some(harness) = opts
+                .agent
+                .harness
+                .and_then(|h| clap::ValueEnum::to_possible_value(&h))
+            {
+                extra_args.push("--harness".to_owned());
+                extra_args.push(harness.get_name().to_owned());
+            }
+            if let Some(model) = &opts.agent.model {
+                extra_args.push("--model".to_owned());
+                extra_args.push(model.clone());
+            }
+
+            let mut env = std::collections::BTreeMap::new();
+            for key in [
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENAI_WIRE_API",
+                "ANTHROPIC_API_KEY",
+            ] {
+                if let Ok(val) = std::env::var(key)
+                    && !val.trim().is_empty()
+                {
+                    env.insert(key.to_owned(), val);
+                }
+            }
+
+            let db = db.clone();
+            let issue_key = issue.key.clone();
+            let run_id = claim.run_id.to_owned();
+            tokio::spawn(async move {
+                crate::runs::runtime::drive_substrate_run(
+                    db,
+                    runtime,
+                    actor,
+                    router_url,
+                    issue_key,
+                    run_id,
+                    session_path,
+                    pack_b64,
+                    extra_args,
+                    env,
+                )
+                .await;
+            });
+        }
+        Ok(())
+    }
+    .await;
+    match launch_result {
+        Ok(()) => Ok(Started::Substrate),
+        Err(e) => Err(claim.release(db, None, e).await),
     }
 }
 
@@ -385,6 +536,7 @@ async fn resolve_local_secrets(
 /// What a dispatch started, or why it started nothing.
 enum Started {
     Pod,
+    Substrate,
     Local(Box<crate::runs::local_run::LocalRun>),
     /// The concurrency cap declined it. Nothing ran.
     Capped,

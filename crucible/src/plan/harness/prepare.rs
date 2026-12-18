@@ -78,7 +78,7 @@ pub(crate) enum SandboxError {
 /// Point a turn at its named sandbox: the profile's image, its endpoints added to the pack's
 /// egress, and every relayed secret, relay file, and MCP server it does not list withheld.
 pub(crate) fn enter_sandbox(args: &mut Args, name: &str) -> Result<(), SandboxError> {
-    if args.agent_backend != crate::manifest::AgentBackend::Openshell {
+    if !args.agent_backend.is_sandboxed() {
         return Err(SandboxError::NotOpenshell {
             name: name.to_string(),
             backend: args.agent_backend.as_str().to_string(),
@@ -98,11 +98,42 @@ pub(crate) fn enter_sandbox(args: &mut Args, name: &str) -> Result<(), SandboxEr
     args.env.retain(|(key, _)| !withheld.contains(key.as_str()));
     args.relay
         .retain(|relay| profile.relays.contains(&relay.dest));
+    if let Some(backend) = profile.backend {
+        args.agent_backend = backend;
+    }
     args.mcp_scope = profile.mcp;
-    args.sandbox_image = Some(profile.image.trim().to_string());
+    if !profile.image.trim().is_empty() {
+        args.sandbox_image = Some(profile.image.trim().to_string());
+    }
+    if let Some(template) = profile
+        .actor_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.substrate_actor_template = Some(template.to_string());
+    }
+    if let Some(pool) = profile
+        .worker_pool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.substrate_worker_pool = Some(pool.to_string());
+    }
     for endpoint in profile.endpoints {
         if !args.openshell.endpoints.contains(&endpoint) {
             args.openshell.endpoints.push(endpoint);
+        }
+    }
+    for binary in profile.binaries {
+        if !args.openshell.binaries.contains(&binary) {
+            args.openshell.binaries.push(binary);
+        }
+    }
+    for ro in profile.read_only_paths {
+        if !args.openshell.read_only_paths.contains(&ro) {
+            args.openshell.read_only_paths.push(ro);
         }
     }
     Ok(())

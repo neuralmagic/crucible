@@ -111,6 +111,10 @@ pub(crate) struct Args {
     /// Sandbox image for `--agent-backend openshell` (the domain's agent toolbox baked in).
     #[arg(long)]
     pub sandbox_image: Option<String>,
+    #[arg(skip)]
+    pub substrate_actor_template: Option<String>,
+    #[arg(skip)]
+    pub substrate_worker_pool: Option<String>,
     /// OpenShell compute driver: `podman` (default, nests the sandbox inside the loop pod) or
     /// `kubernetes` (schedules it as a sibling pod in-cluster). Fixed per deployment, so the
     /// rendered wrapper script passes it; `podman` is the right default for a laptop or EC2.
@@ -221,6 +225,8 @@ impl Args {
             pricing: self.pricing(),
             openshell: &self.openshell,
             sandbox_image: self.sandbox_image.as_deref(),
+            substrate_actor_template: self.substrate_actor_template.as_deref(),
+            substrate_worker_pool: self.substrate_worker_pool.as_deref(),
             sandbox_resources: &self.sandbox_resources,
             relay: &self.relay,
             relayed_secrets: &self.relayed_secrets,
@@ -257,6 +263,8 @@ pub(crate) struct SandboxTurn<'a> {
     pub pricing: crate::agent::event::Pricing,
     pub openshell: &'a manifest::OpenshellCfg,
     pub sandbox_image: Option<&'a str>,
+    pub substrate_actor_template: Option<&'a str>,
+    pub substrate_worker_pool: Option<&'a str>,
     pub sandbox_resources: &'a manifest::SandboxResources,
     pub relay: &'a [manifest::RelayFile],
     /// The declared secrets `agent.env` carries, `[[secret]].name -> env var`.

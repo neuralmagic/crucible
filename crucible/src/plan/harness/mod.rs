@@ -246,7 +246,7 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
         });
         args.env.push((
             crate::plan::input_delivery::ENV.to_owned(),
-            if args.agent_backend == crate::manifest::AgentBackend::Openshell {
+            if args.agent_backend.is_sandboxed() {
                 staged.relative().to_string_lossy().into_owned()
             } else {
                 staged.path().to_string_lossy().into_owned()

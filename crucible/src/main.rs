@@ -14,6 +14,7 @@ mod control;
 mod object_store;
 mod process;
 mod report;
+mod substrate;
 #[cfg(test)]
 mod test_fixtures;
 #[cfg(test)]

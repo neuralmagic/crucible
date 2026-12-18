@@ -38,6 +38,27 @@ pub enum ManifestError {
     SandboxName { name: String },
     #[error("[agent.sandbox.{name}] needs a non-empty image")]
     SandboxImage { name: String },
+    #[error("[agent.sandbox.{name}] needs a non-empty actor_template for backend substrate")]
+    SandboxActorTemplate { name: String },
+    #[error(
+        "[agent.sandbox.{name}] backend {backend} is not a sandboxed backend; use `openshell` or \
+         `substrate`"
+    )]
+    SandboxBackend {
+        name: String,
+        backend: crate::manifest::backend::AgentBackend,
+    },
+    #[error(
+        "[agent.sandbox.{name}]: sandbox backend substrate cannot enforce {missing}; remove those \
+         declarations or select backend openshell"
+    )]
+    SandboxCapability { name: String, missing: String },
+    #[error(
+        "[agent.sandbox.{name}] cannot project secret {secret:?} into a substrate actor; \
+         Agent Substrate enforces zero credentials inside the sandbox — inject credentials at \
+         atenet-egress or external brokers instead"
+    )]
+    SandboxSubstrateSecret { name: String, secret: String },
     #[error(
         "[agent.sandbox.{name}] names secret {secret:?}, which no [[secret]] declares with an env \
          projection; a file secret reaches a sandbox only through a relay listed in `relays`"

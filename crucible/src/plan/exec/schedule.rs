@@ -159,9 +159,31 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 break;
             }
             if let Some(interval) = self.poll_parked(ledger, dispatch.is_empty(), settled_before)? {
-                // Every runnable task waits on a request: wait for the next poll.
-                std::thread::sleep(interval);
-                continue;
+                let action = match self.cfg.park {
+                    Some(hook) => {
+                        let waiting: Vec<TaskName> = ledger
+                            .frames
+                            .iter()
+                            .flat_map(|frame| frame.parked.keys().cloned())
+                            .collect();
+                        hook.on_park(crate::plan::exec::types::ParkEvent {
+                            waiting_tasks: &waiting,
+                            poll_interval: interval,
+                        })
+                    }
+                    None => crate::plan::exec::types::ParkAction::Sleep(interval),
+                };
+                match action {
+                    crate::plan::exec::types::ParkAction::Sleep(d) => {
+                        // Every runnable task waits on a request: wait for the next poll.
+                        std::thread::sleep(d);
+                        continue;
+                    }
+                    crate::plan::exec::types::ParkAction::Hibernate => {
+                        ledger.interrupted = true;
+                        break;
+                    }
+                }
             }
             let Some(&(f, first)) = dispatch.first() else {
                 if ledger.recorded > settled_before {

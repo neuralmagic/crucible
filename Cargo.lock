@@ -1748,6 +1748,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "prost",
  "prost-types",
  "regex-lite",
  "regex-syntax",

@@ -113,13 +113,20 @@ pub struct AgentCfg {
 /// The env vars the engine writes for the model's own credential on every turn.
 pub const MODEL_API_KEY_ENVS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 
-/// One `[agent.sandbox.<name>]`: the image a task's sandbox starts from, the declared env secrets
-/// and `[[agent.relay]]` files passed in (every other one is withheld), and egress endpoints added
-/// to `[agent.openshell]`'s.
+/// One `[agent.sandbox.<name>]`: the sandbox backend (`openshell` or `substrate`), its image or
+/// `actor_template`, the declared env secrets and `[[agent.relay]]` files passed in (every other
+/// one is withheld), and per-profile egress/confinement rules added to `[agent.openshell]`'s.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxProfile {
+    #[serde(default)]
+    pub backend: Option<AgentBackend>,
+    #[serde(default)]
     pub image: String,
+    #[serde(default)]
+    pub actor_template: Option<String>,
+    #[serde(default)]
+    pub worker_pool: Option<String>,
     /// `[[secret]]` names. Empty passes no declared secret in.
     #[serde(default)]
     pub secrets: Vec<String>,
@@ -132,6 +139,10 @@ pub struct SandboxProfile {
     /// `host:port[:access...]` entries added to the pack's egress allowlist.
     #[serde(default)]
     pub endpoints: Vec<String>,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    #[serde(default)]
+    pub read_only_paths: Vec<String>,
 }
 
 pub(crate) fn validate_sandboxes(
@@ -153,7 +164,24 @@ pub(crate) fn validate_sandboxes(
         if !plain_name(name) {
             return Err(ManifestError::SandboxName { name: name.clone() });
         }
-        if profile.image.trim().is_empty() {
+        if let Some(backend) = profile.backend
+            && !backend.is_sandboxed()
+        {
+            return Err(ManifestError::SandboxBackend {
+                name: name.clone(),
+                backend,
+            });
+        }
+        let effective_backend = profile.backend.unwrap_or(agent.backend);
+        if effective_backend == AgentBackend::Substrate {
+            let has_template = profile
+                .actor_template
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            if !has_template {
+                return Err(ManifestError::SandboxActorTemplate { name: name.clone() });
+            }
+        } else if profile.image.trim().is_empty() {
             return Err(ManifestError::SandboxImage { name: name.clone() });
         }
         for secret in &profile.secrets {
@@ -166,12 +194,39 @@ pub(crate) fn validate_sandboxes(
                     secret: secret.clone(),
                 });
             }
+            if effective_backend == AgentBackend::Substrate {
+                return Err(ManifestError::SandboxSubstrateSecret {
+                    name: name.clone(),
+                    secret: secret.clone(),
+                });
+            }
         }
         for dest in &profile.relays {
             if !agent.relay.iter().any(|relay| relay.dest == *dest) {
                 return Err(ManifestError::SandboxRelay {
                     name: name.clone(),
                     dest: dest.clone(),
+                });
+            }
+        }
+        if effective_backend == AgentBackend::Substrate {
+            let mut missing = Vec::new();
+            if !agent.openshell.binaries.is_empty()
+                || !agent.openshell.deny_binaries.is_empty()
+                || !profile.binaries.is_empty()
+            {
+                missing.push("per_binary_egress (binaries/deny_binaries)");
+            }
+            if !agent.openshell.read_only_paths.is_empty() || !profile.read_only_paths.is_empty() {
+                missing.push("fs_confinement (read_only_paths)");
+            }
+            if !profile.relays.is_empty() {
+                missing.push("credential_relay (relays)");
+            }
+            if !missing.is_empty() {
+                return Err(ManifestError::SandboxCapability {
+                    name: name.clone(),
+                    missing: missing.join(", "),
                 });
             }
         }
@@ -531,5 +586,116 @@ mod tests {
         let bare: AgentCfg = toml::from_str("backend = \"local\"\n").expect("parses");
         assert!(bare.requires.is_empty() && bare.prefers.is_empty());
         assert!(!bare.allow_unverified_image);
+    }
+
+    #[test]
+    fn mixed_openshell_and_substrate_sandbox_profiles_validate_in_one_workflow() {
+        let m: Manifest = toml::from_str(
+            r#"
+            [repo]
+            path = "."
+            [agent]
+            backend = "openshell"
+            goal = "mixed"
+            [[agent.relay]]
+            dest = ".kube/config"
+            template = "k"
+
+            [agent.sandbox.triage]
+            backend = "substrate"
+            actor_template = "crucible-actor"
+            worker_pool = "thin-gvisor"
+            endpoints = ["api.anthropic.com:443:read-write"]
+
+            [agent.sandbox.codegen]
+            backend = "openshell"
+            image = "ghcr.io/acme/rust@sha256:aa"
+            relays = [".kube/config"]
+            binaries = ["/usr/local/bin/claude"]
+            read_only_paths = ["/opt/tools"]
+            endpoints = ["crates.io:443:read-only"]
+            "#,
+        )
+        .expect("parses");
+        m.validate().expect("mixed profiles validate");
+        assert_eq!(
+            m.agent.sandbox["triage"].backend,
+            Some(AgentBackend::Substrate)
+        );
+        assert_eq!(
+            m.agent.sandbox["triage"].actor_template.as_deref(),
+            Some("crucible-actor")
+        );
+        assert_eq!(
+            m.agent.sandbox["triage"].worker_pool.as_deref(),
+            Some("thin-gvisor")
+        );
+        assert_eq!(
+            m.agent.sandbox["codegen"].backend,
+            Some(AgentBackend::Openshell)
+        );
+        assert_eq!(
+            m.agent.sandbox["codegen"].binaries,
+            ["/usr/local/bin/claude"]
+        );
+        assert_eq!(m.agent.sandbox["codegen"].read_only_paths, ["/opt/tools"]);
+    }
+
+    #[test]
+    fn substrate_sandbox_profile_refuses_unsupported_capabilities_and_bad_config() {
+        let parse = |body: &str| {
+            toml::from_str::<Manifest>(&format!(
+                "[repo]\npath = \".\"\n[agent]\nbackend = \"openshell\"\ngoal = \"g\"\n\
+                 [[secret]]\nname = \"jira\"\nenv = \"JIRA_TOKEN\"\n\
+                 [[agent.relay]]\ndest = \".kube/config\"\ntemplate = \"k\"\n{body}\n"
+            ))
+            .expect("parses")
+            .validate()
+        };
+
+        let missing_template = parse("[agent.sandbox.triage]\nbackend = \"substrate\"")
+            .expect_err("missing actor_template");
+        assert!(
+            missing_template
+                .to_string()
+                .contains("needs a non-empty actor_template"),
+            "{missing_template:#}"
+        );
+
+        let bad_backend = parse("[agent.sandbox.triage]\nbackend = \"local\"\nimage = \"i\"")
+            .expect_err("non-sandboxed backend");
+        assert!(
+            bad_backend
+                .to_string()
+                .contains("is not a sandboxed backend"),
+            "{bad_backend:#}"
+        );
+
+        let bad_relay = parse(
+            "[agent.sandbox.triage]\nbackend = \"substrate\"\nactor_template = \"crucible-actor\"\n\
+             relays = [\".kube/config\"]",
+        )
+        .expect_err("substrate refuses relays");
+        assert!(
+            bad_relay.to_string().contains("credential_relay"),
+            "{bad_relay:#}"
+        );
+
+        let bad_ro = parse(
+            "[agent.sandbox.triage]\nbackend = \"substrate\"\nactor_template = \"crucible-actor\"\n\
+             read_only_paths = [\"/opt/tools\"]",
+        )
+        .expect_err("substrate refuses read_only_paths");
+        assert!(bad_ro.to_string().contains("fs_confinement"), "{bad_ro:#}");
+
+        let bad_secret = parse(
+            "[agent.sandbox.triage]\nbackend = \"substrate\"\nactor_template = \"crucible-actor\"\n\
+             secrets = [\"jira\"]",
+        )
+        .expect_err("substrate refuses in-sandbox secret projection");
+        assert!(
+            bad_secret.to_string().contains("zero credentials"),
+            "{bad_secret:#}"
+        );
     }
 }
