@@ -37,13 +37,25 @@ git update-ref "refs/heads/$(git symbolic-ref --short HEAD)" "$root"
 printf '{}\n'
 "#;
 
-fn pack() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("crucible-checkpoint-{}", std::process::id()));
+fn pack(tag: &str) -> PathBuf {
+    pack_files(
+        tag,
+        &[
+            ("crucible.toml", MANIFEST),
+            ("workflow.star", WORKFLOW),
+            ("graft.sh", GRAFT),
+        ],
+    )
+}
+
+fn pack_files(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("crucible-checkpoint-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("pack dir");
-    std::fs::write(dir.join("crucible.toml"), MANIFEST).expect("manifest");
-    std::fs::write(dir.join("workflow.star"), WORKFLOW).expect("workflow");
-    std::fs::write(dir.join("graft.sh"), GRAFT).expect("graft script");
+    for (name, content) in files {
+        std::fs::write(dir.join(name), content).expect(name);
+    }
     dir
 }
 
@@ -93,7 +105,7 @@ fn ran(dir: &Path) -> Vec<String> {
 
 #[test]
 fn a_task_that_rewrites_history_fails_and_the_rerun_reuses_the_prior_checkpoint() {
-    let dir = pack();
+    let dir = pack("graft");
     let out = crucible(&dir, "parent-run", &[]);
     assert!(
         !out.status.success(),
@@ -177,4 +189,168 @@ fn a_task_that_rewrites_history_fails_and_the_rerun_reuses_the_prior_checkpoint(
         ["first", "graft"],
         "the rerun's memory carries the reused task and the new one"
     );
+}
+
+const OWN_WORKFLOW: &str = r#"
+first = command(name = "first", run = "echo first > a.txt && printf '{}\n'")
+own = command(name = "own", depends_on = ["first"], run = "sh ../own.sh")
+after = command(name = "after", depends_on = ["own"], run = "echo after > c.txt && echo after >> ../ran.log && printf '{}\n'")
+workflow(type = "playbook", tasks = [first, own, after])
+"#;
+
+const OWN_SCRIPT: &str = r#"set -e
+echo own > b.txt
+git add -A
+git -c user.email=c@l -c user.name=c -c commit.gpgsign=false -c core.hooksPath=/nonexistent commit -qm "own message, not a task label"
+printf '{}\n'
+"#;
+
+const AFTER_DEF: &str =
+    r#"run = "echo after > c.txt && echo after >> ../ran.log && printf '{}\n'")"#;
+const AFTER_FIXED: &str =
+    r#"run = "echo after-good > c.txt && echo after-good >> ../ran.log && printf '{}\n'")"#;
+
+#[test]
+fn a_task_that_commits_with_its_own_message_keeps_the_checkpoint() {
+    let dir = pack_files(
+        "own",
+        &[
+            ("crucible.toml", MANIFEST),
+            ("workflow.star", OWN_WORKFLOW),
+            ("own.sh", OWN_SCRIPT),
+        ],
+    );
+    let out = crucible(&dir, "parent-run", &[]);
+    assert!(
+        out.status.success(),
+        "the run must pass\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parent = events(&dir.join("state/session.jsonl"));
+    for task in ["first", "own", "after"] {
+        assert_eq!(result(&parent, task)["status"], "pass", "{task}");
+    }
+    let tasks: Vec<String> = serde_json::from_slice(
+        &std::fs::read(dir.join("state/git-memory/tasks.json")).expect("git memory"),
+    )
+    .expect("tasks index");
+    assert_eq!(
+        tasks,
+        ["first", "own", "after"],
+        "a commit with its own message is still the task's checkpoint"
+    );
+
+    std::fs::rename(dir.join("state"), dir.join("parent")).expect("keep the parent");
+    let workflow = std::fs::read_to_string(dir.join("workflow.star")).expect("workflow");
+    assert!(workflow.contains(AFTER_DEF), "{workflow}");
+    std::fs::write(
+        dir.join("workflow.star"),
+        workflow.replace(AFTER_DEF, AFTER_FIXED),
+    )
+    .expect("edit the workflow");
+
+    let rerun = crucible(
+        &dir,
+        "rerun-run",
+        &["--rerun-of", "parent", "--from", "after"],
+    );
+    assert!(
+        rerun.status.success(),
+        "the rerun must reuse the checkpoint\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&rerun.stdout),
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let session = events(&dir.join("state/session.jsonl"));
+    assert_eq!(result(&session, "first")["reused_from"], "parent-run");
+    assert_eq!(result(&session, "own")["reused_from"], "parent-run");
+    assert_eq!(result(&session, "after")["status"], "pass");
+    assert_eq!(ran(&dir), ["after", "after-good"], "only after re-ran");
+}
+
+const RESET_WORKFLOW: &str = r#"
+first = command(name = "first", run = "echo first > a.txt && printf '{}\n'")
+rewrite = command(name = "rewrite", depends_on = ["first"], run = "sh ../rewrite.sh")
+workflow(type = "playbook", tasks = [first, rewrite])
+"#;
+
+const REWRITE_SCRIPT: &str = r#"set -e
+git reset -q --hard HEAD~1
+echo rewrite > b.txt
+git add -A
+git -c user.email=c@l -c user.name=c -c commit.gpgsign=false -c core.hooksPath=/nonexistent commit -qm "task rewrite"
+printf '{}\n'
+"#;
+
+const REWRITE_DEF: &str = r#"run = "sh ../rewrite.sh")"#;
+const REWRITE_FIXED: &str = r#"run = "echo rewrite-good > b.txt && printf '{}\n'")"#;
+
+#[test]
+fn a_task_that_resets_away_the_checkpoint_fails_and_the_rerun_reuses_it() {
+    let dir = pack_files(
+        "reset",
+        &[
+            ("crucible.toml", MANIFEST),
+            ("workflow.star", RESET_WORKFLOW),
+            ("rewrite.sh", REWRITE_SCRIPT),
+        ],
+    );
+    let out = crucible(&dir, "parent-run", &[]);
+    assert!(
+        !out.status.success(),
+        "the resetting run must not be valid\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parent = events(&dir.join("state/session.jsonl"));
+    assert_eq!(result(&parent, "first")["status"], "pass");
+    assert_eq!(result(&parent, "rewrite")["status"], "fail");
+    assert!(
+        result(&parent, "rewrite")["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("rewrote the workspace history")),
+        "the reset must say why it failed: {}",
+        result(&parent, "rewrite")
+    );
+    let tasks: Vec<String> = serde_json::from_slice(
+        &std::fs::read(dir.join("state/git-memory/tasks.json")).expect("git memory"),
+    )
+    .expect("tasks index");
+    assert_eq!(tasks, ["first"], "the checkpoint survives the reset");
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(dir.join("workspace"))
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .expect("git log");
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "task first");
+
+    std::fs::rename(dir.join("state"), dir.join("parent")).expect("keep the parent");
+    let workflow = std::fs::read_to_string(dir.join("workflow.star")).expect("workflow");
+    assert!(workflow.contains(REWRITE_DEF), "{workflow}");
+    std::fs::write(
+        dir.join("workflow.star"),
+        workflow.replace(REWRITE_DEF, REWRITE_FIXED),
+    )
+    .expect("edit the workflow");
+
+    let rerun = crucible(
+        &dir,
+        "rerun-run",
+        &["--rerun-of", "parent", "--from", "rewrite"],
+    );
+    assert!(
+        rerun.status.success(),
+        "the rerun must reuse the checkpoint\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&rerun.stdout),
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let session = events(&dir.join("state/session.jsonl"));
+    assert_eq!(result(&session, "first")["reused_from"], "parent-run");
+    assert_eq!(result(&session, "rewrite")["status"], "pass");
+    let tasks: Vec<String> = serde_json::from_slice(
+        &std::fs::read(dir.join("state/git-memory/tasks.json")).expect("rerun memory"),
+    )
+    .expect("rerun tasks index");
+    assert_eq!(tasks, ["first", "rewrite"]);
 }
