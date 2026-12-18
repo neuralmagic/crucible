@@ -36,7 +36,7 @@ pub async fn complete_run(
         .ok()
         .flatten();
     let span = tracing::info_span!(
-        "launch.complete",
+        "complete_run",
         otel.kind = "internal",
         issue_key = %key,
         %run_id,
