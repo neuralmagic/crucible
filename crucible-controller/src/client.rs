@@ -642,6 +642,10 @@ mod tests {
                 "0104_retire_issue_pipeline_statuses.sql",
                 "5996cd608d0940fb678bada2e04ed0c8def8b20855d9a21265c8e01bd70deecb",
             ),
+            (
+                "0105_token_ledger.sql",
+                "b7d2751021f44e3fb3d5df0328539cb6f56720b1cb2f5d3820a415df43f38768",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {

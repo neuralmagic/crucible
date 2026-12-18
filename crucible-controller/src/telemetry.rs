@@ -93,7 +93,25 @@ fn build_provider(endpoint: &str, pool_tags: Vec<KeyValue>) -> anyhow::Result<Sd
         .with_http()
         .with_endpoint(traces_url(endpoint))
         .build()?;
-    let resource = Resource::builder().with_service_name(SERVICE_NAME).build();
+    let version = std::env::var("DD_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}-{}", env!("CARGO_PKG_VERSION"), env!("CRUCIBLE_GIT_SHA")));
+    let mut attrs = vec![KeyValue::new("service.version", version)];
+    if let Ok(env) = std::env::var("DD_ENV") {
+        let env = env.trim();
+        if !env.is_empty() {
+            attrs.push(KeyValue::new(
+                "deployment.environment.name",
+                env.to_string(),
+            ));
+        }
+    }
+    let resource = Resource::builder()
+        .with_service_name(SERVICE_NAME)
+        .with_attributes(attrs)
+        .build();
     Ok(SdkTracerProvider::builder()
         .with_span_processor(DbPoolTags { tags: pool_tags })
         .with_batch_exporter(exporter)
