@@ -642,6 +642,20 @@ impl AteApiClient {
         .await
     }
 
+    pub async fn actor_exists(&self, atespace: &str, name: &str) -> Result<bool> {
+        match self.get_actor(atespace, name).await {
+            Ok(_) => Ok(true),
+            Err(err)
+                if err
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|s| s.code() == tonic::Code::NotFound) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     #[tracing::instrument(name = "ateapi.suspend_actor", skip(self), fields(atespace, actor = name))]
     pub async fn suspend_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
         let resp: SuspendActorResponse = self

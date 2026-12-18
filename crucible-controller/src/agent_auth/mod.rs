@@ -47,6 +47,7 @@ pub struct AgentAuth {
     /// namespace, read once at startup.
     pub profile: Arc<crucible::deploy::DeployProfile>,
     pub directory: Arc<dyn directory::SandboxDirectory>,
+    pub substrate_actors: Option<Arc<dyn bindings::SubstrateActorDirectory>>,
     /// The authorization code grant for people, when the deploy profile serves people somewhere.
     pub people: Option<people::People>,
 }
@@ -115,7 +116,8 @@ impl AgentAuth {
         let tasks = servers
             .iter()
             .any(|s| matches!(s.hosting, crucible::deploy::servers::Hosting::Remote));
-        if !agents && !tasks && issuer_cfg.spire.is_empty() && people.is_none() {
+        let has_substrate = !issuer_cfg.substrate_issuers.is_empty();
+        if !agents && !tasks && !has_substrate && issuer_cfg.spire.is_empty() && people.is_none() {
             return Err(issuer::ConfigError::NoRecipients.into());
         }
         let mut discovering: Vec<String> = servers
@@ -149,11 +151,17 @@ impl AgentAuth {
         };
         let issuer = AgentIssuer::new(issuer_cfg, proxy_keys(clusters.clone()))
             .discovering(cfg.spire.clone(), proxy_keys(clusters.clone()));
+        let substrate_actors: Option<Arc<dyn bindings::SubstrateActorDirectory>> =
+            match crate::runs::runtime::AteApiGrpcRuntime::from_env().await {
+                Ok((rt, _, _)) => Some(Arc::new(bindings::AteApiDirectory(rt.client().clone()))),
+                Err(_) => None,
+            };
         Ok(Some(Arc::new(Self {
             issuer,
             pool,
             profile,
             directory: Arc::new(directory::KubeDirectory(clusters)),
+            substrate_actors,
             people,
         })))
     }
@@ -165,6 +173,7 @@ impl AgentAuth {
         bindings::BindState {
             db,
             directory: self.directory.clone(),
+            substrate_actors: self.substrate_actors.clone(),
             sandbox_namespace: placement::sandbox_namespace(Some(&self.profile))
                 .map(ToString::to_string)
                 .map_err(|e| e.to_string()),
@@ -211,6 +220,19 @@ struct TaskTokenRequest {
     audience: Option<String>,
     scope: Option<String>,
     task: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubstrateTokenRequest {
+    #[serde(rename = "grant_type")]
+    _grant_type: String,
+    subject_token: String,
+    subject_token_type: String,
+    audience: Option<String>,
+    resource: Option<String>,
+    scope: Option<String>,
+    requested_token_type: Option<String>,
 }
 
 /// RFC 6749 §5.2 and RFC 8707 §2 token endpoint errors. The detail each carries is logged, never
@@ -359,6 +381,18 @@ async fn token(
         };
     }
     if grant_type == Some(TOKEN_EXCHANGE_GRANT) {
+        let subject_type = fields
+            .get("subject_token_type")
+            .and_then(serde_json::Value::as_str);
+        if subject_type == Some(JWT_TOKEN_TYPE) {
+            return match issue_substrate_actor(&state, fields).await {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::info!(reason = error.detail(), "substrate actor token refused");
+                    error.into_response()
+                }
+            };
+        }
         return match issue_task(&state, fields).await {
             Ok(response) => response,
             Err(error) => {
@@ -599,6 +633,96 @@ async fn issue_task(
         aud = grant.audience,
         scope = minted.scope,
         "task token issued"
+    );
+    Ok(no_store(
+        Json(serde_json::json!({
+            "access_token": minted.access_token,
+            "issued_token_type": ACCESS_TOKEN_TYPE,
+            "token_type": "Bearer",
+            "expires_in": minted.expires_in,
+            "scope": minted.scope,
+        }))
+        .into_response(),
+    ))
+}
+
+async fn issue_substrate_actor(
+    state: &AgentAuth,
+    fields: serde_json::Map<String, serde_json::Value>,
+) -> Result<Response, OAuthError> {
+    let req: SubstrateTokenRequest = serde_json::from_value(serde_json::Value::Object(fields))
+        .map_err(|e| OAuthError::InvalidRequest(e.to_string()))?;
+    if !state.issuer.serves_substrate() {
+        return Err(OAuthError::UnsupportedGrantType(
+            "substrate actor token exchange is not configured on this controller".to_owned(),
+        ));
+    }
+    if req.subject_token_type != JWT_TOKEN_TYPE {
+        return Err(OAuthError::InvalidRequest(format!(
+            "subject_token_type {:?} is not {JWT_TOKEN_TYPE}",
+            req.subject_token_type
+        )));
+    }
+    if let Some(requested) = req.requested_token_type.as_deref()
+        && requested != ACCESS_TOKEN_TYPE
+    {
+        return Err(OAuthError::InvalidRequest(format!(
+            "requested_token_type {requested:?} is not {ACCESS_TOKEN_TYPE}"
+        )));
+    }
+    let actor = state
+        .issuer
+        .substrate_actor(&req.subject_token)
+        .await
+        .map_err(|e| match e {
+            AssertionError::Token(crucible_mcp_auth::verify::TokenError::Key(
+                crucible_mcp_auth::jwks::JwksError::Fetch { .. },
+            )) => OAuthError::Server(format!("substrate OIDC keys unavailable: {e}")),
+            e => OAuthError::InvalidClient(e.to_string()),
+        })?;
+    let run = bindings::resolve(&state.pool, &actor.id)
+        .await
+        .map_err(|e| match e {
+            bindings::ResolveError::Db(_) => OAuthError::Server(format!("{e:#}")),
+            e => OAuthError::InvalidGrant(e.to_string()),
+        })?;
+    if run.cluster != actor.cluster {
+        return Err(GrantError::WrongCluster {
+            sandbox: actor.id.to_string(),
+            spire: actor.cluster.clone(),
+            run: run.cluster.clone(),
+        }
+        .into());
+    }
+    let requested_target = req.audience.as_deref().or(req.resource.as_deref());
+    let audience = state.issuer.audience(requested_target, &run.cluster)?;
+    let launcher = issuer::launcher(&run)?;
+    let scopes = issuer::granted_scopes(req.scope.as_deref(), audience)?;
+    let kube = issuer::RunIdentity::of(&run.pod_name, run.owner.as_deref());
+    let pull_secrets = run_pull_secrets(&state.pool, &run.pod_name, audience).await?;
+    let grant = AgentGrant {
+        actor: Actor::SubstrateActor(actor.clone()),
+        launcher,
+        kube,
+        run,
+        audience: audience.resource.clone(),
+        scopes,
+        namespaces: audience.namespaces.clone(),
+        pull_secrets,
+    };
+    let minted = state
+        .issuer
+        .mint(&grant, crate::clock::unix_secs())
+        .map_err(|e| OAuthError::Server(e.to_string()))?;
+    tracing::info!(
+        atespace = actor.atespace,
+        actor = actor.actor,
+        run_id = grant.run.run_id,
+        sub = grant.launcher,
+        kube_user = grant.kube.user,
+        aud = grant.audience,
+        scope = minted.scope,
+        "substrate actor token issued"
     );
     Ok(no_store(
         Json(serde_json::json!({

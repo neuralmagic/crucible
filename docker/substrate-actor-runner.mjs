@@ -178,6 +178,23 @@ const server = http.createServer(async (req, res) => {
         execFileSync("git", ["-C", workspaceDir, "commit", "--allow-empty", "-q", "-m", "init"]);
       }
 
+      if (Array.isArray(payload.mcp_servers) && payload.mcp_servers.length > 0) {
+        const mcpServers = {};
+        for (const s of payload.mcp_servers) {
+          if (s && typeof s.name === "string" && typeof s.url === "string") {
+            mcpServers[s.name] = {
+              type: "http",
+              url: s.url,
+              ...(s.headers ? { headers: s.headers } : {}),
+            };
+          }
+        }
+        fs.writeFileSync(
+          path.join(workspaceDir, ".mcp.json"),
+          JSON.stringify({ mcpServers }, null, 2) + "\n"
+        );
+      }
+
       const harness = typeof payload.harness === "string" && payload.harness ? payload.harness : "pi";
       const model = typeof payload.model === "string" ? payload.model : "";
       const env = {
