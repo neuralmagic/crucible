@@ -135,13 +135,22 @@ fn non_empty(value: Option<String>) -> Option<String> {
 }
 
 impl SubstrateConfig {
+    #[cfg(test)]
     pub(crate) fn from_lookup(
+        lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self, SubstrateError> {
+        Self::from_lookup_with_template(lookup, None)
+    }
+
+    pub(crate) fn from_lookup_with_template(
         mut lookup: impl FnMut(&str) -> Option<String>,
+        template_override: Option<&str>,
     ) -> Result<Self, SubstrateError> {
         let endpoint = non_empty(lookup(ENV_ENDPOINT))
             .ok_or(SubstrateError::MissingConfig { var: ENV_ENDPOINT })?;
-        let actor_template =
-            non_empty(lookup(ENV_ACTOR_TEMPLATE)).ok_or(SubstrateError::MissingConfig {
+        let actor_template = non_empty(template_override.map(str::to_owned))
+            .or_else(|| non_empty(lookup(ENV_ACTOR_TEMPLATE)))
+            .ok_or(SubstrateError::MissingConfig {
                 var: ENV_ACTOR_TEMPLATE,
             })?;
         let atespace =
@@ -173,8 +182,15 @@ impl SubstrateConfig {
         })
     }
 
+    pub(crate) fn from_env_with_template(
+        template_override: Option<&str>,
+    ) -> Result<Self, SubstrateError> {
+        Self::from_lookup_with_template(|key| std::env::var(key).ok(), template_override)
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_env() -> Result<Self, SubstrateError> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        Self::from_env_with_template(None)
     }
 
     pub(crate) fn to_ateapi_config(&self) -> Result<AteApiConfig, SubstrateError> {
@@ -624,7 +640,7 @@ impl SandboxBackend for SubstrateSandboxBackend {
         sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
     ) -> TurnOutcome {
         let redactor = Redactor::with_rules(req.turn.secret_rules.clone());
-        let cfg = match SubstrateConfig::from_env() {
+        let cfg = match SubstrateConfig::from_env_with_template(req.turn.substrate_actor_template) {
             Ok(cfg) => cfg,
             Err(err) => return fail_turn(0.0, &redactor, TransportCause::Gateway, err, sink),
         };
@@ -1111,6 +1127,16 @@ mod tests {
         let dbg = format!("{full:?}");
         assert!(!dbg.contains("super-secret-jwt"));
         assert!(dbg.contains("<redacted>"));
+
+        let from_profile = SubstrateConfig::from_lookup_with_template(
+            |k| match k {
+                ENV_ENDPOINT => Some("https://ateapi.substrate.svc:443".into()),
+                _ => None,
+            },
+            Some("crucible-actor-profile"),
+        )
+        .expect("profile actor_template satisfies required template");
+        assert_eq!(from_profile.actor_template, "crucible-actor-profile");
     }
 
     #[test]

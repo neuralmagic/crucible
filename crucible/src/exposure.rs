@@ -181,9 +181,19 @@ fn sandboxes(agent: &crate::manifest::agent::AgentCfg) -> impl Iterator<Item = C
             inherit_defaults: false,
             ..agent.openshell.clone()
         };
+        let image = if !profile.image.trim().is_empty() {
+            profile.image.trim().to_string()
+        } else {
+            profile
+                .actor_template
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string()
+        };
         Capability::Sandbox {
             name: name.clone(),
-            image: profile.image.trim().to_string(),
+            image,
             secrets: profile.secrets.clone(),
             relays: profile.relays.clone(),
             egress: crate::openshell::policy::resolve_endpoints(&added, &[]),

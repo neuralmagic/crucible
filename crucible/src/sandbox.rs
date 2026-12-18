@@ -99,6 +99,15 @@ impl SandboxCapabilities {
             SandboxCapability::Checkpointing,
         ])
     }
+
+    /// Guarantees enforced by `backend`, or `None` for non-sandboxed backends (`local`, `command`).
+    pub fn for_backend(backend: AgentBackend) -> Option<Self> {
+        match backend {
+            AgentBackend::Openshell => Some(Self::openshell()),
+            AgentBackend::Substrate => Some(Self::substrate()),
+            AgentBackend::Local | AgentBackend::Command => None,
+        }
+    }
 }
 
 /// What a turn asks the substrate to do with the sandbox handle once the turn ends.

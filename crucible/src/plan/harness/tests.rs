@@ -56,6 +56,7 @@ fn sandboxed_args() -> Args {
                     "proxy.golang.org:443:read-only".into(),
                     "github.com:443:full".into(),
                 ],
+                ..Default::default()
             },
         ),
         (
@@ -104,6 +105,61 @@ fn a_bare_sandbox_gets_no_secret_or_relay() {
     assert!(relay_dests(&args).is_empty());
     assert!(args.mcp_scope.is_empty());
     assert_eq!(args.openshell.endpoints, ["github.com:443:full"]);
+}
+
+#[test]
+fn enter_sandbox_switches_backend_per_task_for_mixed_workflows() {
+    let mut base = sandboxed_args();
+    base.sandboxes.insert(
+        "triage".into(),
+        crate::manifest::agent::SandboxProfile {
+            backend: Some(crate::manifest::AgentBackend::Substrate),
+            actor_template: Some("crucible-actor".into()),
+            mcp: vec!["jira".into()],
+            endpoints: vec!["api.anthropic.com:443:read-write".into()],
+            ..Default::default()
+        },
+    );
+    base.sandboxes.insert(
+        "codegen".into(),
+        crate::manifest::agent::SandboxProfile {
+            backend: Some(crate::manifest::AgentBackend::Openshell),
+            image: "ghcr.io/acme/rust@sha256:dd".into(),
+            relays: vec![".kube/config".into()],
+            binaries: vec!["/usr/local/bin/claude".into()],
+            read_only_paths: vec!["/opt/tools".into()],
+            ..Default::default()
+        },
+    );
+
+    let mut triage = base.clone();
+    enter_sandbox(&mut triage, "triage").unwrap();
+    assert_eq!(
+        triage.agent_backend,
+        crate::manifest::AgentBackend::Substrate
+    );
+    assert_eq!(
+        triage.substrate_actor_template.as_deref(),
+        Some("crucible-actor")
+    );
+    assert!(relay_dests(&triage).is_empty());
+    assert!(triage.openshell.binaries.is_empty());
+    assert!(triage.openshell.read_only_paths.is_empty());
+
+    let mut codegen = base;
+    codegen.agent_backend = crate::manifest::AgentBackend::Substrate;
+    enter_sandbox(&mut codegen, "codegen").unwrap();
+    assert_eq!(
+        codegen.agent_backend,
+        crate::manifest::AgentBackend::Openshell
+    );
+    assert_eq!(
+        codegen.sandbox_image.as_deref(),
+        Some("ghcr.io/acme/rust@sha256:dd")
+    );
+    assert_eq!(relay_dests(&codegen), [".kube/config"]);
+    assert_eq!(codegen.openshell.binaries, ["/usr/local/bin/claude"]);
+    assert_eq!(codegen.openshell.read_only_paths, ["/opt/tools"]);
 }
 
 #[test]
