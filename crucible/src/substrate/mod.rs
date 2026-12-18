@@ -2,13 +2,15 @@
 //!
 //! Drives actor lifecycle over `ateapi.Control` gRPC (`EnsureAtespace`, `CreateActor`, `GetActor`,
 //! `SuspendActor`, `ResumeActor`, `DeleteActor`) and optionally streams turn output from
-//! `atenet-router` (`POST /run`). Every failure is redacted and fails closed.
+//! `atenet-router` (`POST /turn`). Every failure is redacted and fails closed.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use crucible::ateapi::{ActorPhase, AteApiClient, AteApiConfig};
+use crucible::deadline::Deadline;
 use crucible::manifest::AgentBackend;
 use crucible::sandbox::{Disposition, SandboxCapabilities};
 use crucible_contract::TransportCause;
@@ -24,15 +26,34 @@ pub(crate) const ENV_ATESPACE: &str = "CRUCIBLE_SUBSTRATE_ATESPACE";
 pub(crate) const ENV_ACTOR_TEMPLATE: &str = "CRUCIBLE_SUBSTRATE_ACTOR_TEMPLATE";
 pub(crate) const ENV_WORKER_POOL: &str = "CRUCIBLE_SUBSTRATE_WORKER_POOL";
 pub(crate) const ENV_ROUTER_URL: &str = "CRUCIBLE_SUBSTRATE_ROUTER_URL";
+pub(crate) const ENV_ACTOR_PORT: &str = "CRUCIBLE_SUBSTRATE_ACTOR_PORT";
 pub(crate) const ENV_CA_FILE: &str = "CRUCIBLE_SUBSTRATE_CA_FILE";
 pub(crate) const ENV_TLS_DOMAIN: &str = "CRUCIBLE_SUBSTRATE_TLS_DOMAIN";
 pub(crate) const ENV_TOKEN: &str = "CRUCIBLE_SUBSTRATE_TOKEN";
 pub(crate) const ENV_TOKEN_FILE: &str = "CRUCIBLE_SUBSTRATE_TOKEN_FILE";
 
 pub(crate) const DEFAULT_ATESPACE: &str = "crucible-spike";
+pub(crate) const DEFAULT_ACTOR_PORT: u16 = 8080;
 const DEFAULT_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
-const ACTOR_HOST_SUFFIX: &str = "actors.resources.substrate.ate.dev:8080";
+const ACTOR_HOST_DOMAIN: &str = "actors.resources.substrate.ate.dev";
+const ROUTER_TURN_PATH: &str = "/turn";
 const ROUTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounded readiness retry settings for `atenet-router` `POST /turn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RouterRetryPolicy {
+    pub max_attempts: usize,
+    pub delay: Duration,
+}
+
+impl Default for RouterRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 15,
+            delay: Duration::from_millis(500),
+        }
+    }
+}
 
 /// Connection and placement configuration for an Agent Substrate control plane (`ateapi`).
 #[derive(Clone, PartialEq, Eq)]
@@ -42,6 +63,7 @@ pub(crate) struct SubstrateConfig {
     pub actor_template: String,
     pub worker_pool: Option<String>,
     pub router_url: Option<String>,
+    pub actor_port: u16,
     pub ca_file: Option<String>,
     pub tls_domain: Option<String>,
     pub token: Option<String>,
@@ -56,6 +78,7 @@ impl fmt::Debug for SubstrateConfig {
             .field("actor_template", &self.actor_template)
             .field("worker_pool", &self.worker_pool)
             .field("router_url", &self.router_url)
+            .field("actor_port", &self.actor_port)
             .field("ca_file", &self.ca_file)
             .field("tls_domain", &self.tls_domain)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
@@ -72,6 +95,12 @@ pub(crate) enum SubstrateError {
          endpoint or ActorTemplate)"
     )]
     MissingConfig { var: &'static str },
+    #[error("substrate backend rejected invalid {var}={value:?}: {reason}")]
+    InvalidConfig {
+        var: &'static str,
+        value: String,
+        reason: &'static str,
+    },
     #[error("substrate backend could not read {var} at {path}: {reason}")]
     ConfigRead {
         var: &'static str,
@@ -95,6 +124,10 @@ pub(crate) enum SubstrateError {
         status: u16,
         body: String,
     },
+    #[error("agent inside substrate actor exited with code {code}")]
+    AgentExit { code: i32 },
+    #[error("{}", .0.note())]
+    DeadlineExceeded(Deadline),
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -113,12 +146,26 @@ impl SubstrateConfig {
             })?;
         let atespace =
             non_empty(lookup(ENV_ATESPACE)).unwrap_or_else(|| DEFAULT_ATESPACE.to_owned());
+        let actor_port = match non_empty(lookup(ENV_ACTOR_PORT)) {
+            Some(raw) => match raw.parse::<u16>() {
+                Ok(port) if port > 0 => port,
+                _ => {
+                    return Err(SubstrateError::InvalidConfig {
+                        var: ENV_ACTOR_PORT,
+                        value: raw,
+                        reason: "must be an integer port in 1..=65535",
+                    });
+                }
+            },
+            None => DEFAULT_ACTOR_PORT,
+        };
         Ok(Self {
             endpoint,
             atespace,
             actor_template,
             worker_pool: non_empty(lookup(ENV_WORKER_POOL)),
             router_url: non_empty(lookup(ENV_ROUTER_URL)),
+            actor_port,
             ca_file: non_empty(lookup(ENV_CA_FILE)),
             tls_domain: non_empty(lookup(ENV_TLS_DOMAIN)),
             token: non_empty(lookup(ENV_TOKEN)),
@@ -183,8 +230,33 @@ pub(crate) fn actor_name_for_key(key: &str) -> String {
     }
 }
 
-fn router_host_header(actor: &str, atespace: &str) -> String {
-    format!("{actor}.{atespace}.{ACTOR_HOST_SUFFIX}")
+fn router_host_header(actor: &str, atespace: &str, port: u16) -> String {
+    if port == 80 {
+        format!("{actor}.{atespace}.{ACTOR_HOST_DOMAIN}")
+    } else {
+        format!("{actor}.{atespace}.{ACTOR_HOST_DOMAIN}:{port}")
+    }
+}
+
+fn is_retryable_router_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
+
+async fn with_deadline<T>(
+    deadline: Option<&Deadline>,
+    fut: impl Future<Output = Result<T, SubstrateError>>,
+) -> Result<T, SubstrateError> {
+    let Some(deadline) = deadline else {
+        return fut.await;
+    };
+    let remaining = deadline.at().saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(SubstrateError::DeadlineExceeded(deadline.clone()));
+    }
+    match tokio::time::timeout(remaining, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(SubstrateError::DeadlineExceeded(deadline.clone())),
+    }
 }
 
 fn is_grpc_code(err: &anyhow::Error, code: tonic::Code) -> bool {
@@ -286,6 +358,7 @@ fn emit_line(
     line: &str,
     redactor: &Redactor,
     cost_usd: &mut f64,
+    exit_code: &mut Option<i32>,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
 ) {
     let clean_line = line.trim_end_matches('\r');
@@ -296,22 +369,35 @@ fn emit_line(
         if let Some(cost) = cost_of(&redacted_ev) {
             *cost_usd = cost;
         }
+        if let AgentEvent::Exit { code } = *redacted_ev {
+            *exit_code = Some(code);
+        }
         sink(&redacted_line, RawStream::Stdout, Some(&redacted_ev));
     } else if !redacted_line.is_empty() {
         sink(&redacted_line, RawStream::Stdout, None);
     }
 }
 
-async fn stream_router_run(
-    router_url: &str,
-    atespace: &str,
-    actor_name: &str,
+struct RouterTarget<'a> {
+    router_url: &'a str,
+    atespace: &'a str,
+    actor_name: &'a str,
+    actor_port: u16,
+    retry: RouterRetryPolicy,
+}
+
+async fn stream_router_turn(
+    target: RouterTarget<'_>,
     req: &SandboxTurnRequest<'_>,
     redactor: &Redactor,
+    cost_usd: &mut f64,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
-) -> Result<f64, SubstrateError> {
-    let url = format!("{}/run", router_url.trim_end_matches('/'));
-    let host_header = router_host_header(actor_name, atespace);
+) -> Result<(), SubstrateError> {
+    let url = format!(
+        "{}{ROUTER_TURN_PATH}",
+        target.router_url.trim_end_matches('/')
+    );
+    let host_header = router_host_header(target.actor_name, target.atespace, target.actor_port);
     let env: BTreeMap<&str, &str> = req
         .turn
         .agent
@@ -335,28 +421,65 @@ async fn stream_router_run(
             url: url.clone(),
             message: err.to_string(),
         })?;
-    let mut resp = http
-        .post(&url)
-        .header(reqwest::header::HOST, &host_header)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|err| SubstrateError::Router {
-            url: url.clone(),
-            message: err.to_string(),
-        })?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(SubstrateError::RouterStatus {
-            url,
-            status: status.as_u16(),
-            body,
-        });
+    let attempts = target.retry.max_attempts.max(1);
+    let mut resp = None;
+    for attempt in 1..=attempts {
+        match http
+            .post(&url)
+            .header(reqwest::header::HOST, &host_header)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                resp = Some(r);
+                break;
+            }
+            Ok(r) if is_retryable_router_status(r.status()) && attempt < attempts => {
+                tracing::info!(
+                    actor = target.actor_name,
+                    attempt,
+                    status = %r.status(),
+                    "substrate actor /turn not ready yet; retrying"
+                );
+                tokio::time::sleep(target.retry.delay).await;
+            }
+            Ok(r) => {
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                return Err(SubstrateError::RouterStatus {
+                    url,
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+            Err(err) if attempt < attempts => {
+                tracing::info!(
+                    actor = target.actor_name,
+                    attempt,
+                    error = %err,
+                    "substrate actor /turn connect retry"
+                );
+                tokio::time::sleep(target.retry.delay).await;
+            }
+            Err(err) => {
+                return Err(SubstrateError::Router {
+                    url: url.clone(),
+                    message: err.to_string(),
+                });
+            }
+        }
     }
 
-    let mut cost_usd = 0.0;
+    let Some(mut resp) = resp else {
+        return Err(SubstrateError::Router {
+            url,
+            message: "actor readiness retries exhausted".to_owned(),
+        });
+    };
+
+    let mut exit_code = None;
     let mut buf = String::new();
     while let Some(chunk) = resp.chunk().await.map_err(|err| SubstrateError::Router {
         url: url.clone(),
@@ -366,13 +489,18 @@ async fn stream_router_run(
         while let Some(idx) = buf.find('\n') {
             let line = buf[..idx].to_owned();
             buf.drain(..=idx);
-            emit_line(&line, redactor, &mut cost_usd, sink);
+            emit_line(&line, redactor, cost_usd, &mut exit_code, sink);
         }
     }
     if !buf.is_empty() {
-        emit_line(&buf, redactor, &mut cost_usd, sink);
+        emit_line(&buf, redactor, cost_usd, &mut exit_code, sink);
     }
-    Ok(cost_usd)
+    if let Some(code) = exit_code
+        && code != 0
+    {
+        return Err(SubstrateError::AgentExit { code });
+    }
+    Ok(())
 }
 
 pub(crate) async fn execute_turn(
@@ -380,15 +508,36 @@ pub(crate) async fn execute_turn(
     req: &SandboxTurnRequest<'_>,
     redactor: &Redactor,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
-) -> Result<f64, SubstrateError> {
-    let ateapi_cfg = cfg.to_ateapi_config()?;
-    let client = AteApiClient::connect(ateapi_cfg)
-        .await
-        .map_err(|err| ateapi_err("connect", err))?;
-    client
-        .ensure_atespace(&cfg.atespace)
-        .await
-        .map_err(|err| ateapi_err("CreateAtespace", err))?;
+) -> Result<f64, (f64, SubstrateError)> {
+    execute_turn_with_retry(cfg, RouterRetryPolicy::default(), req, redactor, sink).await
+}
+
+pub(crate) async fn execute_turn_with_retry(
+    cfg: &SubstrateConfig,
+    retry: RouterRetryPolicy,
+    req: &SandboxTurnRequest<'_>,
+    redactor: &Redactor,
+    sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
+) -> Result<f64, (f64, SubstrateError)> {
+    let ateapi_cfg = cfg.to_ateapi_config().map_err(|err| (0.0, err))?;
+    let deadline = req.deadline.as_ref();
+
+    let client = with_deadline(deadline, async {
+        AteApiClient::connect(ateapi_cfg)
+            .await
+            .map_err(|err| ateapi_err("connect", err))
+    })
+    .await
+    .map_err(|err| (0.0, err))?;
+
+    with_deadline(deadline, async {
+        client
+            .ensure_atespace(&cfg.atespace)
+            .await
+            .map_err(|err| ateapi_err("CreateAtespace", err))
+    })
+    .await
+    .map_err(|err| (0.0, err))?;
 
     let actor_name = match req.session {
         Some(session) => actor_name_for_key(&session.provider_id),
@@ -396,31 +545,57 @@ pub(crate) async fn execute_turn(
     };
     let is_resume = req.session.is_some_and(SessionTurn::is_resume);
 
-    ensure_actor_running(&client, cfg, &actor_name, is_resume).await?;
+    with_deadline(
+        deadline,
+        ensure_actor_running(&client, cfg, &actor_name, is_resume),
+    )
+    .await
+    .map_err(|err| (0.0, err))?;
 
+    let mut cost_usd = 0.0;
     let run_result = match &cfg.router_url {
         Some(router_url) => {
-            stream_router_run(router_url, &cfg.atespace, &actor_name, req, redactor, sink).await
+            with_deadline(
+                deadline,
+                stream_router_turn(
+                    RouterTarget {
+                        router_url,
+                        atespace: &cfg.atespace,
+                        actor_name: &actor_name,
+                        actor_port: cfg.actor_port,
+                        retry,
+                    },
+                    req,
+                    redactor,
+                    &mut cost_usd,
+                    sink,
+                ),
+            )
+            .await
         }
-        None => Ok(0.0),
+        None => Ok(()),
     };
 
     let disposition_result =
         apply_disposition(&client, &cfg.atespace, &actor_name, req.disposition).await;
 
     match (run_result, disposition_result) {
-        (Ok(cost_usd), Ok(())) => Ok(cost_usd),
-        (Err(run_err), _) => Err(run_err),
-        (Ok(_), Err(disp_err)) => Err(disp_err),
+        (Ok(()), Ok(())) => Ok(cost_usd),
+        (Err(run_err), _) => Err((cost_usd, run_err)),
+        (Ok(()), Err(disp_err)) => Err((cost_usd, disp_err)),
     }
 }
 
 fn fail_turn(
+    cost_usd: f64,
     redactor: &Redactor,
     cause: TransportCause,
     err: SubstrateError,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
 ) -> TurnOutcome {
+    if let SubstrateError::DeadlineExceeded(deadline) = err {
+        return TurnOutcome::failed(cost_usd, TurnFailure::DeadlineExceeded(deadline));
+    }
     let message = redactor.text(&err.to_string()).into_owned();
     let error = AgentEvent::Error {
         error_type: "substrate".into(),
@@ -428,7 +603,7 @@ fn fail_turn(
     };
     let ev = redactor.event(&error);
     sink("", RawStream::Stderr, Some(&ev));
-    TurnOutcome::failed(0.0, TurnFailure::Orchestration { cause, message })
+    TurnOutcome::failed(cost_usd, TurnFailure::Orchestration { cause, message })
 }
 
 /// Sandbox backend targeting Agent Substrate (`ateapi.Control` + `atenet-router`).
@@ -451,12 +626,13 @@ impl SandboxBackend for SubstrateSandboxBackend {
         let redactor = Redactor::with_rules(req.turn.secret_rules.clone());
         let cfg = match SubstrateConfig::from_env() {
             Ok(cfg) => cfg,
-            Err(err) => return fail_turn(&redactor, TransportCause::Gateway, err, sink),
+            Err(err) => return fail_turn(0.0, &redactor, TransportCause::Gateway, err, sink),
         };
         let handle = match req.turn.engine {
             Some(handle) => handle,
             None => {
                 return fail_turn(
+                    0.0,
                     &redactor,
                     TransportCause::Other,
                     SubstrateError::EngineNotInitialized,
@@ -466,7 +642,13 @@ impl SandboxBackend for SubstrateSandboxBackend {
         };
         match handle.block_on(execute_turn(&cfg, &req, &redactor, sink)) {
             Ok(cost_usd) => TurnOutcome::completed(cost_usd),
-            Err(err) => fail_turn(&redactor, TransportCause::Gateway, err, sink),
+            Err((cost_usd, err)) => {
+                let cause = match &err {
+                    SubstrateError::AgentExit { .. } => TransportCause::Agent,
+                    _ => TransportCause::Gateway,
+                };
+                fail_turn(cost_usd, &redactor, cause, err, sink)
+            }
         }
     }
 }
@@ -477,9 +659,11 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use clap::Parser;
     use crucible::ateapi::{Actor, ActorPhase, ObjectRef, ResourceMetadata};
+    use crucible::deadline::Deadline;
     use crucible::sandbox::Disposition;
     use crucible_harness::redact::Redactor;
     use prost::Message;
@@ -489,9 +673,10 @@ mod tests {
     use crate::agent::sandbox::SandboxTurnRequest;
     use crate::args::{Args, Paths};
     use crate::substrate::{
-        DEFAULT_ATESPACE, ENV_ACTOR_TEMPLATE, ENV_ATESPACE, ENV_CA_FILE, ENV_ENDPOINT,
-        ENV_ROUTER_URL, ENV_TLS_DOMAIN, ENV_TOKEN, ENV_TOKEN_FILE, ENV_WORKER_POOL,
-        SubstrateConfig, SubstrateError, actor_name_for_key, execute_turn, router_host_header,
+        DEFAULT_ACTOR_PORT, DEFAULT_ATESPACE, ENV_ACTOR_PORT, ENV_ACTOR_TEMPLATE, ENV_ATESPACE,
+        ENV_CA_FILE, ENV_ENDPOINT, ENV_ROUTER_URL, ENV_TLS_DOMAIN, ENV_TOKEN, ENV_TOKEN_FILE,
+        ENV_WORKER_POOL, RouterRetryPolicy, SubstrateConfig, SubstrateError, actor_name_for_key,
+        execute_turn, execute_turn_with_retry, router_host_header,
     };
 
     struct Unary<F>(F);
@@ -775,37 +960,71 @@ mod tests {
         }
     }
 
-    fn spawn_fake_router(status_line: &str, body: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+    type SeenRequests = Arc<Mutex<Vec<(String, String)>>>;
+
+    struct FakeRouterResponse {
+        status_line: String,
+        body: String,
+        stall_after_body: Option<Duration>,
+    }
+
+    fn spawn_fake_router_sequence(responses: Vec<FakeRouterResponse>) -> (String, SeenRequests) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake router");
         let addr = listener.local_addr().expect("fake router addr");
-        let seen_hosts = Arc::new(Mutex::new(Vec::new()));
-        let hosts_ref = seen_hosts.clone();
-        let status_line = status_line.to_owned();
-        let body = body.to_owned();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = seen.clone();
         std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            for r in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
+                let request_line = req.lines().next().unwrap_or_default().to_owned();
+                let mut host = String::new();
                 for line in req.lines() {
                     if let Some((k, v)) = line.split_once(':')
                         && k.eq_ignore_ascii_case("host")
                     {
-                        hosts_ref
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(v.trim().to_owned());
+                        host = v.trim().to_owned();
                     }
                 }
-                let resp = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
+                seen_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((request_line, host));
+                if let Some(stall) = r.stall_after_body {
+                    let head = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
+                        r.status_line,
+                        r.body.len(),
+                        r.body
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.flush();
+                    std::thread::sleep(stall);
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        r.status_line,
+                        r.body.len(),
+                        r.body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
             }
         });
-        (format!("http://{addr}"), seen_hosts)
+        (format!("http://{addr}"), seen)
+    }
+
+    fn spawn_fake_router(status_line: &str, body: &str) -> (String, SeenRequests) {
+        spawn_fake_router_sequence(vec![FakeRouterResponse {
+            status_line: status_line.to_owned(),
+            body: body.to_owned(),
+            stall_after_body: None,
+        }])
     }
 
     fn test_args() -> Args {
@@ -842,6 +1061,7 @@ mod tests {
         })
         .expect("defaults");
         assert_eq!(defaults.atespace, DEFAULT_ATESPACE);
+        assert_eq!(defaults.actor_port, DEFAULT_ACTOR_PORT);
         assert_eq!(defaults.router_url, None);
 
         let full = SubstrateConfig::from_lookup(|k| match k {
@@ -850,6 +1070,7 @@ mod tests {
             ENV_ACTOR_TEMPLATE => Some("crucible-agent-v1".into()),
             ENV_WORKER_POOL => Some("warm-pool-a".into()),
             ENV_ROUTER_URL => Some("http://127.0.0.1:8080".into()),
+            ENV_ACTOR_PORT => Some("80".into()),
             ENV_CA_FILE => Some("/tmp/ca.pem".into()),
             ENV_TLS_DOMAIN => Some("api.ate-system.svc".into()),
             ENV_TOKEN => Some("super-secret-jwt".into()),
@@ -862,10 +1083,30 @@ mod tests {
         assert_eq!(full.actor_template, "crucible-agent-v1");
         assert_eq!(full.worker_pool.as_deref(), Some("warm-pool-a"));
         assert_eq!(full.router_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(full.actor_port, 80);
+        assert_eq!(
+            router_host_header("act-1", "custom-space", full.actor_port),
+            "act-1.custom-space.actors.resources.substrate.ate.dev"
+        );
         assert_eq!(full.ca_file.as_deref(), Some("/tmp/ca.pem"));
         assert_eq!(full.tls_domain.as_deref(), Some("api.ate-system.svc"));
         assert_eq!(full.token.as_deref(), Some("super-secret-jwt"));
         assert_eq!(full.token_file.as_deref(), Some("/tmp/token"));
+
+        let bad_port = SubstrateConfig::from_lookup(|k| match k {
+            ENV_ENDPOINT => Some("https://ateapi.substrate.svc:443".into()),
+            ENV_ACTOR_TEMPLATE => Some("crucible-agent-v1".into()),
+            ENV_ACTOR_PORT => Some("0".into()),
+            _ => None,
+        })
+        .expect_err("port 0 must fail closed");
+        assert!(matches!(
+            bad_port,
+            SubstrateError::InvalidConfig {
+                var: ENV_ACTOR_PORT,
+                ..
+            }
+        ));
 
         let dbg = format!("{full:?}");
         assert!(!dbg.contains("super-secret-jwt"));
@@ -886,6 +1127,7 @@ mod tests {
             actor_template: "tmpl".into(),
             worker_pool: None,
             router_url: None,
+            actor_port: DEFAULT_ACTOR_PORT,
             ca_file: Some(ca_path.display().to_string()),
             tls_domain: Some("api.ate-system.svc".into()),
             token: None,
@@ -941,13 +1183,14 @@ mod tests {
             "{\"v\":1,\"kind\":\"log\",\"level\":\"info\",\"label\":\"Token\",\"value\":\"sk-ant-api03-1234567890abcdefghijklmnop\"}\n",
             "{\"v\":1,\"kind\":\"result\",\"subtype\":\"success\",\"stop_reason\":\"end_turn\",\"turns\":1,\"cost_usd\":0.42}\n"
         );
-        let (router_url, seen_hosts) = spawn_fake_router("200 OK", ndjson);
+        let (router_url, seen) = spawn_fake_router("200 OK", ndjson);
         let cfg = SubstrateConfig {
             endpoint,
             atespace: "crucible-test".into(),
             actor_template: "crucible-smoke".into(),
             worker_pool: None,
             router_url: Some(router_url),
+            actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
             tls_domain: None,
             token: Some("tok-123".into()),
@@ -999,11 +1242,11 @@ mod tests {
             Some(AgentEvent::Result { cost_usd, .. }) if (*cost_usd - 0.42).abs() < 1e-9
         ));
         assert_eq!(
-            seen_hosts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_slice(),
-            [router_host_header(&expected_actor, "crucible-test")]
+            seen.lock().unwrap_or_else(|e| e.into_inner()).as_slice(),
+            [(
+                "POST /turn HTTP/1.1".to_owned(),
+                router_host_header(&expected_actor, "crucible-test", DEFAULT_ACTOR_PORT),
+            )]
         );
         assert_eq!(
             fake.calls(),
@@ -1042,6 +1285,7 @@ mod tests {
             actor_template: "crucible-smoke".into(),
             worker_pool: None,
             router_url: None,
+            actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
             tls_domain: None,
             token: None,
@@ -1080,13 +1324,14 @@ mod tests {
     async fn execute_turn_cleans_up_actor_and_fails_closed_on_router_error() {
         let fake = FakeAteApi::default();
         let endpoint = fake.serve().await;
-        let (router_url, _) = spawn_fake_router("500 Internal Server Error", "boom");
+        let (router_url, seen) = spawn_fake_router("500 Internal Server Error", "boom");
         let cfg = SubstrateConfig {
             endpoint,
             atespace: "crucible-test".into(),
             actor_template: "crucible-smoke".into(),
             worker_pool: None,
             router_url: Some(router_url),
+            actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
             tls_domain: None,
             token: None,
@@ -1112,13 +1357,193 @@ mod tests {
         };
         let redactor = Redactor::with_rules(args.secret_rules.clone());
 
-        let err = execute_turn(&cfg, &req, &redactor, &mut |_, _, _| {})
+        let (cost, err) = execute_turn(&cfg, &req, &redactor, &mut |_, _, _| {})
             .await
             .expect_err("router 500 must fail closed");
+        assert_eq!(cost, 0.0);
         assert!(matches!(
             err,
             SubstrateError::RouterStatus { status: 500, .. }
         ));
+        assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "CreateAtespace:crucible-test".to_owned(),
+                format!("CreateActor:{expected_actor}"),
+                format!("ResumeActor:{expected_actor}"),
+                format!("SuspendActor:{expected_actor}"),
+                format!("DeleteActor:{expected_actor}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_retries_transient_router_503_until_ready() {
+        let fake = FakeAteApi::default();
+        let endpoint = fake.serve().await;
+        let ok_body =
+            "{\"v\":1,\"kind\":\"result\",\"subtype\":\"success\",\"turns\":1,\"cost_usd\":0.11}\n";
+        let (router_url, seen) = spawn_fake_router_sequence(vec![
+            FakeRouterResponse {
+                status_line: "503 Service Unavailable".into(),
+                body: "starting".into(),
+                stall_after_body: None,
+            },
+            FakeRouterResponse {
+                status_line: "200 OK".into(),
+                body: ok_body.into(),
+                stall_after_body: None,
+            },
+        ]);
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-smoke".into(),
+            worker_pool: None,
+            router_url: Some(router_url),
+            actor_port: 80,
+            ca_file: None,
+            tls_domain: None,
+            token: None,
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let req = SandboxTurnRequest {
+            turn: &turn,
+            paths: &paths,
+            prompt: "hi",
+            json: true,
+            session: None,
+            deadline: None,
+            disposition: Disposition::Destroy,
+        };
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+        let retry = RouterRetryPolicy {
+            max_attempts: 3,
+            delay: Duration::from_millis(10),
+        };
+
+        let cost = execute_turn_with_retry(&cfg, retry, &req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect("retry succeeds");
+        assert!((cost - 0.11).abs() < 1e-9);
+        assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn execute_turn_enforces_deadline_preserves_partial_cost_and_cleans_up_actor() {
+        let fake = FakeAteApi::default();
+        let endpoint = fake.serve().await;
+        let partial = "{\"v\":1,\"kind\":\"tokens\",\"input\":10,\"output\":20,\"total\":30,\"rate\":null,\"cost_usd\":0.15}\n";
+        let (router_url, _) = spawn_fake_router_sequence(vec![FakeRouterResponse {
+            status_line: "200 OK".into(),
+            body: partial.into(),
+            stall_after_body: Some(Duration::from_secs(2)),
+        }]);
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-smoke".into(),
+            worker_pool: None,
+            router_url: Some(router_url),
+            actor_port: DEFAULT_ACTOR_PORT,
+            ca_file: None,
+            tls_domain: None,
+            token: None,
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let session = SessionTurn {
+            logical_name: "work".into(),
+            provider_id: "sess-deadline-1".into(),
+            completed_turns: 0,
+        };
+        let expected_actor = actor_name_for_key(&session.provider_id);
+        let deadline = Deadline::fixed(Instant::now(), Duration::from_millis(150));
+        let req = SandboxTurnRequest {
+            turn: &turn,
+            paths: &paths,
+            prompt: "slow",
+            json: true,
+            session: Some(&session),
+            deadline,
+            disposition: Disposition::Destroy,
+        };
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+        let retry = RouterRetryPolicy {
+            max_attempts: 1,
+            delay: Duration::from_millis(10),
+        };
+
+        let (cost, err) = execute_turn_with_retry(&cfg, retry, &req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect_err("deadline must fire");
+        assert!(matches!(err, SubstrateError::DeadlineExceeded(_)));
+        assert!((cost - 0.15).abs() < 1e-9, "partial cost={cost}");
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "CreateAtespace:crucible-test".to_owned(),
+                format!("CreateActor:{expected_actor}"),
+                format!("ResumeActor:{expected_actor}"),
+                format!("SuspendActor:{expected_actor}"),
+                format!("DeleteActor:{expected_actor}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_fails_closed_on_nonzero_agent_exit_and_cleans_up_actor() {
+        let fake = FakeAteApi::default();
+        let endpoint = fake.serve().await;
+        let ndjson = concat!(
+            "{\"v\":1,\"kind\":\"meta\",\"model\":\"test-model\"}\n",
+            "{\"v\":1,\"kind\":\"error\",\"error_type\":\"pi\",\"message\":\"missing api key\"}\n",
+            "{\"v\":1,\"kind\":\"exit\",\"code\":1}\n"
+        );
+        let (router_url, _) = spawn_fake_router("200 OK", ndjson);
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-smoke".into(),
+            worker_pool: None,
+            router_url: Some(router_url),
+            actor_port: DEFAULT_ACTOR_PORT,
+            ca_file: None,
+            tls_domain: None,
+            token: None,
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let session = SessionTurn {
+            logical_name: "work".into(),
+            provider_id: "sess-exit-1".into(),
+            completed_turns: 0,
+        };
+        let expected_actor = actor_name_for_key(&session.provider_id);
+        let req = SandboxTurnRequest {
+            turn: &turn,
+            paths: &paths,
+            prompt: "hi",
+            json: true,
+            session: Some(&session),
+            deadline: None,
+            disposition: Disposition::Destroy,
+        };
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+
+        let (cost, err) = execute_turn(&cfg, &req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect_err("nonzero agent exit must fail closed");
+        assert_eq!(cost, 0.0);
+        assert_eq!(err, SubstrateError::AgentExit { code: 1 });
         assert_eq!(
             fake.calls(),
             vec![
@@ -1135,7 +1560,15 @@ mod tests {
     #[ignore = "requires live Agent Substrate ate-api-server (e.g. kind crucible-substrate-spike)"]
     async fn live_substrate_backend_hibernate_resume_destroy_round_trip() {
         let cfg = SubstrateConfig::from_env().expect("CRUCIBLE_SUBSTRATE_* env vars");
-        let args = test_args();
+        let mut args = crate::cli::Cli::parse_from([
+            "crucible",
+            "--agent-backend",
+            "substrate",
+            "--harness",
+            "pi",
+        ])
+        .run;
+        args.secret_rules = crate::testing::secret_rules();
         let turn = args.sandbox_turn();
         let paths = Paths::for_worktree("/tmp/substrate-live-smoke".into(), None);
         let redactor = Redactor::with_rules(args.secret_rules.clone());
@@ -1155,10 +1588,34 @@ mod tests {
             deadline: None,
             disposition: Disposition::Hibernate,
         };
-        let cost_1 = execute_turn(&cfg, &create_req, &redactor, &mut |_, _, _| {})
-            .await
-            .expect("create and hibernate actor");
-        assert_eq!(cost_1, 0.0);
+        let mut events_1 = Vec::new();
+        let res_1 = execute_turn(&cfg, &create_req, &redactor, &mut |_, _, ev| {
+            if let Some(ev) = ev {
+                eprintln!("turn 1 event: {ev:?}");
+                events_1.push(ev.clone());
+            }
+        })
+        .await;
+        if cfg.router_url.is_some() {
+            assert!(
+                matches!(res_1, Ok(_) | Err((_, SubstrateError::AgentExit { .. }))),
+                "unexpected turn 1 failure: {res_1:?}"
+            );
+            assert!(
+                events_1
+                    .iter()
+                    .any(|ev| matches!(ev, AgentEvent::Meta { .. })),
+                "expected streamed Meta event on turn 1, got {events_1:?}"
+            );
+            assert!(
+                events_1
+                    .iter()
+                    .any(|ev| matches!(ev, AgentEvent::Exit { .. })),
+                "expected streamed Exit event on turn 1, got {events_1:?}"
+            );
+        } else {
+            assert_eq!(res_1.expect("create and hibernate actor"), 0.0);
+        }
 
         let second = SessionTurn {
             logical_name: "smoke".into(),
@@ -1174,9 +1631,33 @@ mod tests {
             deadline: None,
             disposition: Disposition::Destroy,
         };
-        let cost_2 = execute_turn(&cfg, &resume_req, &redactor, &mut |_, _, _| {})
-            .await
-            .expect("resume and destroy actor");
-        assert_eq!(cost_2, 0.0);
+        let mut events_2 = Vec::new();
+        let res_2 = execute_turn(&cfg, &resume_req, &redactor, &mut |_, _, ev| {
+            if let Some(ev) = ev {
+                eprintln!("turn 2 event: {ev:?}");
+                events_2.push(ev.clone());
+            }
+        })
+        .await;
+        if cfg.router_url.is_some() {
+            assert!(
+                matches!(res_2, Ok(_) | Err((_, SubstrateError::AgentExit { .. }))),
+                "unexpected turn 2 failure: {res_2:?}"
+            );
+            assert!(
+                events_2
+                    .iter()
+                    .any(|ev| matches!(ev, AgentEvent::Meta { .. })),
+                "expected streamed Meta event on turn 2, got {events_2:?}"
+            );
+            assert!(
+                events_2
+                    .iter()
+                    .any(|ev| matches!(ev, AgentEvent::Exit { .. })),
+                "expected streamed Exit event on turn 2, got {events_2:?}"
+            );
+        } else {
+            assert_eq!(res_2.expect("resume and destroy actor"), 0.0);
+        }
     }
 }

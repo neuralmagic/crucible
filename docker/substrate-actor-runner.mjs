@@ -135,6 +135,178 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "POST" && req.url === "/turn") {
+    let payload;
+    try {
+      const raw = await readBody(req);
+      payload = JSON.parse(raw.toString("utf8"));
+    } catch (err) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: `invalid json: ${err.message}` }));
+      return;
+    }
+
+    if (typeof payload.prompt !== "string") {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "prompt must be a string" }));
+      return;
+    }
+
+    res.writeHead(200, {
+      "content-type": "application/x-ndjson",
+      "transfer-encoding": "chunked",
+      "x-content-type-options": "nosniff",
+    });
+
+    const rawSession =
+      typeof payload.session_id === "string" && payload.session_id.trim()
+        ? payload.session_id.trim()
+        : `ephemeral-${Date.now()}`;
+    const safeSession = rawSession.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
+    const turnRoot = path.join(os.tmpdir(), "crucible-turns", safeSession);
+    const workspaceDir = path.join(turnRoot, "workspace");
+    const piSessionDir = path.join(turnRoot, "pi-sessions");
+    const firstTurn = !fs.existsSync(workspaceDir);
+
+    try {
+      fs.mkdirSync(workspaceDir, { recursive: true });
+      fs.mkdirSync(piSessionDir, { recursive: true });
+      if (firstTurn) {
+        execFileSync("git", ["init", "-q", workspaceDir]);
+        execFileSync("git", ["-C", workspaceDir, "config", "user.email", "actor@crucible.local"]);
+        execFileSync("git", ["-C", workspaceDir, "config", "user.name", "Crucible Actor"]);
+        execFileSync("git", ["-C", workspaceDir, "commit", "--allow-empty", "-q", "-m", "init"]);
+      }
+
+      const harness = typeof payload.harness === "string" && payload.harness ? payload.harness : "pi";
+      const model = typeof payload.model === "string" ? payload.model : "";
+      const env = {
+        ...process.env,
+        ...(payload.env || {}),
+      };
+
+      writeLine(res, { v: 1, kind: "meta", model });
+
+      let bin;
+      let argv;
+      if (harness === "pi") {
+        bin = "pi";
+        argv = ["--mode", "json", "--print", "--session-dir", piSessionDir];
+        if (!firstTurn && fs.readdirSync(piSessionDir).length > 0) {
+          argv.push("--continue");
+        }
+        if (model) {
+          argv.push("--model", model);
+        }
+        argv.push(payload.prompt);
+      } else {
+        bin = harness;
+        argv = ["--print", payload.prompt];
+      }
+
+      const child = spawn(bin, argv, {
+        cwd: workspaceDir,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      let stdoutBuf = "";
+      let stderrTail = "";
+      let emittedResult = false;
+      let emittedError = false;
+      let totalCost = 0;
+
+      const handleStdoutLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let parsed;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          writeLine(res, { v: 1, kind: "log", level: "info", label: harness, value: trimmed });
+          return;
+        }
+        if (parsed && parsed.v === 1 && typeof parsed.kind === "string") {
+          if (parsed.kind === "result") emittedResult = true;
+          if (parsed.kind === "error") emittedError = true;
+          writeLine(res, parsed);
+          return;
+        }
+        if (parsed && typeof parsed.type === "string") {
+          if (parsed.type === "message_end" && parsed.message && parsed.message.usage) {
+            const cost = parsed.message.usage.cost?.total;
+            if (typeof cost === "number" && Number.isFinite(cost)) {
+              totalCost += cost;
+            }
+          }
+          if (parsed.type === "agent_end") {
+            emittedResult = true;
+            writeLine(res, {
+              v: 1,
+              kind: "result",
+              subtype: "success",
+              is_error: false,
+              turns: 1,
+              cost_usd: totalCost,
+            });
+          }
+        }
+      };
+
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString("utf8");
+        let idx;
+        while ((idx = stdoutBuf.indexOf("\n")) !== -1) {
+          const line = stdoutBuf.slice(0, idx);
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          handleStdoutLine(line);
+        }
+      });
+
+      child.stderr.on("data", (chunk) => {
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4000);
+      });
+
+      child.on("close", (code) => {
+        if (stdoutBuf.length > 0) {
+          handleStdoutLine(stdoutBuf);
+        }
+        const exitCode = typeof code === "number" ? code : 1;
+        if (exitCode !== 0 && !emittedError) {
+          writeLine(res, {
+            v: 1,
+            kind: "error",
+            error_type: harness,
+            message: stderrTail.trim() || `${bin} exited with code ${exitCode}`,
+          });
+        }
+        if (!emittedResult && exitCode === 0) {
+          writeLine(res, {
+            v: 1,
+            kind: "result",
+            subtype: "success",
+            is_error: false,
+            turns: 1,
+            cost_usd: totalCost,
+          });
+        }
+        writeLine(res, { v: 1, kind: "exit", code: exitCode });
+        res.end();
+      });
+
+      child.on("error", (err) => {
+        writeLine(res, { v: 1, kind: "error", error_type: harness, message: err.message });
+        writeLine(res, { v: 1, kind: "exit", code: 127 });
+        res.end();
+      });
+    } catch (err) {
+      writeLine(res, { v: 1, kind: "error", error_type: "actor", message: String(err) });
+      writeLine(res, { v: 1, kind: "exit", code: 1 });
+      res.end();
+    }
+    return;
+  }
+
   res.writeHead(404);
   res.end("not found\n");
 });
