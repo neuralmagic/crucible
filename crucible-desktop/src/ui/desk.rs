@@ -90,7 +90,7 @@ pub(crate) fn group_tabs(app: &App, p: &Paint) -> Option<El> {
                     })
                     .on_press(move |app: &mut App| app.page = page)
                     .build(p.k)
-                    .radius(999.0)
+                    .radius(p.pill())
                     .key(format!("group-tabs-{}", page.id()))
                     .view_link(Place::page(page))
             })),
@@ -175,7 +175,7 @@ pub(crate) fn surface(p: &Paint) -> El {
     col()
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
 }
 
 /// `rows` in a scrolling column, divided by hairlines.
@@ -191,7 +191,7 @@ pub(crate) fn list(key: &str, rows: Vec<El>, p: &Paint) -> El {
         .scroll_edge_fade(8.0);
     for (i, r) in rows.into_iter().enumerate() {
         if i > 0 {
-            column = column.child(el().h(p.hair).w_full().fill(p.c.border_muted));
+            column = column.child(el().h(p.hair).w_full().fill(p.lines.seam));
         }
         column = column.child(r);
     }
@@ -203,7 +203,7 @@ pub(crate) fn stacked(key: &str, rows: Vec<El>, p: &Paint) -> El {
     let mut column = col().key(key.to_string()).w_full();
     for (i, r) in rows.into_iter().enumerate() {
         if i > 0 {
-            column = column.child(el().h(p.hair).w_full().fill(p.c.border_muted));
+            column = column.child(el().h(p.hair).w_full().fill(p.lines.seam));
         }
         column = column.child(r);
     }
@@ -247,7 +247,7 @@ pub(crate) fn pills(
                 })
                 .on_press(move |app: &mut App| pick(app, &value))
                 .build(p.k)
-                .radius(999.0)
+                .radius(p.pill())
                 .key(format!(
                     "{key}-{}",
                     label.to_ascii_lowercase().replace(' ', "-")

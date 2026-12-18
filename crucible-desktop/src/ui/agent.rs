@@ -203,7 +203,7 @@ pub(crate) fn panel(font: LogFont, app: &App, p: &Paint) -> El {
                 .px(12.0)
                 .radius(p.k.radius.lg)
                 .fill(p.c.layer_01)
-                .border(p.hair, p.c.border_muted)
+                .border(p.hair, p.lines.panel)
                 .scroll(ScrollSpec { stick_bottom: true })
                 .scroll_edge_fade(12.0)
                 .child(entries),

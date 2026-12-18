@@ -50,6 +50,7 @@ mod secrets;
 mod settings;
 mod shares;
 mod sidebar;
+mod skin;
 mod tasks;
 mod teams;
 mod terminal;
@@ -71,6 +72,8 @@ use crate::session::TaskView;
 use crate::settings::LogFont;
 use crate::ui::detail::detail;
 use crate::ui::sidebar::sidebar;
+use crate::ui::skin::evangelion::art;
+use crate::ui::skin::{Alert, Corners, Dividers, Flair, Links, Meter, Skin};
 use crate::{App, gfx};
 
 /// The band across the top that holds the window buttons and drags the window.
@@ -81,6 +84,31 @@ const TITLE_BAND: f32 = 52.0;
 pub const TRAFFIC_LIGHTS: (f32, f32) = (18.0, 19.0);
 const TITLE: TextStyle = TextStyle::new(20.0, 640.0).lh(26.0).tracking(-0.2);
 const SECTION: TextStyle = TextStyle::new(13.0, 560.0).lh(16.0);
+/// The hairlines between things: clear in a theme that hides its dividers.
+#[derive(Clone, Copy)]
+struct Lines {
+    rule: Color,
+    seam: Color,
+    panel: Color,
+}
+
+impl Lines {
+    fn of(dividers: Dividers, c: &Palette) -> Lines {
+        match dividers {
+            Dividers::Drawn => Lines {
+                rule: c.border_base,
+                seam: c.border_muted,
+                panel: c.border_muted,
+            },
+            Dividers::Hidden => Lines {
+                rule: Color::TRANSPARENT,
+                seam: Color::TRANSPARENT,
+                panel: Color::TRANSPARENT,
+            },
+        }
+    }
+}
+
 struct Paint {
     k: &'static Kit,
     display: &'static str,
@@ -91,7 +119,8 @@ struct Paint {
     pass: Color,
     fail: Color,
     live: Color,
-    retro: Option<theme::Retro>,
+    skin: &'static Skin,
+    lines: Lines,
     hair: f32,
     /// Points the window buttons take at the leading edge; 0 in full screen.
     inset: f32,
@@ -100,16 +129,15 @@ struct Paint {
 }
 
 impl Paint {
-    fn kitsch(&self) -> bool {
-        self.retro.is_some_and(|retro| retro.kitsch)
-    }
-
     fn pill(&self) -> f32 {
-        if self.retro.is_some() { 0.0 } else { 999.0 }
+        match self.skin.corners {
+            Corners::Round => 999.0,
+            Corners::Square => 0.0,
+        }
     }
 
     fn link(&self, label: String, style: TextStyle, ink: Color) -> El {
-        if !self.kitsch() {
+        if self.skin.links == Links::Plain {
             return text(label).font(style).color(ink);
         }
         let span = rune::Span {
@@ -157,8 +185,10 @@ impl Paint {
 }
 
 fn palette(app: &App, cx: &Cx<App>) -> Paint {
-    let retro = theme::Retro::of(app.settings.theme);
-    let dark = retro.is_none() && app.settings.appearance.dark(cx.system_dark());
+    let skin = Skin::of(app.settings.theme);
+    let dark = skin
+        .mode
+        .dark(app.settings.appearance.dark(cx.system_dark()));
     let k = theme::kit(
         app.settings.theme,
         dark,
@@ -175,10 +205,11 @@ fn palette(app: &App, cx: &Cx<App>) -> Paint {
         pass: c.success.fg,
         fail: c.danger.fg,
         live: c.warning.fg,
-        retro,
+        skin,
+        lines: Lines::of(skin.dividers, c),
         hair: 1.0 / cx.env().scale,
         inset: cx.titlebar_inset(),
-        display: retro.map_or(app.settings.display_font.family(), |retro| retro.family),
+        display: skin.face.unwrap_or(app.settings.display_font.family()),
         tune: crate::tune::Tune::read(&app.knobs),
         copied: app
             .copied
@@ -230,7 +261,7 @@ fn live_mark(p: &Paint, size: f32) -> El {
 
 /// A vertical or horizontal hairline in the border colour.
 fn rule(key: &str, vertical: bool, p: &Paint) -> El {
-    let line = el().key(key.to_string()).fill(p.c.border_base);
+    let line = el().key(key.to_string()).fill(p.lines.rule);
     if vertical {
         line.w(p.hair).h_full()
     } else {
@@ -270,7 +301,7 @@ fn tag(label: &str, p: &Paint) -> El {
         .h(18.0 * p.k.text_scale())
         .px(7.0)
         .center_y()
-        .radius(999.0)
+        .radius(p.pill())
         .fill(p.c.layer_02)
         .border(p.hair, p.c.border_muted)
         .child(
@@ -290,7 +321,7 @@ fn flag(label: &str, tone: Tone, glyph: Option<&'static Icon>, p: &Paint) -> El 
         .px(8.0)
         .gap(4.0)
         .center_y()
-        .radius(999.0)
+        .radius(p.pill())
         .fill(s.bg)
         .border(p.hair, s.border)
         .children(glyph.map(|g| icon(g, 12.0).color(s.icon)))
@@ -303,6 +334,9 @@ fn flag(label: &str, tone: Tone, glyph: Option<&'static Icon>, p: &Paint) -> El 
 
 /// A thin bar split into coloured parts; each part is (fraction, colour).
 fn meter(key: &str, parts: &[(f32, Color)], p: &Paint) -> El {
+    if p.skin.meter == Meter::Blocks {
+        return art::level_bars(key, parts, p);
+    }
     let mut bar = row()
         .key(key.to_string())
         .grow(1.0)
@@ -337,7 +371,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .then(|| fx(gfx::GRAIN, gfx::data(Color::WHITE, p.tune.grain), 0.0)),
         )
         .children(
-            p.kitsch()
+            (p.skin.flair == Flair::Homepage)
                 .then(|| fx(gfx::WEBSAFE, [0.0; 4], 0.0).effect_backdrop(true)),
         );
     let window = if let Some(document) = &app.artifacts.expanded {
@@ -448,6 +482,30 @@ fn note(label: &str, p: &Paint) -> El {
 
 fn banner(message: &str, p: &Paint) -> El {
     let s = p.tone(Tone::Danger);
+    let line = text(message.to_string())
+        .font(p.k.ty.ui)
+        .color(s.fg)
+        .grow(1.0)
+        .min_w(0.0)
+        .shrink()
+        .wrap_anywhere()
+        .max_lines(4)
+        .help(message.to_string());
+    let copy = copy(message.to_string(), "banner-copy", p)
+        .label("Copy")
+        .build(p.k)
+        .key("banner-copy");
+    if p.skin.alert == Alert::Emergency {
+        return art::alarm(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(line)
+                .child(copy),
+        );
+    }
     row()
         .key("banner")
         .w_full()
@@ -459,21 +517,6 @@ fn banner(message: &str, p: &Paint) -> El {
         .fill(s.bg)
         .border(p.hair, s.border)
         .child(icon(&oc::WARNING, 14.0).color(s.icon))
-        .child(
-            text(message.to_string())
-                .font(p.k.ty.ui)
-                .color(s.fg)
-                .grow(1.0)
-                .min_w(0.0)
-                .shrink()
-                .wrap_anywhere()
-                .max_lines(4)
-                .help(message.to_string()),
-        )
-        .child(
-            copy(message.to_string(), "banner-copy", p)
-                .label("Copy")
-                .build(p.k)
-                .key("banner-copy"),
-        )
+        .child(line)
+        .child(copy)
 }

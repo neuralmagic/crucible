@@ -10,6 +10,8 @@ use rune::Color;
 use crate::session::{Instance, Stage, TaskState, TaskView};
 use crate::ui::Paint;
 use crate::ui::graph_call::{self, At, Targets};
+use crate::ui::skin::Graph;
+use crate::ui::skin::evangelion::synapse;
 
 pub(crate) fn graph_frame<'a>(tasks: &'a [TaskView], id: &str) -> Option<(At<'a>, &'a TaskView)> {
     let rest = id.strip_prefix('g').or_else(|| id.strip_prefix('b'))?;
@@ -119,6 +121,9 @@ pub(crate) struct Ink {
     running: Swatch,
     skipped: Swatch,
     job: Swatch,
+    fail_line: Color,
+    running_line: Color,
+    skipped_line: Color,
     accent: Color,
     faded: Color,
     critical: Color,
@@ -134,7 +139,7 @@ impl Ink {
             stroke: s.icon,
             text: s.fg,
         };
-        Ink {
+        let ink = Ink {
             pass: swatch(p.c.success),
             fail: swatch(p.c.danger),
             running: swatch(p.c.warning),
@@ -148,12 +153,32 @@ impl Ink {
                 stroke: p.c.border_strong,
                 text: p.c.text_base,
             },
+            fail_line: p.c.danger.icon,
+            running_line: p.c.warning.icon,
+            skipped_line: p.c.border_strong,
             accent: p.c.text_accent,
             faded: p.c.border_muted,
             critical: p.c.text_muted,
             added: p.pass,
             changed: p.c.warning.icon,
             revise: p.c.text_accent,
+        };
+        match p.skin.graph {
+            Graph::Cards => ink,
+            Graph::Synapse => {
+                let slab = Swatch {
+                    fill: Color::TRANSPARENT,
+                    stroke: Color::TRANSPARENT,
+                    text: synapse::label(),
+                };
+                Ink {
+                    pass: slab,
+                    fail: slab,
+                    running: slab,
+                    skipped: slab,
+                    ..ink
+                }
+            }
         }
     }
 }
@@ -351,9 +376,9 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         for (state, s) in [
             ("", card),
             ("_pass", card),
-            ("_fail", card.with(ink.fail.stroke)),
-            ("_running", card.with(ink.running.stroke)),
-            ("_skipped", card.with(ink.skipped.stroke)),
+            ("_fail", card.with(ink.fail_line)),
+            ("_running", card.with(ink.running_line)),
+            ("_skipped", card.with(ink.skipped_line)),
         ] {
             source.push_str(&format!(
                 "  classDef {}{state} fill:{},stroke:{},color:{}\n",
@@ -694,7 +719,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         let ink = match shown.marks.get(&task.name) {
             Some(Edit::Added) => ink.added,
             Some(Edit::Changed) => ink.changed,
-            Some(Edit::Broken) => ink.fail.stroke,
+            Some(Edit::Broken) => ink.fail_line,
             None => continue,
         };
         if hidden(task) || open_frame(i) {
@@ -1066,6 +1091,9 @@ mod tests {
             running: s,
             skipped: s,
             job: s,
+            fail_line: s.stroke,
+            running_line: s.stroke,
+            skipped_line: s.stroke,
             accent: Color::WHITE,
             faded: Color::BLACK,
             critical: Color::WHITE,

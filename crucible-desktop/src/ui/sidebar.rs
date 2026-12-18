@@ -9,6 +9,8 @@ use crate::live::{LaunchStatus, LiveDraft, LivePlaybook, LiveView, Row};
 use crate::model::{PackView, Verdict};
 use crate::net::Down;
 use crate::ui::account::account;
+use crate::ui::skin::Brand;
+use crate::ui::skin::evangelion::art;
 use crate::ui::{Paint, TITLE_BAND, Tone, fx, live_mark, note, rule};
 use crate::{App, Backend, Selection, gfx};
 use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, text};
@@ -122,14 +124,21 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .center_y()
         .gap(6.0)
         .child(logo(app, p))
-        .child(if p.kitsch() {
-            text("Playbooks!")
-                .font(p.display(BRAND.italic()))
-                .color(p.fail)
-        } else {
-            text("Playbooks")
-                .font(p.display(BRAND))
-                .color(p.c.text_base)
+        .children(match p.skin.brand {
+            Brand::Plain => vec![
+                text("Playbooks")
+                    .font(p.display(BRAND))
+                    .color(p.c.text_base),
+            ],
+            Brand::Shout => vec![
+                text("Playbooks!")
+                    .font(p.display(BRAND.italic()))
+                    .color(p.fail),
+            ],
+            Brand::Nerv => art::kanji("坩堝", 16.0, p.fail, p)
+                .into_iter()
+                .chain([text("PLAYBOOKS").font(p.display(BRAND)).color(p.accent)])
+                .collect(),
         });
 
     let band = row()
@@ -226,7 +235,10 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .mb(12.0)
         }))
         .child(head)
-        .child(rule("sidebar-head-rule", false, p))
+        .child(match p.skin.brand {
+            Brand::Plain | Brand::Shout => rule("sidebar-head-rule", false, p),
+            Brand::Nerv => art::band("sidebar-head-rule", 8.0),
+        })
         .child(pack_list(app, p))
         .children((app.backend == Backend::Controller).then(|| pages_nav(app, p)))
         .child(rule("sidebar-foot-rule", false, p))
@@ -364,7 +376,7 @@ fn active_filters(app: &App, p: &Paint) -> Option<El> {
             .icon(&oc::XMARK_SMALL)
             .on_press(move |app: &mut App| app.set_filters(cleared))
             .build(p.k)
-            .radius(999.0)
+            .radius(p.pill())
             .key(format!("filter-on-{}", slug(label)))
     };
     let stored = app.settings.filters;

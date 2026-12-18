@@ -27,10 +27,11 @@ pub enum Theme {
     System,
     Portal,
     Catalog,
+    Evangelion,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 7] = [
+    pub const ALL: [Theme; 8] = [
         Theme::Graphite,
         Theme::Midnight,
         Theme::Ember,
@@ -38,6 +39,7 @@ impl Theme {
         Theme::System,
         Theme::Portal,
         Theme::Catalog,
+        Theme::Evangelion,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +51,7 @@ impl Theme {
             Theme::System => "System",
             Theme::Portal => "Portal",
             Theme::Catalog => "Catalog",
+            Theme::Evangelion => "Evangelion",
         }
     }
 }

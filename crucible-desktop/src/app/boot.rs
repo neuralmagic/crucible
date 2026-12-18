@@ -66,6 +66,7 @@ pub(crate) fn init() -> App {
         packs: Vec::new(),
         playbook_search: TextEdit::new(""),
         filters_open: false,
+        choosing_theme: false,
         selection: None,
         log_search: TextEdit::new(""),
         log_view: LogView::All,

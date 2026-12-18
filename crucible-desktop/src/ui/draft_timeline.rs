@@ -253,7 +253,7 @@ fn subway(graph: &Graph, stations: &[Station<'_>], selected: Option<&str>, p: &P
         .key("timeline-map")
         .radius(p.k.radius.md)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .child(drawing)
 }
 
@@ -357,7 +357,7 @@ fn commit_detail(entry: &DraftHistoryEntry, app: &App, p: &Paint) -> El {
             .min_h(0.0)
             .radius(p.k.radius.md)
             .fill(p.c.layer_01)
-            .border(p.hair, p.c.border_muted)
+            .border(p.hair, p.lines.panel)
             .clip_rounded(p.k.radius.md)
             .child(
                 DiffView::new(

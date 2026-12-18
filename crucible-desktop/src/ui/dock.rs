@@ -260,7 +260,7 @@ fn group_view(
             if app.pane_focus.is_some() && app.focused_pane() == group.active {
                 p.c.text_accent
             } else {
-                p.c.border_muted
+                p.lines.panel
             },
         )
         .clip_rounded(p.k.radius.lg)
@@ -269,7 +269,7 @@ fn group_view(
             tx.live_only();
         })
         .child(bar)
-        .child(el().h(p.hair).w_full().fill(p.c.border_muted))
+        .child(el().h(p.hair).w_full().fill(p.lines.seam))
         .child(
             col()
                 .key(format!("pane-{}", slug(group.active)))

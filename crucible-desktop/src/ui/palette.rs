@@ -106,7 +106,7 @@ pub(crate) fn palette(app: &App, p: &Paint, layer: &mut Vec<El>) {
         .gap(6.0)
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .modal(true, |app: &mut App| app.palette = None)
         .child(input)
         .child(p.k.scroll_bar(list).w_full());

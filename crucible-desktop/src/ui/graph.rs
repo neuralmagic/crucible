@@ -18,6 +18,8 @@ use crate::ui::detail::empty_run;
 use crate::ui::graph_call::{self, Targets};
 use crate::ui::graph_find::{self, Found};
 use crate::ui::graph_source::{Edit, Ink, Shown, edits, graph_frame, graph_node, mermaid_source};
+use crate::ui::skin::Graph;
+use crate::ui::skin::evangelion::synapse;
 use crate::ui::{Paint, Pane};
 use crate::{App, GraphSource};
 
@@ -76,6 +78,12 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
     style.node_border = p.c.border_base;
     style.line = p.c.border_strong;
     style.text = p.c.text_base;
+    if p.skin.graph == Graph::Synapse {
+        style.font.weight = 600.0;
+        style.node_fill = Color::TRANSPARENT;
+        style.node_border = Color::TRANSPARENT;
+        style.text = synapse::label();
+    }
     style.muted = p.c.text_muted;
     let spot_for = |target: &rune_mermaid::Target, spot: El| {
         let pointer = |spot: El, help: String| spot.cursor(rune::Cursor::Pointer).help(help);
@@ -169,7 +177,7 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
         &source,
         &style,
         rune_mermaid::Hover::Edges,
-        style.text.alpha(0.9),
+        p.c.text_base.alpha(0.9),
     );
     let body = match model {
         Some(model) => {
@@ -189,7 +197,13 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
                     })
                     .collect()
             };
-            let drawing = model.draw_with(marks, &decorate);
+            let mut drawing = model.draw_with(marks, &decorate);
+            if p.skin.graph == Graph::Synapse {
+                let [w, h] = drawing.size;
+                let under =
+                    synapse::under(pane.tasks, model.places(), style.node_pad, drawing.size, p);
+                drawing.el = el().size(w, h).child(under).child(drawing.el);
+            }
             canvas(drawing, &found, pane.tasks, app, p)
         }
         None => col().key("graph-fallback").w_full().padding(24.0).child(

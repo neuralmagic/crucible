@@ -160,7 +160,7 @@ pub(in crate::ui::tasks) fn expanded(
                 .padding(10.0)
                 .radius(p.k.radius.md)
                 .fill(p.c.bg_base)
-                .border(p.hair, p.c.border_muted)
+                .border(p.hair, p.lines.panel)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })

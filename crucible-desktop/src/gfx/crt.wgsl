@@ -53,12 +53,16 @@ fn fs(in: VOut) -> @location(0) vec4f {
   var col = vec3f(tap(px + shift).r, mid.g, tap(px - shift).b);
 
   var glow = vec3f(0.0);
+  var lit = 0.0;
   for (var i = 0; i < 8; i++) {
     let a = f32(i) * 0.785398;
     let o = vec2f(cos(a), sin(a));
-    glow += bright(tap(px + o * 3.0 * s).rgb) + bright(tap(px + o * 7.0 * s).rgb) * 0.6;
+    let near = bright(tap(px + o * 3.0 * s).rgb);
+    let far = bright(tap(px + o * 7.0 * s).rgb);
+    glow += near + far * 0.6;
+    lit += smoothstep(0.02, 0.12, luma(near)) + smoothstep(0.02, 0.12, luma(far));
   }
-  col += glow / 12.8 * 1.1;
+  col += glow / 12.8 * 1.1 * (1.0 - smoothstep(0.45, 0.75, lit / 16.0));
 
   let lum = luma(col);
   let on = smoothstep(0.10, 0.30, lum);
@@ -66,7 +70,8 @@ fn fs(in: VOut) -> @location(0) vec4f {
   var dx = abs(uv.x - head);
   dx = min(dx, 1.0 - dx);
   let beam = exp(-dx * dx * 260.0) * u.p.y;
-  col = clamp(mix(vec3f(lum), col, 1.25 + 0.8 * beam * on), vec3f(0.0), vec3f(1.0));
+  col = max(mix(vec3f(lum), col, 1.25 + 0.8 * beam * on), vec3f(0.0));
+  col /= max(1.0, max(col.r, max(col.g, col.b)));
 
   let line = sin(px.y * 3.14159 / max(s, 1.0));
   col *= 1.0 - 0.10 * (0.5 - 0.5 * line);

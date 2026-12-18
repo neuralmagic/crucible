@@ -378,7 +378,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .gap(16.0)
             .pt(4.0)
             .child(rerun_summary(rerun, p))
-            .child(el().h(p.hair).w_full().fill(p.c.border_muted))
+            .child(el().h(p.hair).w_full().fill(p.lines.seam))
             .child(runs_on(app, p, layer))
             .child(ceilings(app, p));
     }
@@ -548,7 +548,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .key(format!("gated-{}", field.name))
                 .w_full()
                 .gap(INDENT - RULE)
-                .child(el().w(RULE).h_full().fill(p.c.border_muted))
+                .child(el().w(RULE).h_full().fill(p.lines.seam))
                 .child(block.grow(1.0).min_w(0.0));
         }
         fields = fields.child(block);
@@ -570,7 +570,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .pt(4.0)
         .children((!editing).then(|| when(app, p)))
         .child(fields)
-        .child(el().h(p.hair).w_full().fill(p.c.border_muted))
+        .child(el().h(p.hair).w_full().fill(p.lines.seam))
         .child(runs_on(app, p, layer))
         .child(ceilings(app, p))
         .children(

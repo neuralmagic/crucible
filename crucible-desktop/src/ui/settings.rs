@@ -3,11 +3,12 @@
 use crate::App;
 use crate::editor::Editor;
 use crate::settings::{Appearance, FontRole, LogFont, TextSize, Theme, UiFont};
+use crate::ui::skin::Mode;
 use crate::ui::{Paint, SECTION, TITLE, TITLE_BAND, about, desk, profiles, rule};
 use rune::{El, Family, TextStyle, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Field, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Field, SegmentedControl, Select, Switch, TextInput};
 
-pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
+pub(crate) fn settings_pane(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let rows = vec![setting_row(
         "VT log pager (libghostty-vt)",
         Switch::new(app.settings.log_pager)
@@ -45,75 +46,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
         .child(settings_section(
             "appearance",
             "Appearance",
-            vec![
-                setting_row(
-                    "Theme",
-                    SegmentedControl::new(
-                        &Theme::ALL.map(|theme| theme.label()),
-                        Theme::ALL.iter().position(|t| *t == app.settings.theme),
-                    )
-                    .label("Theme")
-                    .width(Some(450.0))
-                    .on_pick(|app: &mut App, i: usize, tx: &mut Tx| {
-                        app.settings.set_theme(Theme::ALL[i]);
-                        tx.color_motion(rune::Spring::new(0.35, 0.0));
-                    })
-                    .build(p.k)
-                    .key("theme"),
-                    p,
-                ),
-                rule("appearance-sep", false, p),
-                setting_row(
-                    "Mode",
-                    SegmentedControl::new(
-                        &Appearance::ALL.map(|a| a.label()),
-                        Appearance::ALL
-                            .iter()
-                            .position(|a| *a == app.settings.appearance),
-                    )
-                    .label("Mode")
-                    .width(Some(240.0))
-                    .on_pick(|app: &mut App, i: usize, tx: &mut Tx| {
-                        app.settings.set_appearance(Appearance::ALL[i]);
-                        tx.color_motion(rune::Spring::new(0.35, 0.0));
-                    })
-                    .build(p.k)
-                    .key("mode"),
-                    p,
-                ),
-                rule("zoom-sep", false, p),
-                setting_row(
-                    "Zoom",
-                    SegmentedControl::new(
-                        &crate::settings::ZOOMS.map(|z| format!("{:.0}%", z * 100.0)),
-                        crate::settings::ZOOMS
-                            .iter()
-                            .position(|z| (z - app.settings.zoom).abs() < 0.01),
-                    )
-                    .label("Zoom")
-                    .width(Some(420.0))
-                    .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
-                        app.set_zoom(crate::settings::ZOOMS[i]);
-                    })
-                    .build(p.k)
-                    .key("zoom"),
-                    p,
-                ),
-                rule("compact-graph-sep", false, p),
-                setting_row(
-                    "Compact graph",
-                    Switch::new(app.settings.compact_graph)
-                        .label("Compact graph")
-                        .hide_label()
-                        .on_toggle(|app: &mut App| {
-                            let on = !app.settings.compact_graph;
-                            app.settings.set_compact_graph(on);
-                        })
-                        .build(p.k)
-                        .key("compact-graph-switch"),
-                    p,
-                ),
-            ],
+            appearance_rows(app, p, layer),
             p,
         ))
         .child(settings_section(
@@ -253,6 +186,85 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
                 .children(desk::group_tabs(app, p)),
         )
         .child(p.k.scroll_bar(body).w_full().grow(1.0).min_h(0.0))
+}
+
+fn appearance_rows(app: &App, p: &Paint, layer: &mut Vec<El>) -> Vec<El> {
+    let mut rows = vec![setting_row(
+        "Theme",
+        Select::new("theme", &Theme::ALL.map(Theme::label))
+            .label("Theme")
+            .current(Some(app.settings.theme.label()))
+            .width(200.0)
+            .open(app.choosing_theme)
+            .on_toggle(|app: &mut App| app.choosing_theme = !app.choosing_theme)
+            .on_close(|app: &mut App| app.choosing_theme = false)
+            .on_choose(|app: &mut App, picked: &str, tx: &mut Tx| {
+                if let Some(theme) = Theme::ALL.into_iter().find(|t| t.label() == picked) {
+                    app.settings.set_theme(theme);
+                    tx.color_motion(rune::Spring::new(0.35, 0.0));
+                }
+            })
+            .build(p.k, layer),
+        p,
+    )];
+    if p.skin.mode == Mode::Either {
+        rows.extend([
+            rule("appearance-sep", false, p),
+            setting_row(
+                "Mode",
+                SegmentedControl::new(
+                    &Appearance::ALL.map(|a| a.label()),
+                    Appearance::ALL
+                        .iter()
+                        .position(|a| *a == app.settings.appearance),
+                )
+                .label("Mode")
+                .width(Some(240.0))
+                .on_pick(|app: &mut App, i: usize, tx: &mut Tx| {
+                    app.settings.set_appearance(Appearance::ALL[i]);
+                    tx.color_motion(rune::Spring::new(0.35, 0.0));
+                })
+                .build(p.k)
+                .key("mode"),
+                p,
+            ),
+        ]);
+    }
+    rows.extend([
+        rule("zoom-sep", false, p),
+        setting_row(
+            "Zoom",
+            SegmentedControl::new(
+                &crate::settings::ZOOMS.map(|z| format!("{:.0}%", z * 100.0)),
+                crate::settings::ZOOMS
+                    .iter()
+                    .position(|z| (z - app.settings.zoom).abs() < 0.01),
+            )
+            .label("Zoom")
+            .width(Some(420.0))
+            .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
+                app.set_zoom(crate::settings::ZOOMS[i]);
+            })
+            .build(p.k)
+            .key("zoom"),
+            p,
+        ),
+        rule("compact-graph-sep", false, p),
+        setting_row(
+            "Compact graph",
+            Switch::new(app.settings.compact_graph)
+                .label("Compact graph")
+                .hide_label()
+                .on_toggle(|app: &mut App| {
+                    let on = !app.settings.compact_graph;
+                    app.settings.set_compact_graph(on);
+                })
+                .build(p.k)
+                .key("compact-graph-switch"),
+            p,
+        ),
+    ]);
+    rows
 }
 
 /// A row per command: its first key in a recorder, any others beside it, and a reset when the
@@ -683,7 +695,7 @@ fn settings_section(key: &str, title: &str, rows: Vec<El>, p: &Paint) -> El {
                 .px(16.0)
                 .radius(p.k.radius.lg)
                 .fill(p.c.layer_01)
-                .border(p.hair, p.c.border_muted)
+                .border(p.hair, p.lines.panel)
                 .children(rows),
         )
 }

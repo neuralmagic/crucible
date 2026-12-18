@@ -170,7 +170,7 @@ fn flow_card(flow: &Flow, inspect: &Inspect, p: &Paint) -> El {
             if picked {
                 p.c.text_accent
             } else {
-                p.c.border_muted
+                p.lines.panel
             },
         )
         .child(head)
@@ -259,9 +259,9 @@ fn pick_chips(task: &TaskView, shown: Option<&Pick>, p: &Paint) -> El {
             .h(22.0 * p.k.text_scale())
             .px(9.0)
             .center_y()
-            .radius(999.0)
+            .radius(p.pill())
             .fill(if on { p.c.bg_accent } else { p.c.layer_02 })
-            .border(p.hair, p.c.border_muted)
+            .border(p.hair, p.lines.panel)
             .hover(p.c.hover)
             .focusable(true)
             .on_press(move |app: &mut App| app.run.inspect.pick = Some(pick.clone()))
@@ -292,7 +292,7 @@ pub(crate) fn json_box(tree: El, p: &Paint) -> El {
         .padding(8.0)
         .radius(p.k.radius.md)
         .fill(p.c.bg_base)
-        .border(p.hair, p.c.border_muted)
+        .border(p.hair, p.lines.panel)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
