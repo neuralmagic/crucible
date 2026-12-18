@@ -69,12 +69,62 @@ impl Paths {
         }
     }
 
-    /// The run's buildit socket: in its state dir, building from its workspace.
+    /// The run's buildit socket: in its state dir. buildit reads the checkout and, for a block
+    /// worktree, the per-instance worktrees under the state dir, so its root is the common
+    /// parent when the two are siblings.
     pub fn buildit_socket(&self) -> crate::openshell::buildit::RunSocket {
         crate::openshell::buildit::RunSocket {
             local_run_id: None,
             path: self.state.join("buildit.sock"),
-            workdir: self.workspace.clone(),
+            workdir: self.buildit_root(),
         }
+    }
+
+    /// The directory buildit may read: the checkout, widened to the parent when the state dir
+    /// sits beside it and block worktrees are created there.
+    fn buildit_root(&self) -> PathBuf {
+        match (self.workspace.parent(), self.state.parent()) {
+            (Some(sibling), Some(state_parent))
+                if sibling == state_parent
+                    && !sibling.as_os_str().is_empty()
+                    && sibling != Path::new("/") =>
+            {
+                sibling.to_path_buf()
+            }
+            _ => self.workspace.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(workspace: &str, state: &str) -> Paths {
+        Paths::for_manifest(workspace.into(), state.into(), Path::new("/pack"), None)
+    }
+
+    #[test]
+    fn buildit_reads_the_checkout_and_sibling_block_worktrees() {
+        let p = paths("/pack/workspace", "/pack/state");
+        assert_eq!(p.buildit_socket().workdir, Path::new("/pack"));
+    }
+
+    #[test]
+    fn buildit_stays_on_the_checkout_when_state_is_elsewhere() {
+        let p = paths("/srv/checkout", "/var/lib/crucible/state");
+        assert_eq!(p.buildit_socket().workdir, Path::new("/srv/checkout"));
+    }
+
+    #[test]
+    fn buildit_does_not_widen_to_the_filesystem_root() {
+        let p = paths("/workspace", "/state");
+        assert_eq!(p.buildit_socket().workdir, Path::new("/workspace"));
+    }
+
+    #[test]
+    fn buildit_keeps_a_checkout_that_already_contains_the_state_dir() {
+        let p = paths("/run", "/run/state");
+        assert_eq!(p.buildit_socket().workdir, Path::new("/run"));
     }
 }

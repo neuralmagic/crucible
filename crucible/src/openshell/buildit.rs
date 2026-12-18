@@ -472,12 +472,12 @@ mod tests {
     }
 
     #[test]
-    fn the_runs_own_socket_sits_in_its_state_dir_and_builds_from_its_workspace() {
+    fn the_runs_own_socket_sits_in_its_state_dir_and_reaches_the_checkout_and_blocks() {
         let dir = std::path::Path::new("/runs/r1/pack");
         let paths = crate::paths::Paths::for_manifest(dir.join("ws"), dir.join("state"), dir, None);
         let socket = paths.buildit_socket();
         assert_eq!(socket.path, dir.join("state/buildit.sock"));
-        assert_eq!(socket.workdir, dir.join("ws"));
+        assert_eq!(socket.workdir, dir);
         let s = site(ISSUER, None);
         let run = RunSite {
             run_id: "r",
@@ -495,7 +495,7 @@ mod tests {
         );
         assert!(
             args.windows(2)
-                .any(|w| w == ["--socket-workdir", "/runs/r1/pack/ws"])
+                .any(|w| w == ["--socket-workdir", "/runs/r1/pack"])
         );
         let args = buildit(&s).args(&run, "/p").unwrap();
         assert!(!args.iter().any(|a| a.starts_with("--socket")), "{args:?}");
