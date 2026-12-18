@@ -12,7 +12,7 @@ use crate::plan::exec::dispatch::{Exempt, run_batch_with_retries, run_one};
 use crate::plan::exec::engine_settled::{decide_from_output, reduce_top_k, settles_in_engine};
 use crate::plan::exec::fanout::{dispatch_node, per_element_deps, settle_stopped};
 use crate::plan::exec::frame::{
-    FrameId, Opened, ROOT, Unit, open_decision, poll_decision, settled_event,
+    FrameId, Opened, ROOT, Unit, open_decision, poll_decision, settle_result, settled_event,
 };
 use crate::plan::exec::halt::{Overrun, RunHalt};
 use crate::plan::exec::handler;
@@ -30,7 +30,7 @@ use crate::plan::ir::{
     declared_questions,
 };
 use crate::plan::machine::{BlockedReason, TaskEvent};
-use crate::plan::task_runner::{Staged, TaskRunner, settle_result};
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::decision_request::RunEvidence;
 use crucible_contract::session::TaskStatus;
 

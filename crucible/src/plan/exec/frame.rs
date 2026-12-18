@@ -16,7 +16,7 @@ use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{ITEM_INPUT, Isolation, ItemKey, Stage, Task, TaskName, ValidPlan, aligned};
 use crate::plan::machine::{BlockMachine, BlockedReason, TaskEvent, TaskMachine};
-use crate::plan::task_runner::Staged;
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::TransportCause;
 use crucible_contract::decision::{CompiledQuestion, Question, QuestionId};
 use crucible_contract::decision_request::{OpenRequest, RunEvidence};
@@ -496,6 +496,27 @@ pub(crate) fn settled_event(r: &TaskResult) -> TaskEvent {
             .as_ref()
             .map_or(TaskEvent::Failed, BlockedReason::event),
         _ => TaskEvent::Failed,
+    }
+}
+
+/// Fold a runner's post-settle refusal into a task result. A passing task whose checkpoint could
+/// not be recorded becomes a failure carrying the reason, and its state machine event follows.
+pub(crate) fn settle_result(
+    runner: &mut dyn TaskRunner,
+    task: &Task,
+    result: &mut TaskResult,
+    event: &mut TaskEvent,
+) {
+    let passed = result.status == TaskStatus::Pass;
+    if let Err(reason) = runner.settled(task, passed) {
+        if passed {
+            result.status = TaskStatus::Fail;
+            *event = TaskEvent::Failed;
+        }
+        result.note = Some(match result.note.take() {
+            Some(note) if !note.is_empty() => format!("{note}; {reason}"),
+            _ => reason,
+        });
     }
 }
 

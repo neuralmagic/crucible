@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::exec::dispatch::run_one;
-use crate::plan::exec::frame::FrameId;
+use crate::plan::exec::frame::{FrameId, settle_result};
 use crate::plan::exec::handler;
 use crate::plan::exec::inputs::settled_entry;
 use crate::plan::exec::run_ledger::RunLedger;
@@ -16,7 +16,7 @@ use crate::plan::exec::types::{
 };
 use crate::plan::ir::{REVISION_INPUT, ReviseLoop, Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, TaskEvent};
-use crate::plan::task_runner::{Staged, TaskRunner, settle_result};
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::session::TaskStatus;
 
 struct RoundRow<'p> {

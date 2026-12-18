@@ -10,7 +10,7 @@ use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
 use crate::plan::exec::dispatch::{Exempt, run_batch_with_retries, run_one};
 use crate::plan::exec::engine_settled::{decide_from_output, settles_in_engine};
-use crate::plan::exec::frame::{Frame, FrameId, Visible};
+use crate::plan::exec::frame::{Frame, FrameId, Visible, settle_result};
 use crate::plan::exec::halt::RunHalt;
 use crate::plan::exec::inputs::{note_unparsed, route_files, settled_entry};
 use crate::plan::exec::run_ledger::RunLedger;
@@ -24,7 +24,7 @@ use crate::plan::ir::{
     declared_questions,
 };
 use crate::plan::machine::{BlockedReason, TaskEvent};
-use crate::plan::task_runner::{Staged, TaskRunner, settle_result};
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::decision::{Question, QuestionId};
 use crucible_contract::session::TaskStatus;
 

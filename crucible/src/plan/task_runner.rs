@@ -2,14 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crucible_contract::session::TaskStatus;
 use serde_json::Value;
 
 use crate::plan::admission::{Admission, Lane, Refusal};
 use crate::plan::attempt::{Attempt, BatchItem};
-use crate::plan::exec::TaskResult;
 use crate::plan::ir::{Task, TaskName};
-use crate::plan::machine::TaskEvent;
 
 /// A producer staged for a task: the name the task reads it under, and the execution it names.
 #[derive(Clone, Debug)]
@@ -75,26 +72,5 @@ pub trait TaskRunner {
             .iter()
             .map(|b| admission.run(b, |lane| self.run(b.task, b.attempt, &b.inputs, Some(lane))))
             .collect()
-    }
-}
-
-/// Fold a runner's post-settle refusal into a task result. A passing task whose checkpoint could
-/// not be recorded becomes a failure carrying the reason, and its state machine event follows.
-pub(crate) fn settle_result(
-    runner: &mut dyn TaskRunner,
-    task: &Task,
-    result: &mut TaskResult,
-    event: &mut TaskEvent,
-) {
-    let passed = result.status == TaskStatus::Pass;
-    if let Err(reason) = runner.settled(task, passed) {
-        if passed {
-            result.status = TaskStatus::Fail;
-            *event = TaskEvent::Failed;
-        }
-        result.note = Some(match result.note.take() {
-            Some(note) if !note.is_empty() => format!("{note}; {reason}"),
-            _ => reason,
-        });
     }
 }
