@@ -55,10 +55,10 @@ impl TaskRunner for Traced<'_> {
         self.inner.stage(task, producers)
     }
 
-    fn settled(&mut self, task: &Task, passed: bool) {
+    fn settled(&mut self, task: &Task, passed: bool) -> Result<(), String> {
         self.trace
             .push(json!({"settled": task.name.0, "passed": passed}));
-        self.inner.settled(task, passed);
+        self.inner.settled(task, passed)
     }
 
     fn budget_left(&mut self, usd: f64) {

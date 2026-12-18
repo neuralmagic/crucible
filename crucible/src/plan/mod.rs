@@ -39,6 +39,7 @@ pub mod task_runner;
 pub mod term_img;
 pub mod workflow;
 pub mod workspace_runner;
+pub mod workspace_state;
 pub mod worktree;
 
 /// The exit code of a run that finished with an invalid verdict, or ended at setup. It is not a

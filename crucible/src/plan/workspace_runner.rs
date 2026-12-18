@@ -19,6 +19,7 @@ use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem};
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::{Isolation, Task, TaskKind, TaskName};
 use crate::plan::task_runner::{Staged, TaskRunner};
+use crate::plan::workspace_state::{GitMemorySeed, WorkspaceState, block_worktree};
 
 /// Runs one attempt of one task in the root prepared for it.
 pub trait Dispatch: Sync {
@@ -179,6 +180,7 @@ pub struct WorkspaceRunner<D> {
     /// memory is per task; false for the scored loop, which owns the same repository for
     /// keep/discard of whole candidates and would find per-task commits in the middle of it.
     pub commit_per_task: bool,
+    pub workspace_state: WorkspaceState,
     /// Bytes captured by this run so far. C-TASK-FILES bounds the run, not any one task: a
     /// pipeline capturing a little at every stage can still fill a disk.
     pub captured_bytes: AtomicU64,
@@ -197,6 +199,13 @@ impl<D> WorkspaceRunner<D> {
     pub fn take_over(&mut self) {
         self.captured_bytes =
             AtomicU64::new(tree_bytes(CapturedFiles::new(&self.paths.state).root()));
+    }
+
+    pub fn begin_git_memory(&mut self, seed: GitMemorySeed) -> anyhow::Result<()> {
+        if !self.commit_per_task {
+            return Ok(());
+        }
+        self.workspace_state.begin_git_memory(&self.paths, seed)
     }
 }
 
@@ -226,6 +235,19 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         inputs: &BTreeMap<TaskName, Value>,
         lane: Option<&Lane<'_>>,
     ) -> Attempt {
+        if let Some(key) = &task.block_worktree {
+            if let Err(e) =
+                self.workspace_state
+                    .prepare_block_attempt(&self.paths, key, attempt, None)
+            {
+                return Attempt::transport(TransportCause::Workspace, e);
+            }
+        } else if task.isolation.is_none()
+            && self.commit_per_task
+            && let Err(e) = self.workspace_state.prepare_main_attempt(attempt)
+        {
+            return Attempt::transport(TransportCause::Workspace, e);
+        }
         let deadline = lane.and_then(Lane::deadline);
         run_task(
             &Cx {
@@ -256,15 +278,7 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
     /// than remembering what it made, so a worktree an interrupted process left behind is
     /// reused by its resumed execution and removed once that execution settles.
     fn keep_worktrees(&mut self, live: &BTreeSet<String>) {
-        let keep: BTreeSet<String> = live.iter().map(|key| worktree_name(key)).collect();
-        let Ok(entries) = std::fs::read_dir(self.paths.state.join(BLOCK_WORKTREES)) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if !keep.contains(entry.file_name().to_string_lossy().as_ref()) {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
+        self.workspace_state.keep_worktrees(&self.paths, live);
     }
 
     /// Record what this task's ancestors declared, for [`run_task`] to lay down under
@@ -302,40 +316,15 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
     /// An isolated task contributes nothing either way. Its worktree is discarded by contract
     /// and only its declared output continues, so there is no workspace change to record. A
     /// task in a block execution's worktree records into that worktree instead.
-    fn settled(&mut self, task: &Task, passed: bool) {
+    fn settled(&mut self, task: &Task, passed: bool) -> Result<(), String> {
         if !self.commit_per_task || task.isolation.is_some() {
-            return;
+            return Ok(());
         }
-        let block_root;
-        let workspace = match &task.block_worktree {
-            Some(key) => {
-                block_root = block_worktree(&self.paths, key);
-                if !block_root.join(".git").exists() {
-                    return;
-                }
-                &block_root
-            }
-            None => &self.paths.workspace,
-        };
-        let outcome = if passed {
-            crucible_vcs::git_memory::snapshot(
-                workspace,
-                &crucible_vcs::git_memory::task_label(&task.name.0),
-            )
-            .map(|_| ())
-        } else {
-            crucible_vcs::vcs::head_sha(workspace)
-                .and_then(|head| crucible_vcs::git_memory::restore(workspace, &head, &[]))
-        };
-        if let Err(error) = outcome {
-            // Git memory failing is worth saying out loud: a resumed run rebuilds from these
-            // commits, so a silent miss here is a silent gap there.
-            eprintln!(
-                "[{}] git memory ({}) failed: {error:#}",
-                task.name,
-                if passed { "commit" } else { "discard" }
-            );
+        let outcome = self.workspace_state.settle(&self.paths, task, passed);
+        if outcome.is_err() && passed {
+            CapturedFiles::new(&self.paths.state).drop(task);
         }
+        outcome
     }
 
     /// Isolated tasks that are ready together run concurrently, each in its own worktree.
@@ -351,7 +340,7 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         // block worktree.
         let needs_clone = batch.len() > 1
             && batch.iter().any(|b| match &b.task.block_worktree {
-                Some(key) => !block_worktree(&self.paths, key).join(".git").exists(),
+                Some(key) => !self.workspace_state.is_block_open(&self.paths, key),
                 None => b.task.isolation == Some(Isolation::Worktree),
             });
         let pending = if needs_clone {
@@ -368,6 +357,19 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         } else {
             None
         };
+        let mut block_errors: BTreeMap<TaskName, String> = BTreeMap::new();
+        for b in batch {
+            if let Some(key) = &b.task.block_worktree
+                && let Err(e) = self.workspace_state.prepare_block_attempt(
+                    &self.paths,
+                    key,
+                    b.attempt,
+                    pending.as_deref(),
+                )
+            {
+                block_errors.insert(b.task.name.clone(), e);
+            }
+        }
         let budget_left = self.budget_left;
         let (dispatch, paths, frozen_injects, captured_bytes, staged, param_files) = (
             &self.dispatch,
@@ -380,6 +382,9 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         let parent_span = tracing::Span::current();
         admission.run_all(batch, |b, lane| {
             let _parent = parent_span.enter();
+            if let Some(err) = block_errors.get(&b.task.name) {
+                return Attempt::transport(TransportCause::Workspace, err.clone());
+            }
             run_task(
                 &Cx {
                     dispatch,
@@ -507,9 +512,6 @@ fn run_attempt_inner<D: Dispatch>(
     };
     if let Some(key) = &task.block_worktree {
         let worktree = block_worktree(paths, key);
-        if let Err(e) = open_block_worktree(&paths.workspace, &worktree, pending) {
-            return Attempt::transport(TransportCause::Workspace, e);
-        }
         if let Err(e) = materialize_inputs(&paths.state, &worktree, staged, param_files) {
             return Attempt::transport(TransportCause::Workspace, e);
         }
@@ -795,46 +797,6 @@ fn prepare_and_run<D: Dispatch>(
         cost_usd: out.cost_usd,
         repairs: out.repairs,
     }
-}
-
-/// Where block executions' worktrees live, under the run's state.
-const BLOCK_WORKTREES: &str = "plan-blocks";
-
-fn block_worktree(paths: &Paths, key: &str) -> PathBuf {
-    paths.state.join(BLOCK_WORKTREES).join(worktree_name(key))
-}
-
-fn worktree_name(key: &str) -> String {
-    let digest = crucible_contract::artifact::content_digest(key.as_bytes());
-    format!("block-{}", digest.trim_start_matches("sha256:"))
-}
-
-/// Make a block execution's worktree on its first task: a clone of the workspace as it stands,
-/// whose remotes are the workspace's own, so its tasks fetch and push where a task in the
-/// workspace would.
-fn open_block_worktree(
-    workspace: &Path,
-    worktree: &Path,
-    pending: Option<&str>,
-) -> Result<(), String> {
-    if worktree.join(".git").exists() {
-        return Ok(());
-    }
-    let parent = worktree.parent().unwrap_or(worktree);
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("creating the block worktree root failed: {e}"))?;
-    let pending = match pending {
-        Some(p) => p.to_owned(),
-        None => crate::plan::worktree::capture_diff(workspace)
-            .map_err(|e| format!("capturing the workspace's uncommitted state failed: {e:#}"))?,
-    };
-    let made = crate::plan::worktree::setup(workspace, worktree, &pending)
-        .and_then(|()| crate::plan::worktree::mirror_workspace(workspace, worktree));
-    if let Err(e) = made {
-        let _ = std::fs::remove_dir_all(worktree);
-        return Err(format!("block worktree setup failed: {e:#}"));
-    }
-    Ok(())
 }
 
 fn task_worktree_name(name: &TaskName) -> String {

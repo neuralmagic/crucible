@@ -101,30 +101,61 @@ impl SandboxDir {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workspace {
-    Openshell { workdir: SandboxDir },
+    Openshell {
+        workdir: SandboxDir,
+    },
     // a local directory standing in for the sandbox, for tests and dev
-    Local { dir: PathBuf },
+    Local {
+        dir: PathBuf,
+        extra_roots: Vec<PathBuf>,
+    },
+}
+
+/// A validated build context resolved against either the primary workspace or an explicit extra
+/// root (such as a block worktree root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedContext {
+    Primary(RelPath),
+    Extra { root: PathBuf, rel: RelPath },
+}
+
+impl ResolvedContext {
+    pub fn rel(&self) -> &RelPath {
+        match self {
+            Self::Primary(rel) | Self::Extra { rel, .. } => rel,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.rel().as_str()
+    }
 }
 
 impl Workspace {
-    /// The context a build names: a subdirectory of the workspace, or for a local workspace an
-    /// absolute path inside it as well.
-    pub fn context(&self, raw: &str) -> Result<RelPath> {
+    pub fn local(dir: PathBuf) -> Self {
+        Self::Local {
+            dir,
+            extra_roots: Vec::new(),
+        }
+    }
+
+    pub fn resolve_context(&self, raw: &str) -> Result<ResolvedContext> {
         let path = Path::new(raw);
-        let (Workspace::Local { dir }, true) = (self, path.is_absolute()) else {
-            return RelPath::parse(raw);
+        let (Workspace::Local { dir, extra_roots }, true) = (self, path.is_absolute()) else {
+            return Ok(ResolvedContext::Primary(RelPath::parse(raw)?));
         };
-        let real = dir
-            .canonicalize()
-            .with_context(|| format!("resolving the workspace {}", dir.display()))?;
-        let rel = path
-            .strip_prefix(dir)
-            .or_else(|_| path.strip_prefix(&real))
-            .map_err(|_| anyhow!("context {raw} is outside the workspace {}", dir.display()))?;
-        RelPath::parse(
-            rel.to_str()
-                .ok_or_else(|| anyhow!("path {raw:?} is not utf-8"))?,
-        )
+        if let Ok(rel) = strip_local_root(dir, path, raw) {
+            return Ok(ResolvedContext::Primary(rel));
+        }
+        for root in extra_roots {
+            if let Ok(rel) = strip_local_root(root, path, raw) {
+                return Ok(ResolvedContext::Extra {
+                    root: root.clone(),
+                    rel,
+                });
+            }
+        }
+        bail!("context {raw} is outside the workspace {}", dir.display())
     }
 
     pub fn fetch_context(&self, name: &SandboxName, ctx: &RelPath, dest: &Path) -> Result<()> {
@@ -140,19 +171,19 @@ impl Workspace {
                 ])?;
                 sanitize(dest)
             }
-            Workspace::Local { dir } => {
-                let mut at = dir.clone();
-                for part in ctx.as_str().split('/') {
-                    at.push(part);
-                    if fs::symlink_metadata(&at)
-                        .with_context(|| format!("reading {}", ctx.as_str()))?
-                        .is_symlink()
-                    {
-                        bail!("the context {} goes through a symlink", ctx.as_str());
-                    }
-                }
-                stage_local(&at, dest)
-            }
+            Workspace::Local { dir, .. } => fetch_local_context(dir, ctx, dest),
+        }
+    }
+
+    pub fn fetch_resolved_context(
+        &self,
+        name: &SandboxName,
+        ctx: &ResolvedContext,
+        dest: &Path,
+    ) -> Result<()> {
+        match ctx {
+            ResolvedContext::Primary(rel) => self.fetch_context(name, rel, dest),
+            ResolvedContext::Extra { root, rel } => fetch_local_context(root, rel, dest),
         }
     }
 
@@ -167,7 +198,7 @@ impl Workspace {
                 &results.to_string_lossy(),
                 &format!("{}/{RESULTS_DIR}/", workdir.0),
             ]),
-            Workspace::Local { dir } => {
+            Workspace::Local { dir, .. } => {
                 let id = results
                     .file_name()
                     .ok_or_else(|| anyhow!("results dir {} has no name", results.display()))?;
@@ -184,6 +215,33 @@ impl Workspace {
             }
         }
     }
+}
+
+fn strip_local_root(root: &Path, path: &Path, raw: &str) -> Result<RelPath> {
+    let real = root.canonicalize().ok();
+    let rel = path
+        .strip_prefix(root)
+        .ok()
+        .or_else(|| real.as_deref().and_then(|r| path.strip_prefix(r).ok()))
+        .ok_or_else(|| anyhow!("context {raw} is outside the workspace {}", root.display()))?;
+    RelPath::parse(
+        rel.to_str()
+            .ok_or_else(|| anyhow!("path {raw:?} is not utf-8"))?,
+    )
+}
+
+fn fetch_local_context(root: &Path, ctx: &RelPath, dest: &Path) -> Result<()> {
+    let mut at = root.to_path_buf();
+    for part in ctx.as_str().split('/') {
+        at.push(part);
+        if fs::symlink_metadata(&at)
+            .with_context(|| format!("reading {}", ctx.as_str()))?
+            .is_symlink()
+        {
+            bail!("the context {} goes through a symlink", ctx.as_str());
+        }
+    }
+    stage_local(&at, dest)
 }
 
 fn openshell(args: &[&str]) -> Result<()> {
@@ -302,6 +360,7 @@ fn trim_git(git: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::sandbox::ResolvedContext;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -346,10 +405,8 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let w = work.path();
         let real = w.canonicalize().unwrap();
-        let local = Workspace::Local {
-            dir: w.to_path_buf(),
-        };
-        let at = |raw: &str| local.context(raw).map(|r| r.as_str().to_string());
+        let local = Workspace::local(w.to_path_buf());
+        let at = |raw: &str| local.resolve_context(raw).map(|r| r.as_str().to_string());
         assert_eq!(at("svc/api").unwrap(), "svc/api");
         assert_eq!(at(&format!("{}/svc/api", w.display())).unwrap(), "svc/api");
         assert_eq!(
@@ -371,8 +428,8 @@ mod tests {
         let sandbox = Workspace::Openshell {
             workdir: SandboxDir::parse("/sandbox/w").unwrap(),
         };
-        assert_eq!(sandbox.context("svc").unwrap().as_str(), "svc");
-        assert!(sandbox.context("/sandbox/w/svc").is_err());
+        assert_eq!(sandbox.resolve_context("svc").unwrap().as_str(), "svc");
+        assert!(sandbox.resolve_context("/sandbox/w/svc").is_err());
     }
 
     #[test]
@@ -397,9 +454,7 @@ mod tests {
         symlink(w.join("secret"), w.join("svc/abs")).unwrap();
         symlink("up", w.join("svc/via-up")).unwrap();
         symlink("svc", w.join("linked")).unwrap();
-        let ws = Workspace::Local {
-            dir: w.to_path_buf(),
-        };
+        let ws = Workspace::local(w.to_path_buf());
         let name = SandboxName::parse("sb").unwrap();
         let out = tempfile::tempdir().unwrap();
         let dest = out.path().join("ctx");
@@ -470,9 +525,7 @@ mod tests {
         touch(&repo.join(".git/hooks/post-checkout"), "s3cret");
         let head = git(&repo, &["rev-parse", "HEAD"]);
 
-        let ws = Workspace::Local {
-            dir: w.to_path_buf(),
-        };
+        let ws = Workspace::local(w.to_path_buf());
         let out = tempfile::tempdir().unwrap();
         let dest = out.path().join("ctx");
         ws.fetch_context(
@@ -518,9 +571,7 @@ mod tests {
             let work = tempfile::tempdir().unwrap();
             fs::create_dir_all(work.path().join(at).parent().unwrap()).unwrap();
             symlink(elsewhere.path(), work.path().join(at)).unwrap();
-            let ws = Workspace::Local {
-                dir: work.path().to_path_buf(),
-            };
+            let ws = Workspace::local(work.path().to_path_buf());
             assert!(ws.publish(&name, &results).is_err(), "{at}");
             assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1, "{at}");
         }
@@ -529,11 +580,51 @@ mod tests {
         let planted = work.path().join(".buildit/buildit-1/out/a.txt");
         fs::create_dir_all(planted.parent().unwrap()).unwrap();
         symlink(&victim, &planted).unwrap();
-        let ws = Workspace::Local {
-            dir: work.path().to_path_buf(),
-        };
+        let ws = Workspace::local(work.path().to_path_buf());
         ws.publish(&name, &results).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
         assert_eq!(fs::read_to_string(&planted).unwrap(), "new");
+    }
+
+    #[test]
+    fn extra_roots_admit_block_worktrees_without_exposing_sibling_state() {
+        let pack = tempfile::tempdir().unwrap();
+        let ws_dir = pack.path().join("workspace");
+        let state_dir = pack.path().join("state");
+        let blocks_dir = state_dir.join("plan-blocks");
+        let block_ctx = blocks_dir.join("block-abc/svc");
+        touch(&ws_dir.join("svc/Dockerfile"), "FROM main");
+        touch(&block_ctx.join("Dockerfile"), "FROM block");
+        touch(&state_dir.join("session.jsonl"), "secret");
+        touch(&pack.path().join("crucible.toml"), "manifest");
+
+        let ws = Workspace::Local {
+            dir: ws_dir.clone(),
+            extra_roots: vec![blocks_dir.clone()],
+        };
+        let resolved = ws.resolve_context(&block_ctx.to_string_lossy()).unwrap();
+        assert_eq!(
+            resolved,
+            ResolvedContext::Extra {
+                root: blocks_dir,
+                rel: RelPath::parse("block-abc/svc").unwrap(),
+            }
+        );
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("ctx");
+        ws.fetch_resolved_context(&SandboxName::parse("loop").unwrap(), &resolved, &dest)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("Dockerfile")).unwrap(),
+            "FROM block"
+        );
+
+        for forbidden in [
+            state_dir.to_string_lossy().into_owned(),
+            state_dir.join("files").to_string_lossy().into_owned(),
+            pack.path().to_string_lossy().into_owned(),
+        ] {
+            assert!(ws.resolve_context(&forbidden).is_err(), "{forbidden}");
+        }
     }
 }

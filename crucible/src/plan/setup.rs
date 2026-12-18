@@ -133,15 +133,29 @@ impl Loaded {
     /// The runner over this run's workspace, and the manifest it was built from.
     pub fn runner<D>(self, dispatch: D) -> Result<(WorkspaceRunner<D>, Manifest)> {
         let frozen_injects = self.manifest.frozen_inject_pairs(&self.manifest_dir)?;
+        let injects: Vec<(PathBuf, PathBuf)> = self
+            .manifest
+            .workspace
+            .injects(&self.manifest_dir)?
+            .into_iter()
+            .map(|i| (self.manifest_dir.join(&i.src), PathBuf::from(&i.dst)))
+            .collect();
+        let keep_extra = self.manifest.workspace.carried_paths();
         // A playbook's git memory is per task; the scored loop owns the same repository for
         // keep/discard of whole candidates and must not find per-task commits inside an iteration.
         let commit_per_task = self.manifest.workflow.is_some();
+        let mut workspace_state =
+            crate::plan::workspace_state::WorkspaceState::new(keep_extra, injects);
+        if commit_per_task && self.paths.workspace.join(".git").exists() {
+            workspace_state.track_main(&self.paths)?;
+        }
         Ok((
             WorkspaceRunner {
                 dispatch,
                 paths: self.paths,
                 frozen_injects,
                 commit_per_task,
+                workspace_state,
                 captured_bytes: std::sync::atomic::AtomicU64::new(0),
                 staged: Default::default(),
                 param_files: self.param_files,

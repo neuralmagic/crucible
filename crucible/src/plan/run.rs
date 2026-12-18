@@ -20,6 +20,7 @@ use crate::plan::resume::RunStart;
 use crate::plan::setup::Start;
 use crate::plan::task_runner::TaskRunner;
 use crate::plan::workspace_runner::{Dispatch, WorkspaceRunner};
+use crate::plan::workspace_state::GitMemorySeed;
 
 #[derive(Debug, thiserror::Error)]
 #[error("plan did not reach a valid verdict ({exit})")]
@@ -283,10 +284,14 @@ pub fn parse_params(pairs: &[String]) -> Result<BTreeMap<String, String>> {
 
 /// Keep the run's task commits beside its other evidence, so a rerun can replay them.
 fn record_git_memory(paths: &Paths) -> Result<()> {
-    let start = RunStart::read(&paths.state)?;
-    let commits = crucible_vcs::git_memory::task_commits(&paths.workspace, &start.base)?;
     let fetched = crate::workspace::fetched_blobs(&paths.workspace)?;
-    crate::plan::rerun::write_git_memory(&paths.state, &start, &commits, &fetched)?;
+    let dir = paths.state.join(crate::plan::rerun::GIT_MEMORY_DIR);
+    if dir.join("tasks.json").exists() {
+        crate::plan::rerun::write_fetched_blobs(&paths.state, &fetched)?;
+    } else {
+        let start = RunStart::read(&paths.state)?;
+        crate::plan::rerun::write_git_memory(&paths.state, &start, &[], &fetched)?;
+    }
     Ok(())
 }
 
@@ -302,7 +307,7 @@ fn start_rerun(
     run: &str,
     plan: &ValidPlan,
     rerun: &Rerun,
-) -> Result<Prior> {
+) -> Result<(Prior, GitMemorySeed)> {
     let dir = match &rerun.parent {
         ParentRef::Dir(dir) => {
             let same =
@@ -331,8 +336,16 @@ fn start_rerun(
         .restore_captured(&parent, &paths.state)
         .context("restoring the parent's captured files")?;
     let tree = crucible_vcs::git_memory::tree_of(&paths.workspace, &base)?.unwrap_or_default();
-    RunStart::begin(run, base, tree, plan, loaded.variant.clone()).write(&paths.state)?;
-    Ok(seeded.prior)
+    let start = RunStart::begin(run, base, tree, plan, loaded.variant.clone());
+    start.write(&paths.state)?;
+    Ok((
+        seeded.prior,
+        GitMemorySeed {
+            start,
+            commits,
+            fetched,
+        },
+    ))
 }
 
 pub fn run<E: Engine>(
@@ -437,6 +450,7 @@ pub fn run<E: Engine>(
                 }
                 engine.configure_dispatch(&mut prepared.dispatch, &plan);
                 reporter = Some(prepared.dispatch.clone());
+                let mut memory_seed: Option<GitMemorySeed> = None;
                 match (resumed, &rerun) {
                     (Some(resumed), _) => {
                         resumed.continues(run, &plan, variant.as_ref())?;
@@ -448,10 +462,20 @@ pub fn run<E: Engine>(
                         )?);
                         resuming = true;
                         prepared.take_over();
+                        if !prior.as_ref().is_some_and(|p| p.shut_down) {
+                            memory_seed = Some(GitMemorySeed {
+                                start: resumed,
+                                commits: Vec::new(),
+                                fetched: Vec::new(),
+                            });
+                        }
                     }
                     (None, Some(rerun)) => {
-                        prior = Some(start_rerun(m, &loaded, &prepared.paths, run, &plan, rerun)?);
+                        let (seeded_prior, seed) =
+                            start_rerun(m, &loaded, &prepared.paths, run, &plan, rerun)?;
+                        prior = Some(seeded_prior);
                         prepared.take_over();
+                        memory_seed = Some(seed);
                     }
                     (None, None) if playbook => {
                         let workspace = &prepared.paths.workspace;
@@ -459,9 +483,18 @@ pub fn run<E: Engine>(
                             .context("reading the workspace's starting commit")?;
                         let tree = crucible_vcs::git_memory::tree_of(workspace, &base)?
                             .unwrap_or_default();
-                        RunStart::begin(run, base, tree, &plan, variant.clone()).write(&state)?;
+                        let start = RunStart::begin(run, base, tree, &plan, variant.clone());
+                        start.write(&state)?;
+                        memory_seed = Some(GitMemorySeed {
+                            start,
+                            commits: Vec::new(),
+                            fetched: Vec::new(),
+                        });
                     }
                     (None, None) => {}
+                }
+                if let Some(seed) = memory_seed {
+                    prepared.begin_git_memory(seed)?;
                 }
                 let f = std::fs::OpenOptions::new()
                     .create(true)

@@ -452,6 +452,40 @@ pub fn write_git_memory(
     std::fs::rename(&staging, &dir).map_err(io(&dir))
 }
 
+pub fn append_git_memory(
+    state: &Path,
+    tasks: &mut Vec<String>,
+    commit: &TaskCommit,
+) -> Result<(), RerunError> {
+    let dir = state.join(GIT_MEMORY_DIR);
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| RerunError::Read { path, source }
+    };
+    let patch_path = dir.join(format!("{:06}.patch", tasks.len()));
+    std::fs::write(&patch_path, &commit.patch).map_err(io(&patch_path))?;
+    let mut updated = tasks.clone();
+    updated.push(commit.task.clone());
+    let tmp_index = dir.join(format!("{GIT_MEMORY_INDEX}.tmp"));
+    let index = dir.join(GIT_MEMORY_INDEX);
+    std::fs::write(&tmp_index, serde_json::json!(updated).to_string()).map_err(io(&tmp_index))?;
+    std::fs::rename(&tmp_index, &index).map_err(io(&index))?;
+    *tasks = updated;
+    Ok(())
+}
+
+pub fn write_fetched_blobs(state: &Path, fetched: &[String]) -> Result<(), RerunError> {
+    let dir = state.join(GIT_MEMORY_DIR);
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| RerunError::Read { path, source }
+    };
+    let tmp = dir.join(format!("{FETCHED_BLOBS}.tmp"));
+    let blobs = dir.join(FETCHED_BLOBS);
+    std::fs::write(&tmp, fetched.join("\n")).map_err(io(&tmp))?;
+    std::fs::rename(&tmp, &blobs).map_err(io(&blobs))
+}
+
 /// Read the git memory a run wrote under `state`.
 pub fn read_git_memory(state: &Path) -> Result<Vec<TaskCommit>, RerunError> {
     let dir = state.join(GIT_MEMORY_DIR);

@@ -16,6 +16,25 @@ use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::TaskRunner;
 use crucible_contract::session::{TaskRepair, TaskStatus};
 
+pub(crate) fn settle_result(
+    runner: &mut dyn TaskRunner,
+    task: &Task,
+    result: &mut TaskResult,
+    event: &mut TaskEvent,
+) {
+    let passed = result.status == TaskStatus::Pass;
+    if let Err(reason) = runner.settled(task, passed) {
+        if passed {
+            result.status = TaskStatus::Fail;
+            *event = TaskEvent::Failed;
+        }
+        result.note = Some(match result.note.take() {
+            Some(note) if !note.is_empty() => format!("{note}; {reason}"),
+            _ => reason,
+        });
+    }
+}
+
 /// The lanes of one dispatch, by name, that the run's ceilings hold apart from the rest.
 #[derive(Default)]
 pub(crate) struct Exempt {

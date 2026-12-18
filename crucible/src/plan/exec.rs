@@ -3493,8 +3493,9 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn settled(&mut self, task: &Task, passed: bool) {
+        fn settled(&mut self, task: &Task, passed: bool) -> Result<(), String> {
             self.log.push(format!("settled {} {passed}", task.name));
+            Ok(())
         }
     }
 

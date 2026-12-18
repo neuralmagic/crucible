@@ -44,9 +44,11 @@ pub trait TaskRunner {
     }
 
     /// Called once per task after it settles, with whether it passed. A runner that owns
-    /// durable state records what a passing task did and drops what a failing one did; the
-    /// default keeps nothing, which is what a stateless runner wants.
-    fn settled(&mut self, _task: &Task, _passed: bool) {}
+    /// durable state records what a passing task did and drops what a failing one did. A
+    /// refusal fails the task: the work it did is not part of the run's state.
+    fn settled(&mut self, _task: &Task, _passed: bool) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Called as the run proceeds with the block executions still open, so a runner that keeps a
     /// worktree per execution can remove the ones that settled. The default keeps none.
