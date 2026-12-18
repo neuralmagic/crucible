@@ -233,7 +233,13 @@ impl WorkRuntime for AteApiGrpcRuntime {
         let name = actor_name_for_run(&spec.run_id);
         let _ = self
             .client
-            .create_actor(&self.atespace, &name, &self.atespace, &spec.actor_template)
+            .create_actor(crucible::ateapi::CreateActorSpec {
+                atespace: &self.atespace,
+                name: &name,
+                template_namespace: &self.atespace,
+                template_name: &spec.actor_template,
+                worker_pool: spec.worker_pool.as_deref(),
+            })
             .await
             .context("creating substrate actor via ateapi")?;
         Ok(ActorId::new(name))

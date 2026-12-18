@@ -54,6 +54,12 @@ pub enum ManifestError {
         refusal: crate::sandbox::CapabilityRefusal,
     },
     #[error(
+        "[agent.sandbox.{name}] cannot project secret {secret:?} into a substrate actor; \
+         Agent Substrate enforces zero credentials inside the sandbox — inject credentials at \
+         atenet-egress or external brokers instead"
+    )]
+    SandboxSubstrateSecret { name: String, secret: String },
+    #[error(
         "[agent.sandbox.{name}] names secret {secret:?}, which no [[secret]] declares with an env \
          projection; a file secret reaches a sandbox only through a relay listed in `relays`"
     )]

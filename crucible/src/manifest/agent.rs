@@ -127,6 +127,9 @@ pub struct SandboxProfile {
     /// Agent Substrate `ActorTemplate` name when `backend = "substrate"`.
     #[serde(default)]
     pub actor_template: Option<String>,
+    /// Optional Agent Substrate `WorkerPool` name (e.g. a `gvisor` or `microvm` pool).
+    #[serde(default)]
+    pub worker_pool: Option<String>,
     /// `[[secret]]` names. Empty passes no declared secret in.
     #[serde(default)]
     pub secrets: Vec<String>,
@@ -192,6 +195,12 @@ pub(crate) fn validate_sandboxes(
             });
             if !projected {
                 return Err(ManifestError::SandboxSecret {
+                    name: name.clone(),
+                    secret: secret.clone(),
+                });
+            }
+            if effective_backend == AgentBackend::Substrate {
+                return Err(ManifestError::SandboxSubstrateSecret {
                     name: name.clone(),
                     secret: secret.clone(),
                 });
@@ -600,6 +609,7 @@ mod tests {
             [agent.sandbox.triage]
             backend = "substrate"
             actor_template = "crucible-actor"
+            worker_pool = "thin-gvisor"
             endpoints = ["api.anthropic.com:443:read-write"]
 
             [agent.sandbox.codegen]
@@ -622,6 +632,10 @@ mod tests {
             Some("crucible-actor")
         );
         assert_eq!(
+            m.agent.sandbox["triage"].worker_pool.as_deref(),
+            Some("thin-gvisor")
+        );
+        assert_eq!(
             m.agent.sandbox["codegen"].backend,
             Some(AgentBackend::Openshell)
         );
@@ -637,6 +651,7 @@ mod tests {
         let parse = |body: &str| {
             toml::from_str::<Manifest>(&format!(
                 "[repo]\npath = \".\"\n[agent]\nbackend = \"openshell\"\ngoal = \"g\"\n\
+                 [[secret]]\nname = \"jira\"\nenv = \"JIRA_TOKEN\"\n\
                  [[agent.relay]]\ndest = \".kube/config\"\ntemplate = \"k\"\n{body}\n"
             ))
             .expect("parses")
@@ -677,5 +692,15 @@ mod tests {
         )
         .expect_err("substrate refuses read_only_paths");
         assert!(bad_ro.to_string().contains("fs_confinement"), "{bad_ro:#}");
+
+        let bad_secret = parse(
+            "[agent.sandbox.triage]\nbackend = \"substrate\"\nactor_template = \"crucible-actor\"\n\
+             secrets = [\"jira\"]",
+        )
+        .expect_err("substrate refuses in-sandbox secret projection");
+        assert!(
+            bad_secret.to_string().contains("zero credentials"),
+            "{bad_secret:#}"
+        );
     }
 }

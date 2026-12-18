@@ -113,6 +113,14 @@ pub(crate) fn enter_sandbox(args: &mut Args, name: &str) -> Result<(), SandboxEr
     {
         args.substrate_actor_template = Some(template.to_string());
     }
+    if let Some(pool) = profile
+        .worker_pool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.substrate_worker_pool = Some(pool.to_string());
+    }
     for endpoint in profile.endpoints {
         if !args.openshell.endpoints.contains(&endpoint) {
             args.openshell.endpoints.push(endpoint);

@@ -183,6 +183,16 @@ pub struct AteApiConfig {
     pub bearer_token: Option<String>,
 }
 
+/// Parameters for creating one Agent Substrate actor via [`AteApiClient::create_actor`].
+#[derive(Clone, Copy, Debug)]
+pub struct CreateActorSpec<'a> {
+    pub atespace: &'a str,
+    pub name: &'a str,
+    pub template_namespace: &'a str,
+    pub template_name: &'a str,
+    pub worker_pool: Option<&'a str>,
+}
+
 /// Typed gRPC client for `ateapi.Control`.
 #[derive(Clone, Debug)]
 pub struct AteApiClient {
@@ -272,31 +282,25 @@ impl AteApiClient {
         }
     }
 
-    pub async fn create_actor(
-        &self,
-        atespace: &str,
-        name: &str,
-        template_namespace: &str,
-        template_name: &str,
-    ) -> Result<Actor> {
+    pub async fn create_actor(&self, spec: CreateActorSpec<'_>) -> Result<Actor> {
         self.unary(
             "/ateapi.Control/CreateActor",
             CreateActorRequest {
                 actor: Some(Actor {
                     metadata: Some(ResourceMetadata {
-                        atespace: atespace.to_owned(),
-                        name: name.to_owned(),
+                        atespace: spec.atespace.to_owned(),
+                        name: spec.name.to_owned(),
                         uid: String::new(),
                         version: 0,
                     }),
-                    actor_template_namespace: template_namespace.to_owned(),
-                    actor_template_name: template_name.to_owned(),
+                    actor_template_namespace: spec.template_namespace.to_owned(),
+                    actor_template_name: spec.template_name.to_owned(),
                     status: 0,
                     ateom_pod_namespace: String::new(),
                     ateom_pod_name: String::new(),
                     ateom_pod_ip: String::new(),
                     latest_snapshot_info: None,
-                    worker_pool_name: String::new(),
+                    worker_pool_name: spec.worker_pool.unwrap_or_default().to_owned(),
                 }),
             },
         )
@@ -365,7 +369,7 @@ impl AteApiClient {
 
 #[cfg(test)]
 mod tests {
-    use crate::ateapi::{ActorPhase, AteApiClient, AteApiConfig};
+    use crate::ateapi::{ActorPhase, AteApiClient, AteApiConfig, CreateActorSpec};
 
     /// Live kind smoke test: create an actor on `ate-api-server`, suspend it to a Zstd snapshot in
     /// `rustfs`, resume it onto the warm gVisor `WorkerPool`, and delete it.
@@ -401,7 +405,13 @@ mod tests {
 
         let name = format!("smoke-{}", std::process::id());
         let created = client
-            .create_actor(&atespace, &name, &atespace, &template)
+            .create_actor(CreateActorSpec {
+                atespace: &atespace,
+                name: &name,
+                template_namespace: &atespace,
+                template_name: &template,
+                worker_pool: None,
+            })
             .await
             .expect("create actor");
         eprintln!(

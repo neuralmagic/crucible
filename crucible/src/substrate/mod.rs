@@ -4,12 +4,14 @@
 //! `SuspendActor`, `ResumeActor`, `DeleteActor`) and optionally streams turn output from
 //! `atenet-router` (`POST /turn`). Every failure is redacted and fails closed.
 
-use std::collections::BTreeMap;
+pub(crate) mod egress;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use crucible::ateapi::{ActorPhase, AteApiClient, AteApiConfig};
+use crucible::ateapi::{ActorPhase, AteApiClient, AteApiConfig, CreateActorSpec};
 use crucible::deadline::Deadline;
 use crucible::manifest::AgentBackend;
 use crucible::sandbox::{Disposition, SandboxCapabilities};
@@ -20,6 +22,8 @@ use crate::agent::agent_session::SessionTurn;
 use crate::agent::event::{AgentEvent, RawStream, cost_of};
 use crate::agent::sandbox::{SandboxBackend, SandboxTurnRequest};
 use crate::agent::turn::{TurnFailure, TurnOutcome};
+use crate::args::SandboxTurn;
+use crate::substrate::egress::{EgressCompileError, SubstrateEgressPolicy};
 
 pub(crate) const ENV_ENDPOINT: &str = "CRUCIBLE_SUBSTRATE_ENDPOINT";
 pub(crate) const ENV_ATESPACE: &str = "CRUCIBLE_SUBSTRATE_ATESPACE";
@@ -38,6 +42,17 @@ const DEFAULT_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccou
 const ACTOR_HOST_DOMAIN: &str = "actors.resources.substrate.ate.dev";
 const ROUTER_TURN_PATH: &str = "/turn";
 const ROUTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const CREDENTIAL_ENV_DENYLIST: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GCP_ADC_ACCESS_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+];
 
 /// Bounded readiness retry settings for `atenet-router` `POST /turn`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +141,8 @@ pub(crate) enum SubstrateError {
     },
     #[error("agent inside substrate actor exited with code {code}")]
     AgentExit { code: i32 },
+    #[error(transparent)]
+    Egress(#[from] EgressCompileError),
     #[error("{}", .0.note())]
     DeadlineExceeded(Deadline),
 }
@@ -139,12 +156,13 @@ impl SubstrateConfig {
     pub(crate) fn from_lookup(
         lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Self, SubstrateError> {
-        Self::from_lookup_with_template(lookup, None)
+        Self::from_lookup_with_overrides(lookup, None, None)
     }
 
-    pub(crate) fn from_lookup_with_template(
+    pub(crate) fn from_lookup_with_overrides(
         mut lookup: impl FnMut(&str) -> Option<String>,
         template_override: Option<&str>,
+        worker_pool_override: Option<&str>,
     ) -> Result<Self, SubstrateError> {
         let endpoint = non_empty(lookup(ENV_ENDPOINT))
             .ok_or(SubstrateError::MissingConfig { var: ENV_ENDPOINT })?;
@@ -168,11 +186,13 @@ impl SubstrateConfig {
             },
             None => DEFAULT_ACTOR_PORT,
         };
+        let worker_pool = non_empty(worker_pool_override.map(str::to_owned))
+            .or_else(|| non_empty(lookup(ENV_WORKER_POOL)));
         Ok(Self {
             endpoint,
             atespace,
             actor_template,
-            worker_pool: non_empty(lookup(ENV_WORKER_POOL)),
+            worker_pool,
             router_url: non_empty(lookup(ENV_ROUTER_URL)),
             actor_port,
             ca_file: non_empty(lookup(ENV_CA_FILE)),
@@ -182,15 +202,20 @@ impl SubstrateConfig {
         })
     }
 
-    pub(crate) fn from_env_with_template(
+    pub(crate) fn from_env_with_overrides(
         template_override: Option<&str>,
+        worker_pool_override: Option<&str>,
     ) -> Result<Self, SubstrateError> {
-        Self::from_lookup_with_template(|key| std::env::var(key).ok(), template_override)
+        Self::from_lookup_with_overrides(
+            |key| std::env::var(key).ok(),
+            template_override,
+            worker_pool_override,
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn from_env() -> Result<Self, SubstrateError> {
-        Self::from_env_with_template(None)
+        Self::from_env_with_overrides(None, None)
     }
 
     pub(crate) fn to_ateapi_config(&self) -> Result<AteApiConfig, SubstrateError> {
@@ -300,12 +325,13 @@ async fn ensure_actor_running(
             .map_err(|err| ateapi_err("GetActor", err))?
     } else {
         match client
-            .create_actor(
-                &cfg.atespace,
-                actor_name,
-                &cfg.atespace,
-                &cfg.actor_template,
-            )
+            .create_actor(CreateActorSpec {
+                atespace: &cfg.atespace,
+                name: actor_name,
+                template_namespace: &cfg.atespace,
+                template_name: &cfg.actor_template,
+                worker_pool: cfg.worker_pool.as_deref(),
+            })
             .await
         {
             Ok(actor) => actor,
@@ -402,6 +428,33 @@ struct RouterTarget<'a> {
     retry: RouterRetryPolicy,
 }
 
+/// Scrub credentials before sending env vars into a Substrate actor. Substrate enforces zero
+/// credentials in the sandbox; outbound auth is injected at `atenet-egress`.
+pub(crate) fn filtered_turn_env(
+    turn: &SandboxTurn<'_>,
+    redactor: &Redactor,
+) -> BTreeMap<String, String> {
+    let declared_secret_envs: BTreeSet<&str> =
+        turn.relayed_secrets.values().map(String::as_str).collect();
+    let mut out = BTreeMap::new();
+    for (key, val) in turn.agent.env {
+        let is_denied_name = declared_secret_envs.contains(key.as_str())
+            || CREDENTIAL_ENV_DENYLIST
+                .iter()
+                .any(|deny| key.eq_ignore_ascii_case(deny));
+        let matches_redactor = redactor.text(val) != val.as_str();
+        if is_denied_name || matches_redactor {
+            tracing::warn!(
+                key = key.as_str(),
+                "stripped credential env var at substrate zero-credential boundary"
+            );
+            continue;
+        }
+        out.insert(key.clone(), val.clone());
+    }
+    out
+}
+
 async fn stream_router_turn(
     target: RouterTarget<'_>,
     req: &SandboxTurnRequest<'_>,
@@ -414,13 +467,7 @@ async fn stream_router_turn(
         target.router_url.trim_end_matches('/')
     );
     let host_header = router_host_header(target.actor_name, target.atespace, target.actor_port);
-    let env: BTreeMap<&str, &str> = req
-        .turn
-        .agent
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let env = filtered_turn_env(req.turn, redactor);
     let payload = serde_json::json!({
         "prompt": req.prompt,
         "json": req.json,
@@ -535,6 +582,27 @@ pub(crate) async fn execute_turn_with_retry(
     redactor: &Redactor,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
 ) -> Result<f64, (f64, SubstrateError)> {
+    let actor_name = match req.session {
+        Some(session) => actor_name_for_key(&session.provider_id),
+        None => actor_name_for_key(&uuid::Uuid::now_v7().to_string()),
+    };
+    let egress = SubstrateEgressPolicy::compile(
+        &cfg.atespace,
+        &actor_name,
+        req.turn.openshell,
+        req.turn.agent.harness,
+    )
+    .map_err(|err| (0.0, SubstrateError::from(err)))?;
+    tracing::info!(
+        atespace = cfg.atespace.as_str(),
+        actor = actor_name.as_str(),
+        worker_pool = cfg.worker_pool.as_deref().unwrap_or(""),
+        allow_rules = egress.allow.len(),
+        deny_rules = egress.deny.len(),
+        egress_digest = egress.digest().as_str(),
+        "compiled atenet-egress policy for substrate actor"
+    );
+
     let ateapi_cfg = cfg.to_ateapi_config().map_err(|err| (0.0, err))?;
     let deadline = req.deadline.as_ref();
 
@@ -555,10 +623,6 @@ pub(crate) async fn execute_turn_with_retry(
     .await
     .map_err(|err| (0.0, err))?;
 
-    let actor_name = match req.session {
-        Some(session) => actor_name_for_key(&session.provider_id),
-        None => actor_name_for_key(&uuid::Uuid::now_v7().to_string()),
-    };
     let is_resume = req.session.is_some_and(SessionTurn::is_resume);
 
     with_deadline(
@@ -640,7 +704,10 @@ impl SandboxBackend for SubstrateSandboxBackend {
         sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
     ) -> TurnOutcome {
         let redactor = Redactor::with_rules(req.turn.secret_rules.clone());
-        let cfg = match SubstrateConfig::from_env_with_template(req.turn.substrate_actor_template) {
+        let cfg = match SubstrateConfig::from_env_with_overrides(
+            req.turn.substrate_actor_template,
+            req.turn.substrate_worker_pool,
+        ) {
             Ok(cfg) => cfg,
             Err(err) => return fail_turn(0.0, &redactor, TransportCause::Gateway, err, sink),
         };
@@ -758,6 +825,7 @@ mod tests {
         calls: Vec<String>,
         actors: HashMap<String, Actor>,
         bearer_headers: Vec<Option<String>>,
+        created_pools: Vec<String>,
     }
 
     #[derive(Clone, Default)]
@@ -878,6 +946,7 @@ mod tests {
                                 actor.status = ActorPhase::Suspended as i32;
                                 let mut st = this.lock();
                                 st.calls.push(format!("CreateActor:{name}"));
+                                st.created_pools.push(actor.worker_pool_name.clone());
                                 st.actors.insert(name, actor.clone());
                                 async move { Ok(tonic::Response::new(actor)) }
                             }),
@@ -1128,15 +1197,38 @@ mod tests {
         assert!(!dbg.contains("super-secret-jwt"));
         assert!(dbg.contains("<redacted>"));
 
-        let from_profile = SubstrateConfig::from_lookup_with_template(
+        let from_profile = SubstrateConfig::from_lookup_with_overrides(
             |k| match k {
                 ENV_ENDPOINT => Some("https://ateapi.substrate.svc:443".into()),
                 _ => None,
             },
             Some("crucible-actor-profile"),
+            Some("thick-microvm"),
         )
-        .expect("profile actor_template satisfies required template");
+        .expect("profile actor_template and worker_pool satisfy config");
         assert_eq!(from_profile.actor_template, "crucible-actor-profile");
+        assert_eq!(from_profile.worker_pool.as_deref(), Some("thick-microvm"));
+    }
+
+    #[test]
+    fn filtered_turn_env_strips_declared_denied_and_redacted_secrets() {
+        let mut args = test_args();
+        args.relayed_secrets
+            .insert("jira".into(), "JIRA_API_TOKEN".into());
+        args.env = vec![
+            ("RUST_LOG".into(), "info".into()),
+            ("JIRA_API_TOKEN".into(), "plain-jira-token".into()),
+            ("ANTHROPIC_API_KEY".into(), "anything".into()),
+            (
+                "CUSTOM_LEAK".into(),
+                "sk-ant-api03-1234567890abcdefghijklmnop".into(),
+            ),
+        ];
+        let turn = args.sandbox_turn();
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+        let env = crate::substrate::filtered_turn_env(&turn, &redactor);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env.get("RUST_LOG").map(String::as_str), Some("info"));
     }
 
     #[test]
@@ -1214,7 +1306,7 @@ mod tests {
             endpoint,
             atespace: "crucible-test".into(),
             actor_template: "crucible-smoke".into(),
-            worker_pool: None,
+            worker_pool: Some("microvm-pool".into()),
             router_url: Some(router_url),
             actor_port: DEFAULT_ACTOR_PORT,
             ca_file: None,
@@ -1291,6 +1383,7 @@ mod tests {
                 .and_then(Option::as_deref),
             Some("Bearer tok-123")
         );
+        assert_eq!(fake.lock().created_pools.as_slice(), ["microvm-pool"]);
     }
 
     #[tokio::test]

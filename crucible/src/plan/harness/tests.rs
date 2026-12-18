@@ -115,6 +115,7 @@ fn enter_sandbox_switches_backend_per_task_for_mixed_workflows() {
         crate::manifest::agent::SandboxProfile {
             backend: Some(crate::manifest::AgentBackend::Substrate),
             actor_template: Some("crucible-actor".into()),
+            worker_pool: Some("thick-microvm".into()),
             mcp: vec!["jira".into()],
             endpoints: vec!["api.anthropic.com:443:read-write".into()],
             ..Default::default()
@@ -141,6 +142,10 @@ fn enter_sandbox_switches_backend_per_task_for_mixed_workflows() {
     assert_eq!(
         triage.substrate_actor_template.as_deref(),
         Some("crucible-actor")
+    );
+    assert_eq!(
+        triage.substrate_worker_pool.as_deref(),
+        Some("thick-microvm")
     );
     assert!(relay_dests(&triage).is_empty());
     assert!(triage.openshell.binaries.is_empty());
