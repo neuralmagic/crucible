@@ -20,7 +20,7 @@ use crate::agent::harness::{
 };
 use crate::agent::inference::{InferenceEnv, WireApi};
 use crate::args::TurnAgent;
-use crate::knobs::Harness;
+use crate::knobs::{Harness, ReasoningEffort};
 use crate::turn_trace::{self, GenAiRecord, ToolCall, ToolInvocation};
 use crucible::harness::{HarnessSpec, OPENCODE_EXPORT as EXPORT};
 use crucible_harness::line::LineFormat;
@@ -98,9 +98,14 @@ fn local_export_path() -> std::path::PathBuf {
 
 /// Render `opencode.json`: every permission allowed, the turn's model under its provider (a
 /// keyed endpoint as `crucible`: the URL, its API family, and the env var the key is read from;
-/// Vertex as opencode's own provider carrying the project and region), and each of the turn's MCP
-/// servers as a remote server.
-fn config_json(model: &str, endpoint: &ApiEndpoint, servers: &[McpServer<'_>]) -> String {
+/// Vertex as opencode's own provider carrying the project and region) with its reasoning effort,
+/// and each of the turn's MCP servers as a remote server.
+fn config_json(
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    endpoint: &ApiEndpoint,
+    servers: &[McpServer<'_>],
+) -> String {
     let keyed = |npm: &str, base_url: &str, key_env: &str| {
         json!({
             "npm": npm,
@@ -138,7 +143,17 @@ fn config_json(model: &str, endpoint: &ApiEndpoint, servers: &[McpServer<'_>]) -
             }),
         ),
     };
-    provider["models"] = json!({ model: { "name": model } });
+    let mut entry = json!({ "name": model });
+    if let Some(effort) = effort {
+        // opencode hands a model's options to its provider SDK, and each SDK reads effort
+        // under its own key; one it does not know is dropped without an error.
+        let key = match endpoint {
+            ApiEndpoint::OpenAi { .. } => "reasoningEffort",
+            ApiEndpoint::Anthropic { .. } | ApiEndpoint::Vertex(_) => "effort",
+        };
+        entry["options"] = json!({ key: effort.as_flag() });
+    }
+    provider["models"] = json!({ model: entry });
     let mut cfg = json!({
         "$schema": "https://opencode.ai/config.json",
         "model": model_ref(model, endpoint),
@@ -187,6 +202,7 @@ impl Backend for OpenCode {
     ) -> Option<String> {
         Some(config_json(
             agent.model,
+            agent.reasoning_effort,
             &api_endpoint(agent.model, inference, agent.env),
             servers,
         ))
@@ -624,6 +640,64 @@ mod tests {
         assert_eq!(p["options"]["baseURL"], "https://api.anthropic.com");
         assert_eq!(p["options"]["apiKey"], "{env:ANTHROPIC_API_KEY}");
         assert_eq!(v["model"], format!("crucible/{}", a.model()));
+    }
+
+    #[test]
+    fn config_sends_the_effort_as_reasoning_effort_to_an_openai_speaking_endpoint() {
+        let mut a = args();
+        a.model = Some("qwen-3-8-27b".to_string());
+        a.reasoning_effort = Some(ReasoningEffort::High);
+        let seeds = seed_files(&a.turn_agent(), &[], &custom_endpoint());
+        let v: Value = serde_json::from_str(&seeds[0].content).expect("valid json");
+        let m = &v["provider"]["crucible"]["models"]["qwen-3-8-27b"];
+        assert_eq!(m["name"], "qwen-3-8-27b");
+        assert_eq!(m["options"]["reasoningEffort"], "high");
+    }
+
+    #[test]
+    fn config_sends_the_effort_as_effort_to_an_anthropic_endpoint() {
+        let mut a = args();
+        a.reasoning_effort = Some(ReasoningEffort::Max);
+        let inference = InferenceEnv {
+            anthropic_key: Some("sk-ant".into()),
+            ..Default::default()
+        };
+        let seeds = seed_files(&a.turn_agent(), &[], &inference);
+        let v: Value = serde_json::from_str(&seeds[0].content).expect("valid json");
+        let m = &v["provider"]["crucible"]["models"][a.model()];
+        assert_eq!(m["options"]["effort"], "max");
+        assert!(m["options"].get("reasoningEffort").is_none());
+    }
+
+    #[test]
+    fn config_sends_the_effort_as_effort_to_vertex() {
+        let mut a = args();
+        a.model = Some("claude-sonnet-5".to_string());
+        a.reasoning_effort = Some(ReasoningEffort::Low);
+        a.env = vec![
+            ("ANTHROPIC_VERTEX_PROJECT_ID".into(), "proj-x".into()),
+            ("CLOUD_ML_REGION".into(), "us-east5".into()),
+        ];
+        let seeds = OpenCode.seed_files(
+            &a.turn_agent(),
+            &[],
+            &SandboxAuth::Gateway,
+            &InferenceEnv::default(),
+        );
+        let v: Value = serde_json::from_str(&seeds[0].content).expect("valid json");
+        let m = &v["provider"]["google-vertex-anthropic"]["models"]["claude-sonnet-5"];
+        assert_eq!(m["options"]["effort"], "low");
+    }
+
+    #[test]
+    fn config_leaves_the_model_without_options_when_no_effort_is_set() {
+        let mut a = args();
+        a.model = Some("qwen-3-8-27b".to_string());
+        a.reasoning_effort = None;
+        let seeds = seed_files(&a.turn_agent(), &[], &custom_endpoint());
+        let v: Value = serde_json::from_str(&seeds[0].content).expect("valid json");
+        let m = &v["provider"]["crucible"]["models"]["qwen-3-8-27b"];
+        assert_eq!(m, &json!({ "name": "qwen-3-8-27b" }));
     }
 
     #[test]
