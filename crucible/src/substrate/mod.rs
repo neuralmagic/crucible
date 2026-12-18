@@ -1,30 +1,70 @@
-//! Agent Substrate (`agent-substrate/substrate`) sandbox backend stub.
+//! Agent Substrate (`kagent-dev/substrate` v0.0.9) sandbox backend.
 //!
-//! Models the actor-multiplexed, checkpoint/restore execution boundary (`ateapi` gRPC endpoint,
-//! `ActorTemplate`, `WorkerPool`, `atenet` egress, and `atelet` snapshots). Fails closed until the
-//! live `ateapi` client transport is wired.
+//! Drives actor lifecycle over `ateapi.Control` gRPC (`EnsureAtespace`, `CreateActor`, `GetActor`,
+//! `SuspendActor`, `ResumeActor`, `DeleteActor`) and optionally streams turn output from
+//! `atenet-router` (`POST /run`). Every failure is redacted and fails closed.
 
-use crate::agent::event::{AgentEvent, RawStream};
-use crate::agent::sandbox::{SandboxBackend, SandboxTurnRequest};
-use crate::agent::turn::{TurnFailure, TurnOutcome};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use crucible::ateapi::{ActorPhase, AteApiClient, AteApiConfig};
 use crucible::manifest::AgentBackend;
 use crucible::sandbox::{Disposition, SandboxCapabilities};
 use crucible_contract::TransportCause;
 use crucible_harness::redact::Redactor;
 
+use crate::agent::agent_session::SessionTurn;
+use crate::agent::event::{AgentEvent, RawStream, cost_of};
+use crate::agent::sandbox::{SandboxBackend, SandboxTurnRequest};
+use crate::agent::turn::{TurnFailure, TurnOutcome};
+
 pub(crate) const ENV_ENDPOINT: &str = "CRUCIBLE_SUBSTRATE_ENDPOINT";
+pub(crate) const ENV_ATESPACE: &str = "CRUCIBLE_SUBSTRATE_ATESPACE";
 pub(crate) const ENV_ACTOR_TEMPLATE: &str = "CRUCIBLE_SUBSTRATE_ACTOR_TEMPLATE";
 pub(crate) const ENV_WORKER_POOL: &str = "CRUCIBLE_SUBSTRATE_WORKER_POOL";
+pub(crate) const ENV_ROUTER_URL: &str = "CRUCIBLE_SUBSTRATE_ROUTER_URL";
+pub(crate) const ENV_CA_FILE: &str = "CRUCIBLE_SUBSTRATE_CA_FILE";
+pub(crate) const ENV_TLS_DOMAIN: &str = "CRUCIBLE_SUBSTRATE_TLS_DOMAIN";
+pub(crate) const ENV_TOKEN: &str = "CRUCIBLE_SUBSTRATE_TOKEN";
+pub(crate) const ENV_TOKEN_FILE: &str = "CRUCIBLE_SUBSTRATE_TOKEN_FILE";
+
+pub(crate) const DEFAULT_ATESPACE: &str = "crucible-spike";
+const DEFAULT_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const ACTOR_HOST_SUFFIX: &str = "actors.resources.substrate.ate.dev:8080";
+const ROUTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Connection and placement configuration for an Agent Substrate control plane (`ateapi`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SubstrateConfig {
     pub endpoint: String,
+    pub atespace: String,
     pub actor_template: String,
     pub worker_pool: Option<String>,
+    pub router_url: Option<String>,
+    pub ca_file: Option<String>,
+    pub tls_domain: Option<String>,
+    pub token: Option<String>,
+    pub token_file: Option<String>,
 }
 
-/// Why a Substrate turn could not be dispatched.
+impl fmt::Debug for SubstrateConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubstrateConfig")
+            .field("endpoint", &self.endpoint)
+            .field("atespace", &self.atespace)
+            .field("actor_template", &self.actor_template)
+            .field("worker_pool", &self.worker_pool)
+            .field("router_url", &self.router_url)
+            .field("ca_file", &self.ca_file)
+            .field("tls_domain", &self.tls_domain)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token_file", &self.token_file)
+            .finish()
+    }
+}
+
+/// Why a Substrate turn could not be dispatched or completed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SubstrateError {
     #[error(
@@ -32,48 +72,366 @@ pub(crate) enum SubstrateError {
          endpoint or ActorTemplate)"
     )]
     MissingConfig { var: &'static str },
-    #[error(
-        "substrate backend spike is wired through capability admission for {endpoint} \
-         (actor_template={actor_template}, disposition={disposition:?}), but the ateapi gRPC \
-         client is not implemented yet"
-    )]
-    NotImplemented {
-        endpoint: String,
-        actor_template: String,
-        disposition: Disposition,
+    #[error("substrate backend could not read {var} at {path}: {reason}")]
+    ConfigRead {
+        var: &'static str,
+        path: String,
+        reason: String,
     },
+    #[error("engine runtime is not initialized for substrate turn")]
+    EngineNotInitialized,
+    #[error("ateapi {operation} failed: {message}")]
+    AteApi {
+        operation: &'static str,
+        message: String,
+    },
+    #[error("substrate actor {actor} in atespace {atespace} is crashed")]
+    ActorCrashed { actor: String, atespace: String },
+    #[error("atenet-router request to {url} failed: {message}")]
+    Router { url: String, message: String },
+    #[error("atenet-router {url} returned HTTP {status}: {body}")]
+    RouterStatus {
+        url: String,
+        status: u16,
+        body: String,
+    },
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 impl SubstrateConfig {
     pub(crate) fn from_lookup(
         mut lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Self, SubstrateError> {
-        let endpoint = lookup(ENV_ENDPOINT)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
+        let endpoint = non_empty(lookup(ENV_ENDPOINT))
             .ok_or(SubstrateError::MissingConfig { var: ENV_ENDPOINT })?;
-        let actor_template = lookup(ENV_ACTOR_TEMPLATE)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-            .ok_or(SubstrateError::MissingConfig {
+        let actor_template =
+            non_empty(lookup(ENV_ACTOR_TEMPLATE)).ok_or(SubstrateError::MissingConfig {
                 var: ENV_ACTOR_TEMPLATE,
             })?;
-        let worker_pool = lookup(ENV_WORKER_POOL)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
+        let atespace =
+            non_empty(lookup(ENV_ATESPACE)).unwrap_or_else(|| DEFAULT_ATESPACE.to_owned());
         Ok(Self {
             endpoint,
+            atespace,
             actor_template,
-            worker_pool,
+            worker_pool: non_empty(lookup(ENV_WORKER_POOL)),
+            router_url: non_empty(lookup(ENV_ROUTER_URL)),
+            ca_file: non_empty(lookup(ENV_CA_FILE)),
+            tls_domain: non_empty(lookup(ENV_TLS_DOMAIN)),
+            token: non_empty(lookup(ENV_TOKEN)),
+            token_file: non_empty(lookup(ENV_TOKEN_FILE)),
         })
     }
 
     pub(crate) fn from_env() -> Result<Self, SubstrateError> {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
+
+    pub(crate) fn to_ateapi_config(&self) -> Result<AteApiConfig, SubstrateError> {
+        let ca_pem = match &self.ca_file {
+            Some(path) => Some(
+                std::fs::read(path).map_err(|err| SubstrateError::ConfigRead {
+                    var: ENV_CA_FILE,
+                    path: path.clone(),
+                    reason: err.to_string(),
+                })?,
+            ),
+            None => None,
+        };
+        let bearer_token = match (&self.token, &self.token_file) {
+            (Some(tok), _) => Some(tok.clone()),
+            (None, Some(path)) => {
+                let raw =
+                    std::fs::read_to_string(path).map_err(|err| SubstrateError::ConfigRead {
+                        var: ENV_TOKEN_FILE,
+                        path: path.clone(),
+                        reason: err.to_string(),
+                    })?;
+                non_empty(Some(raw))
+            }
+            (None, None) => non_empty(std::fs::read_to_string(DEFAULT_SA_TOKEN_PATH).ok()),
+        };
+        Ok(AteApiConfig {
+            endpoint: self.endpoint.clone(),
+            ca_pem,
+            tls_domain: self.tls_domain.clone(),
+            bearer_token,
+        })
+    }
 }
 
-/// Sandbox backend targeting Google's Agent Substrate (`ateapi`).
+/// Derive a deterministic, RFC-1123-valid (`<= 63` chars, `[a-z0-9-]`) actor name from `key`.
+pub(crate) fn actor_name_for_key(key: &str) -> String {
+    let digest = crucible_contract::artifact::sha256_hex(key.as_bytes());
+    let suffix = &digest[..16];
+    let prefix: String = key
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() { c } else { '-' }
+        })
+        .take(40)
+        .collect();
+    let trimmed = prefix.trim_matches('-');
+    if trimmed.is_empty() {
+        format!("act-{suffix}")
+    } else {
+        format!("act-{trimmed}-{suffix}")
+    }
+}
+
+fn router_host_header(actor: &str, atespace: &str) -> String {
+    format!("{actor}.{atespace}.{ACTOR_HOST_SUFFIX}")
+}
+
+fn is_grpc_code(err: &anyhow::Error, code: tonic::Code) -> bool {
+    err.downcast_ref::<tonic::Status>()
+        .is_some_and(|s| s.code() == code)
+}
+
+fn ateapi_err(operation: &'static str, err: anyhow::Error) -> SubstrateError {
+    SubstrateError::AteApi {
+        operation,
+        message: format!("{err:#}"),
+    }
+}
+
+async fn ensure_actor_running(
+    client: &AteApiClient,
+    cfg: &SubstrateConfig,
+    actor_name: &str,
+    is_resume: bool,
+) -> Result<(), SubstrateError> {
+    let actor = if is_resume {
+        client
+            .get_actor(&cfg.atespace, actor_name)
+            .await
+            .map_err(|err| ateapi_err("GetActor", err))?
+    } else {
+        match client
+            .create_actor(
+                &cfg.atespace,
+                actor_name,
+                &cfg.atespace,
+                &cfg.actor_template,
+            )
+            .await
+        {
+            Ok(actor) => actor,
+            Err(err) if is_grpc_code(&err, tonic::Code::AlreadyExists) => client
+                .get_actor(&cfg.atespace, actor_name)
+                .await
+                .map_err(|get_err| ateapi_err("GetActor", get_err))?,
+            Err(err) => return Err(ateapi_err("CreateActor", err)),
+        }
+    };
+
+    match actor.phase() {
+        ActorPhase::Running => Ok(()),
+        ActorPhase::Crashed => Err(SubstrateError::ActorCrashed {
+            actor: actor_name.to_owned(),
+            atespace: cfg.atespace.clone(),
+        }),
+        ActorPhase::Unspecified
+        | ActorPhase::Resuming
+        | ActorPhase::Suspending
+        | ActorPhase::Suspended
+        | ActorPhase::Pausing
+        | ActorPhase::Paused => {
+            let resumed = client
+                .resume_actor(&cfg.atespace, actor_name)
+                .await
+                .map_err(|err| ateapi_err("ResumeActor", err))?;
+            if resumed.phase() == ActorPhase::Crashed {
+                return Err(SubstrateError::ActorCrashed {
+                    actor: actor_name.to_owned(),
+                    atespace: cfg.atespace.clone(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn apply_disposition(
+    client: &AteApiClient,
+    atespace: &str,
+    actor_name: &str,
+    disposition: Disposition,
+) -> Result<(), SubstrateError> {
+    match disposition {
+        Disposition::Hibernate => {
+            let _ = client
+                .suspend_actor(atespace, actor_name)
+                .await
+                .map_err(|err| ateapi_err("SuspendActor", err))?;
+            Ok(())
+        }
+        Disposition::Destroy => {
+            // Substrate v0.0.9 requires an actor to be suspended before DeleteActor accepts it.
+            let _ = client.suspend_actor(atespace, actor_name).await;
+            let _ = client
+                .delete_actor(atespace, actor_name)
+                .await
+                .map_err(|err| ateapi_err("DeleteActor", err))?;
+            Ok(())
+        }
+    }
+}
+
+fn emit_line(
+    line: &str,
+    redactor: &Redactor,
+    cost_usd: &mut f64,
+    sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
+) {
+    let clean_line = line.trim_end_matches('\r');
+    let redacted_line = redactor.text(clean_line).into_owned();
+    let parsed = AgentEvent::from_json_line(clean_line);
+    if let Some(ev) = parsed {
+        let redacted_ev = redactor.event(&ev);
+        if let Some(cost) = cost_of(&redacted_ev) {
+            *cost_usd = cost;
+        }
+        sink(&redacted_line, RawStream::Stdout, Some(&redacted_ev));
+    } else if !redacted_line.is_empty() {
+        sink(&redacted_line, RawStream::Stdout, None);
+    }
+}
+
+async fn stream_router_run(
+    router_url: &str,
+    atespace: &str,
+    actor_name: &str,
+    req: &SandboxTurnRequest<'_>,
+    redactor: &Redactor,
+    sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
+) -> Result<f64, SubstrateError> {
+    let url = format!("{}/run", router_url.trim_end_matches('/'));
+    let host_header = router_host_header(actor_name, atespace);
+    let env: BTreeMap<&str, &str> = req
+        .turn
+        .agent
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let payload = serde_json::json!({
+        "prompt": req.prompt,
+        "json": req.json,
+        "session_id": req.session.map(|s| s.provider_id.as_str()),
+        "harness": req.turn.agent.harness.as_str(),
+        "model": req.turn.agent.model,
+        "env": env,
+    });
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(ROUTER_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|err| SubstrateError::Router {
+            url: url.clone(),
+            message: err.to_string(),
+        })?;
+    let mut resp = http
+        .post(&url)
+        .header(reqwest::header::HOST, &host_header)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| SubstrateError::Router {
+            url: url.clone(),
+            message: err.to_string(),
+        })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(SubstrateError::RouterStatus {
+            url,
+            status: status.as_u16(),
+            body,
+        });
+    }
+
+    let mut cost_usd = 0.0;
+    let mut buf = String::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| SubstrateError::Router {
+        url: url.clone(),
+        message: err.to_string(),
+    })? {
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(idx) = buf.find('\n') {
+            let line = buf[..idx].to_owned();
+            buf.drain(..=idx);
+            emit_line(&line, redactor, &mut cost_usd, sink);
+        }
+    }
+    if !buf.is_empty() {
+        emit_line(&buf, redactor, &mut cost_usd, sink);
+    }
+    Ok(cost_usd)
+}
+
+pub(crate) async fn execute_turn(
+    cfg: &SubstrateConfig,
+    req: &SandboxTurnRequest<'_>,
+    redactor: &Redactor,
+    sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
+) -> Result<f64, SubstrateError> {
+    let ateapi_cfg = cfg.to_ateapi_config()?;
+    let client = AteApiClient::connect(ateapi_cfg)
+        .await
+        .map_err(|err| ateapi_err("connect", err))?;
+    client
+        .ensure_atespace(&cfg.atespace)
+        .await
+        .map_err(|err| ateapi_err("CreateAtespace", err))?;
+
+    let actor_name = match req.session {
+        Some(session) => actor_name_for_key(&session.provider_id),
+        None => actor_name_for_key(&uuid::Uuid::now_v7().to_string()),
+    };
+    let is_resume = req.session.is_some_and(SessionTurn::is_resume);
+
+    ensure_actor_running(&client, cfg, &actor_name, is_resume).await?;
+
+    let run_result = match &cfg.router_url {
+        Some(router_url) => {
+            stream_router_run(router_url, &cfg.atespace, &actor_name, req, redactor, sink).await
+        }
+        None => Ok(0.0),
+    };
+
+    let disposition_result =
+        apply_disposition(&client, &cfg.atespace, &actor_name, req.disposition).await;
+
+    match (run_result, disposition_result) {
+        (Ok(cost_usd), Ok(())) => Ok(cost_usd),
+        (Err(run_err), _) => Err(run_err),
+        (Ok(_), Err(disp_err)) => Err(disp_err),
+    }
+}
+
+fn fail_turn(
+    redactor: &Redactor,
+    cause: TransportCause,
+    err: SubstrateError,
+    sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
+) -> TurnOutcome {
+    let message = redactor.text(&err.to_string()).into_owned();
+    let error = AgentEvent::Error {
+        error_type: "substrate".into(),
+        message: message.clone(),
+    };
+    let ev = redactor.event(&error);
+    sink("", RawStream::Stderr, Some(&ev));
+    TurnOutcome::failed(0.0, TurnFailure::Orchestration { cause, message })
+}
+
+/// Sandbox backend targeting Agent Substrate (`ateapi.Control` + `atenet-router`).
 pub(crate) struct SubstrateSandboxBackend;
 
 impl SandboxBackend for SubstrateSandboxBackend {
@@ -91,39 +449,374 @@ impl SandboxBackend for SubstrateSandboxBackend {
         sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
     ) -> TurnOutcome {
         let redactor = Redactor::with_rules(req.turn.secret_rules.clone());
-        let err = match SubstrateConfig::from_env() {
-            Ok(cfg) => SubstrateError::NotImplemented {
-                endpoint: cfg.endpoint,
-                actor_template: cfg.actor_template,
-                disposition: req.disposition,
-            },
-            Err(err) => err,
+        let cfg = match SubstrateConfig::from_env() {
+            Ok(cfg) => cfg,
+            Err(err) => return fail_turn(&redactor, TransportCause::Gateway, err, sink),
         };
-        let message = redactor.text(&err.to_string()).into_owned();
-        let error = AgentEvent::Error {
-            error_type: "substrate".into(),
-            message: message.clone(),
+        let handle = match req.turn.engine {
+            Some(handle) => handle,
+            None => {
+                return fail_turn(
+                    &redactor,
+                    TransportCause::Other,
+                    SubstrateError::EngineNotInitialized,
+                    sink,
+                );
+            }
         };
-        let ev = redactor.event(&error);
-        sink("", RawStream::Stderr, Some(&ev));
-        TurnOutcome::failed(
-            0.0,
-            TurnFailure::Orchestration {
-                cause: TransportCause::Gateway,
-                message,
-            },
-        )
+        match handle.block_on(execute_turn(&cfg, &req, &redactor, sink)) {
+            Ok(cost_usd) => TurnOutcome::completed(cost_usd),
+            Err(err) => fail_turn(&redactor, TransportCause::Gateway, err, sink),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use clap::Parser;
+    use crucible::ateapi::{Actor, ActorPhase, ObjectRef, ResourceMetadata};
+    use crucible::sandbox::Disposition;
+    use crucible_harness::redact::Redactor;
+    use prost::Message;
+
+    use crate::agent::agent_session::SessionTurn;
+    use crate::agent::event::{AgentEvent, RawStream};
+    use crate::agent::sandbox::SandboxTurnRequest;
+    use crate::args::{Args, Paths};
     use crate::substrate::{
-        ENV_ACTOR_TEMPLATE, ENV_ENDPOINT, ENV_WORKER_POOL, SubstrateConfig, SubstrateError,
+        DEFAULT_ATESPACE, ENV_ACTOR_TEMPLATE, ENV_ATESPACE, ENV_CA_FILE, ENV_ENDPOINT,
+        ENV_ROUTER_URL, ENV_TLS_DOMAIN, ENV_TOKEN, ENV_TOKEN_FILE, ENV_WORKER_POOL,
+        SubstrateConfig, SubstrateError, actor_name_for_key, execute_turn, router_host_header,
     };
 
+    struct Unary<F>(F);
+
+    impl<Req, Resp, F, Fut> tonic::server::UnaryService<Req> for Unary<F>
+    where
+        F: FnMut(tonic::Request<Req>) -> Fut,
+        Fut: std::future::Future<Output = Result<tonic::Response<Resp>, tonic::Status>>,
+    {
+        type Response = Resp;
+        type Future = Fut;
+        fn call(&mut self, request: tonic::Request<Req>) -> Fut {
+            (self.0)(request)
+        }
+    }
+
+    async fn unary<Req, Resp, S>(
+        service: S,
+        req: tonic::codegen::http::Request<tonic::body::Body>,
+    ) -> tonic::codegen::http::Response<tonic::body::Body>
+    where
+        Req: prost::Message + Default + Send + 'static,
+        Resp: prost::Message + Send + 'static,
+        S: tonic::server::UnaryService<Req, Response = Resp>,
+    {
+        tonic::server::Grpc::new(tonic_prost::ProstCodec::<Resp, Req>::default())
+            .unary(service, req)
+            .await
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct Atespace {
+        #[prost(message, optional, tag = "1")]
+        metadata: Option<ResourceMetadata>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct CreateAtespaceRequest {
+        #[prost(message, optional, tag = "1")]
+        atespace: Option<Atespace>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct CreateActorRequest {
+        #[prost(message, optional, tag = "1")]
+        actor: Option<Actor>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct ActorRefRequest {
+        #[prost(message, optional, tag = "1")]
+        actor: Option<ObjectRef>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct ActorResponse {
+        #[prost(message, optional, tag = "1")]
+        actor: Option<Actor>,
+    }
+
+    #[derive(Default)]
+    struct FakeAteState {
+        calls: Vec<String>,
+        actors: HashMap<String, Actor>,
+        bearer_headers: Vec<Option<String>>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeAteApi {
+        state: Arc<Mutex<FakeAteState>>,
+    }
+
+    impl FakeAteApi {
+        fn lock(&self) -> std::sync::MutexGuard<'_, FakeAteState> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.lock().calls.clone()
+        }
+
+        fn seed_actor(&self, atespace: &str, name: &str, phase: ActorPhase) {
+            self.lock().actors.insert(
+                name.to_owned(),
+                Actor {
+                    metadata: Some(ResourceMetadata {
+                        atespace: atespace.to_owned(),
+                        name: name.to_owned(),
+                        uid: "uid-1".into(),
+                        version: 1,
+                    }),
+                    actor_template_namespace: atespace.to_owned(),
+                    actor_template_name: "tmpl".into(),
+                    status: phase as i32,
+                    ateom_pod_namespace: String::new(),
+                    ateom_pod_name: String::new(),
+                    ateom_pod_ip: String::new(),
+                    latest_snapshot_info: None,
+                    worker_pool_name: String::new(),
+                },
+            );
+        }
+
+        async fn serve(&self) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fake ateapi");
+            let addr = listener.local_addr().expect("fake ateapi addr");
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(self.clone())
+                    .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+            );
+            format!("http://{addr}")
+        }
+
+        fn record_auth<T>(&self, req: &tonic::Request<T>) {
+            let auth = req
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            self.lock().bearer_headers.push(auth);
+        }
+    }
+
+    impl tonic::server::NamedService for FakeAteApi {
+        const NAME: &'static str = "ateapi.Control";
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for FakeAteApi {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            let this = self.clone();
+            Box::pin(async move {
+                Ok(match req.uri().path() {
+                    "/ateapi.Control/CreateAtespace" => {
+                        unary(
+                            Unary(move |r: tonic::Request<CreateAtespaceRequest>| {
+                                this.record_auth(&r);
+                                let name = r
+                                    .into_inner()
+                                    .atespace
+                                    .and_then(|a| a.metadata)
+                                    .map(|m| m.name)
+                                    .unwrap_or_default();
+                                this.lock().calls.push(format!("CreateAtespace:{name}"));
+                                async move {
+                                    Ok(tonic::Response::new(Atespace {
+                                        metadata: Some(ResourceMetadata {
+                                            atespace: String::new(),
+                                            name,
+                                            uid: String::new(),
+                                            version: 1,
+                                        }),
+                                    }))
+                                }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/ateapi.Control/CreateActor" => {
+                        unary(
+                            Unary(move |r: tonic::Request<CreateActorRequest>| {
+                                this.record_auth(&r);
+                                let mut actor = r.into_inner().actor.unwrap_or_default();
+                                let name = actor
+                                    .metadata
+                                    .as_ref()
+                                    .map(|m| m.name.clone())
+                                    .unwrap_or_default();
+                                actor.status = ActorPhase::Suspended as i32;
+                                let mut st = this.lock();
+                                st.calls.push(format!("CreateActor:{name}"));
+                                st.actors.insert(name, actor.clone());
+                                async move { Ok(tonic::Response::new(actor)) }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/ateapi.Control/GetActor" => {
+                        unary(
+                            Unary(move |r: tonic::Request<ActorRefRequest>| {
+                                this.record_auth(&r);
+                                let name = r.into_inner().actor.map(|a| a.name).unwrap_or_default();
+                                let mut st = this.lock();
+                                st.calls.push(format!("GetActor:{name}"));
+                                let res = st
+                                    .actors
+                                    .get(&name)
+                                    .cloned()
+                                    .ok_or_else(|| tonic::Status::not_found("actor not found"));
+                                async move { res.map(tonic::Response::new) }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/ateapi.Control/ResumeActor" => {
+                        unary(
+                            Unary(move |r: tonic::Request<ActorRefRequest>| {
+                                this.record_auth(&r);
+                                let name = r.into_inner().actor.map(|a| a.name).unwrap_or_default();
+                                let mut st = this.lock();
+                                st.calls.push(format!("ResumeActor:{name}"));
+                                let res = st
+                                    .actors
+                                    .get_mut(&name)
+                                    .map(|a| {
+                                        a.status = ActorPhase::Running as i32;
+                                        a.clone()
+                                    })
+                                    .ok_or_else(|| tonic::Status::not_found("actor not found"));
+                                async move {
+                                    res.map(|actor| {
+                                        tonic::Response::new(ActorResponse { actor: Some(actor) })
+                                    })
+                                }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/ateapi.Control/SuspendActor" => {
+                        unary(
+                            Unary(move |r: tonic::Request<ActorRefRequest>| {
+                                this.record_auth(&r);
+                                let name = r.into_inner().actor.map(|a| a.name).unwrap_or_default();
+                                let mut st = this.lock();
+                                st.calls.push(format!("SuspendActor:{name}"));
+                                let res = st
+                                    .actors
+                                    .get_mut(&name)
+                                    .map(|a| {
+                                        a.status = ActorPhase::Suspended as i32;
+                                        a.clone()
+                                    })
+                                    .ok_or_else(|| tonic::Status::not_found("actor not found"));
+                                async move {
+                                    res.map(|actor| {
+                                        tonic::Response::new(ActorResponse { actor: Some(actor) })
+                                    })
+                                }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    "/ateapi.Control/DeleteActor" => {
+                        unary(
+                            Unary(move |r: tonic::Request<ActorRefRequest>| {
+                                this.record_auth(&r);
+                                let name = r.into_inner().actor.map(|a| a.name).unwrap_or_default();
+                                let mut st = this.lock();
+                                st.calls.push(format!("DeleteActor:{name}"));
+                                let res = st
+                                    .actors
+                                    .remove(&name)
+                                    .ok_or_else(|| tonic::Status::not_found("actor not found"));
+                                async move { res.map(tonic::Response::new) }
+                            }),
+                            req,
+                        )
+                        .await
+                    }
+                    path => tonic::Status::unimplemented(path).into_http(),
+                })
+            })
+        }
+    }
+
+    fn spawn_fake_router(status_line: &str, body: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake router");
+        let addr = listener.local_addr().expect("fake router addr");
+        let seen_hosts = Arc::new(Mutex::new(Vec::new()));
+        let hosts_ref = seen_hosts.clone();
+        let status_line = status_line.to_owned();
+        let body = body.to_owned();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                for line in req.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("host")
+                    {
+                        hosts_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(v.trim().to_owned());
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), seen_hosts)
+    }
+
+    fn test_args() -> Args {
+        let mut args =
+            crate::cli::Cli::parse_from(["crucible", "--agent-backend", "substrate"]).run;
+        args.secret_rules = crate::testing::secret_rules();
+        args
+    }
+
     #[test]
-    fn substrate_config_requires_endpoint_and_actor_template() {
+    fn substrate_config_parses_all_fields_and_redacts_token_in_debug() {
         let missing_endpoint = SubstrateConfig::from_lookup(|_| None).expect_err("missing");
         assert_eq!(
             missing_endpoint,
@@ -142,15 +835,299 @@ mod tests {
             }
         );
 
-        let ok = SubstrateConfig::from_lookup(|k| match k {
+        let defaults = SubstrateConfig::from_lookup(|k| match k {
             ENV_ENDPOINT => Some("https://ateapi.substrate.svc:443".into()),
             ENV_ACTOR_TEMPLATE => Some("crucible-agent-v1".into()),
-            ENV_WORKER_POOL => Some("warm-pool-a".into()),
             _ => None,
         })
-        .expect("configured");
-        assert_eq!(ok.endpoint, "https://ateapi.substrate.svc:443");
-        assert_eq!(ok.actor_template, "crucible-agent-v1");
-        assert_eq!(ok.worker_pool.as_deref(), Some("warm-pool-a"));
+        .expect("defaults");
+        assert_eq!(defaults.atespace, DEFAULT_ATESPACE);
+        assert_eq!(defaults.router_url, None);
+
+        let full = SubstrateConfig::from_lookup(|k| match k {
+            ENV_ENDPOINT => Some(" https://ateapi.substrate.svc:443 ".into()),
+            ENV_ATESPACE => Some("custom-space".into()),
+            ENV_ACTOR_TEMPLATE => Some("crucible-agent-v1".into()),
+            ENV_WORKER_POOL => Some("warm-pool-a".into()),
+            ENV_ROUTER_URL => Some("http://127.0.0.1:8080".into()),
+            ENV_CA_FILE => Some("/tmp/ca.pem".into()),
+            ENV_TLS_DOMAIN => Some("api.ate-system.svc".into()),
+            ENV_TOKEN => Some("super-secret-jwt".into()),
+            ENV_TOKEN_FILE => Some("/tmp/token".into()),
+            _ => None,
+        })
+        .expect("full");
+        assert_eq!(full.endpoint, "https://ateapi.substrate.svc:443");
+        assert_eq!(full.atespace, "custom-space");
+        assert_eq!(full.actor_template, "crucible-agent-v1");
+        assert_eq!(full.worker_pool.as_deref(), Some("warm-pool-a"));
+        assert_eq!(full.router_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(full.ca_file.as_deref(), Some("/tmp/ca.pem"));
+        assert_eq!(full.tls_domain.as_deref(), Some("api.ate-system.svc"));
+        assert_eq!(full.token.as_deref(), Some("super-secret-jwt"));
+        assert_eq!(full.token_file.as_deref(), Some("/tmp/token"));
+
+        let dbg = format!("{full:?}");
+        assert!(!dbg.contains("super-secret-jwt"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn substrate_config_reads_token_file_and_fails_closed_on_missing_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("ca.pem");
+        let tok_path = dir.path().join("token");
+        std::fs::write(&ca_path, b"FAKE-CA").expect("write ca");
+        std::fs::write(&tok_path, "  file-jwt-token \n").expect("write token");
+
+        let cfg = SubstrateConfig {
+            endpoint: "https://ateapi.local".into(),
+            atespace: "ns".into(),
+            actor_template: "tmpl".into(),
+            worker_pool: None,
+            router_url: None,
+            ca_file: Some(ca_path.display().to_string()),
+            tls_domain: Some("api.ate-system.svc".into()),
+            token: None,
+            token_file: Some(tok_path.display().to_string()),
+        };
+        let resolved = cfg.to_ateapi_config().expect("resolve");
+        assert_eq!(resolved.ca_pem.as_deref(), Some(b"FAKE-CA".as_slice()));
+        assert_eq!(resolved.bearer_token.as_deref(), Some("file-jwt-token"));
+
+        let bad = SubstrateConfig {
+            ca_file: Some(dir.path().join("missing.pem").display().to_string()),
+            ..cfg
+        };
+        let err = bad.to_ateapi_config().expect_err("missing ca must fail");
+        assert!(matches!(
+            err,
+            SubstrateError::ConfigRead {
+                var: ENV_CA_FILE,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn actor_name_for_key_is_deterministic_and_rfc1123_valid() {
+        let first = actor_name_for_key("Session_ABC/123!@#$%");
+        let second = actor_name_for_key("Session_ABC/123!@#$%");
+        assert_eq!(first, second);
+        assert_ne!(first, actor_name_for_key("Session_ABC/124"));
+
+        let long_name = actor_name_for_key(&"X".repeat(120));
+        let symbol_only = actor_name_for_key("///___...");
+        for name in [first, long_name, symbol_only] {
+            assert!(name.len() <= 63, "too long: {name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "invalid chars: {name}"
+            );
+            assert!(
+                name.starts_with(|c: char| c.is_ascii_lowercase())
+                    && name.ends_with(|c: char| c.is_ascii_alphanumeric()),
+                "invalid edges: {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_turn_creates_streams_redacted_ndjson_and_destroys_actor() {
+        let fake = FakeAteApi::default();
+        let endpoint = fake.serve().await;
+        let ndjson = concat!(
+            "{\"v\":1,\"kind\":\"log\",\"level\":\"info\",\"label\":\"Token\",\"value\":\"sk-ant-api03-1234567890abcdefghijklmnop\"}\n",
+            "{\"v\":1,\"kind\":\"result\",\"subtype\":\"success\",\"stop_reason\":\"end_turn\",\"turns\":1,\"cost_usd\":0.42}\n"
+        );
+        let (router_url, seen_hosts) = spawn_fake_router("200 OK", ndjson);
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-smoke".into(),
+            worker_pool: None,
+            router_url: Some(router_url),
+            ca_file: None,
+            tls_domain: None,
+            token: Some("tok-123".into()),
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let session = SessionTurn {
+            logical_name: "work".into(),
+            provider_id: "sess-create-1".into(),
+            completed_turns: 0,
+        };
+        let expected_actor = actor_name_for_key(&session.provider_id);
+        let req = SandboxTurnRequest {
+            turn: &turn,
+            paths: &paths,
+            prompt: "hi",
+            json: true,
+            session: Some(&session),
+            deadline: None,
+            disposition: Disposition::Destroy,
+        };
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+        let mut lines = Vec::new();
+        let mut events = Vec::new();
+
+        let cost = execute_turn(&cfg, &req, &redactor, &mut |line, stream, ev| {
+            assert_eq!(stream, RawStream::Stdout);
+            lines.push(line.to_owned());
+            if let Some(ev) = ev {
+                events.push(ev.clone());
+            }
+        })
+        .await
+        .expect("turn succeeds");
+
+        assert!(
+            (cost - 0.42).abs() < 1e-9,
+            "cost={cost} lines={lines:?} events={events:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("sk-ant-api03-1234567890abcdefghijklmnop"))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Result { cost_usd, .. }) if (*cost_usd - 0.42).abs() < 1e-9
+        ));
+        assert_eq!(
+            seen_hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_slice(),
+            [router_host_header(&expected_actor, "crucible-test")]
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "CreateAtespace:crucible-test".to_owned(),
+                format!("CreateActor:{expected_actor}"),
+                format!("ResumeActor:{expected_actor}"),
+                format!("SuspendActor:{expected_actor}"),
+                format!("DeleteActor:{expected_actor}"),
+            ]
+        );
+        assert_eq!(
+            fake.lock()
+                .bearer_headers
+                .first()
+                .and_then(Option::as_deref),
+            Some("Bearer tok-123")
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_resumes_existing_session_actor_and_hibernates() {
+        let fake = FakeAteApi::default();
+        let session = SessionTurn {
+            logical_name: "work".into(),
+            provider_id: "sess-resume-1".into(),
+            completed_turns: 2,
+        };
+        let expected_actor = actor_name_for_key(&session.provider_id);
+        fake.seed_actor("crucible-test", &expected_actor, ActorPhase::Suspended);
+        let endpoint = fake.serve().await;
+
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-smoke".into(),
+            worker_pool: None,
+            router_url: None,
+            ca_file: None,
+            tls_domain: None,
+            token: None,
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let req = SandboxTurnRequest {
+            turn: &turn,
+            paths: &paths,
+            prompt: "continue",
+            json: true,
+            session: Some(&session),
+            deadline: None,
+            disposition: Disposition::Hibernate,
+        };
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+
+        let cost = execute_turn(&cfg, &req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect("resume turn succeeds");
+        assert_eq!(cost, 0.0);
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "CreateAtespace:crucible-test".to_owned(),
+                format!("GetActor:{expected_actor}"),
+                format!("ResumeActor:{expected_actor}"),
+                format!("SuspendActor:{expected_actor}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_cleans_up_actor_and_fails_closed_on_router_error() {
+        let fake = FakeAteApi::default();
+        let endpoint = fake.serve().await;
+        let (router_url, _) = spawn_fake_router("500 Internal Server Error", "boom");
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-smoke".into(),
+            worker_pool: None,
+            router_url: Some(router_url),
+            ca_file: None,
+            tls_domain: None,
+            token: None,
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let session = SessionTurn {
+            logical_name: "work".into(),
+            provider_id: "sess-fail-1".into(),
+            completed_turns: 0,
+        };
+        let expected_actor = actor_name_for_key(&session.provider_id);
+        let req = SandboxTurnRequest {
+            turn: &turn,
+            paths: &paths,
+            prompt: "hi",
+            json: true,
+            session: Some(&session),
+            deadline: None,
+            disposition: Disposition::Destroy,
+        };
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+
+        let err = execute_turn(&cfg, &req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect_err("router 500 must fail closed");
+        assert!(matches!(
+            err,
+            SubstrateError::RouterStatus { status: 500, .. }
+        ));
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "CreateAtespace:crucible-test".to_owned(),
+                format!("CreateActor:{expected_actor}"),
+                format!("ResumeActor:{expected_actor}"),
+                format!("SuspendActor:{expected_actor}"),
+                format!("DeleteActor:{expected_actor}"),
+            ]
+        );
     }
 }
