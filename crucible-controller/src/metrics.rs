@@ -39,6 +39,7 @@ struct Inner {
     turns_total: IntCounterVec,
 
     spend_usd_total: CounterVec,
+    tokens_total: IntCounterVec,
 
     // --- reconcile + upstream ----------------------------------------------------------------
     reconcile_duration_seconds: HistogramVec,
@@ -67,6 +68,7 @@ struct Inner {
     // --- state gauges, set on scrape from the DB ---------------------------------------------
     daily_spend_usd: prometheus::Gauge,
     daily_ceiling_usd: prometheus::Gauge,
+    daily_tokens: IntGaugeVec,
     workpods: IntGaugeVec,
     launches_pending: IntGaugeVec,
     launch_pending_oldest_seconds: Gauge,
@@ -127,6 +129,13 @@ impl Metrics {
         let spend_usd_total = CounterVec::new(
             Opts::new("crucible_spend_usd_total", "USD ledgered, by cost tag."),
             &["cost_tag"],
+        )?;
+        let tokens_total = IntCounterVec::new(
+            Opts::new(
+                "crucible_tokens_total",
+                "Tokens ledgered from ingested runs, by harness, model, and kind.",
+            ),
+            &["harness", "model", "kind"],
         )?;
 
         let reconcile_duration_seconds = HistogramVec::new(
@@ -223,6 +232,13 @@ impl Metrics {
             "crucible_daily_ceiling_usd",
             "The global daily spend ceiling in USD (refreshed on scrape).",
         )?;
+        let daily_tokens = IntGaugeVec::new(
+            Opts::new(
+                "crucible_daily_tokens",
+                "Tokens ledgered so far on the current UTC day, by harness, model, and kind.",
+            ),
+            &["harness", "model", "kind"],
+        )?;
         let workpods = IntGaugeVec::new(
             Opts::new(
                 "crucible_workpods",
@@ -266,6 +282,7 @@ impl Metrics {
         registry.register(Box::new(run_duration_seconds.clone()))?;
         registry.register(Box::new(turns_total.clone()))?;
         registry.register(Box::new(spend_usd_total.clone()))?;
+        registry.register(Box::new(tokens_total.clone()))?;
         registry.register(Box::new(reconcile_duration_seconds.clone()))?;
         registry.register(Box::new(reconcile_inflight_seconds.clone()))?;
         registry.register(Box::new(ingest_failures_total.clone()))?;
@@ -281,6 +298,7 @@ impl Metrics {
         registry.register(Box::new(config_reloads_total.clone()))?;
         registry.register(Box::new(daily_spend_usd.clone()))?;
         registry.register(Box::new(daily_ceiling_usd.clone()))?;
+        registry.register(Box::new(daily_tokens.clone()))?;
         registry.register(Box::new(workpods.clone()))?;
         registry.register(Box::new(launches_pending.clone()))?;
         registry.register(Box::new(launch_pending_oldest_seconds.clone()))?;
@@ -295,6 +313,7 @@ impl Metrics {
             run_duration_seconds,
             turns_total,
             spend_usd_total,
+            tokens_total,
             reconcile_duration_seconds,
             reconcile_inflight_seconds,
             reconcile_started: Mutex::new(None),
@@ -311,6 +330,7 @@ impl Metrics {
             config_reloads_total,
             daily_spend_usd,
             daily_ceiling_usd,
+            daily_tokens,
             workpods,
             launches_pending,
             launch_pending_oldest_seconds,
@@ -353,6 +373,22 @@ impl Metrics {
                 .spend_usd_total
                 .with_label_values(&[cost_tag])
                 .inc_by(usd);
+        }
+    }
+
+    pub(crate) fn record_tokens(&self, entry: &crate::ledger::TokenLedgerEntry) {
+        for (kind, count) in [
+            ("input", entry.input_tokens),
+            ("output", entry.output_tokens),
+            ("cache_read", entry.cache_read_tokens),
+            ("cache_write", entry.cache_write_tokens),
+        ] {
+            if count > 0 {
+                self.0
+                    .tokens_total
+                    .with_label_values(&[entry.harness.as_str(), entry.model.as_str(), kind])
+                    .inc_by(count);
+            }
         }
     }
 
@@ -477,6 +513,22 @@ impl Metrics {
         if let Some(c) = state.daily_ceiling_usd {
             self.0.daily_ceiling_usd.set(c);
         }
+        self.0.daily_tokens.reset();
+        for row in &state.daily_tokens {
+            for (kind, count) in [
+                ("input", row.input_tokens),
+                ("output", row.output_tokens),
+                ("cache_read", row.cache_read_tokens),
+                ("cache_write", row.cache_write_tokens),
+            ] {
+                if count > 0 {
+                    self.0
+                        .daily_tokens
+                        .with_label_values(&[row.harness.as_str(), row.model.as_str(), kind])
+                        .set(count);
+                }
+            }
+        }
         // Reset each vec so a family that dropped to zero disappears, then set every observed pair.
         self.0.workpods.reset();
         for (kind, pod_state, n) in &state.workpods {
@@ -577,6 +629,7 @@ impl Drop for ReconcileGuard {
 pub(crate) struct GaugeState {
     pub(crate) daily_spend_usd: f64,
     pub(crate) daily_ceiling_usd: Option<f64>,
+    pub(crate) daily_tokens: Vec<crate::ledger::TokenDayRow>,
     /// `(kind, state, count)` for every observed work-pod pair.
     pub(crate) workpods: Vec<(String, &'static str, i64)>,
     pub(crate) launches_pending: Vec<(String, i64)>,

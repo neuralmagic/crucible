@@ -723,6 +723,9 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
             clusters.clone(),
             metrics.clone(),
         ));
+        tokio::spawn(crucible_controller::runs::ingest::backfill_token_ledger(
+            db.clone(),
+        ));
         // Live runs' GitHub App tokens are re-minted by the leader alone (ADR-0051).
         if let Some(provider) = cfg.secret_provider.clone() {
             tokio::spawn(crucible_controller::secrets::refresh::watch_loop(
