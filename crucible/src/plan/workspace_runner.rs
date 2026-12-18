@@ -446,11 +446,53 @@ fn run_task<D: Dispatch>(
     };
     let task_span = tracing::info_span!(
         "crucible.task",
+        otel.name = %format!("task: {}", task.name),
+        otel.status_code = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
+        outcome = tracing::field::Empty,
         task = %task.name,
         kind = task_kind,
         attempt = job.attempt,
     );
     let _task_entered = task_span.enter();
+    let attempt = run_attempt_inner(cx, task, job, pending);
+    record_attempt_outcome(&task_span, &attempt);
+    attempt
+}
+
+fn record_attempt_outcome(span: &tracing::Span, attempt: &Attempt) {
+    match &attempt.outcome {
+        crate::plan::attempt::AttemptOutcome::Pass(_) => {
+            span.record("outcome", "pass");
+        }
+        crate::plan::attempt::AttemptOutcome::Skipped(_, _) => {
+            span.record("outcome", "skipped");
+        }
+        crate::plan::attempt::AttemptOutcome::Fail { note, .. } => {
+            span.record("outcome", "fail");
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_description", note.as_str());
+        }
+        crate::plan::attempt::AttemptOutcome::Transport(t) => {
+            span.record("outcome", "transport");
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_description", t.note.as_str());
+        }
+        crate::plan::attempt::AttemptOutcome::TimedOut(deadline) => {
+            span.record("outcome", "timed_out");
+            span.record("otel.status_code", "ERROR");
+            let note = deadline.note();
+            span.record("otel.status_description", note.as_str());
+        }
+    }
+}
+
+fn run_attempt_inner<D: Dispatch>(
+    cx: &Cx<'_, D>,
+    task: &Task,
+    job: Job<'_>,
+    pending: Option<&str>,
+) -> Attempt {
     let Cx {
         dispatch,
         paths,

@@ -980,10 +980,20 @@ pub fn run(
         graph_cfg: None,
         graph: None,
     };
-    let run_id = std::env::var("CRUCIBLE_RUN_ID").unwrap_or_default();
+    let run_id = std::env::var("CRUCIBLE_RUN_ID")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var(crucible_contract::ENV_POD_NAME)
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_default();
     let run_span = tracing::info_span!(
         "crucible.run",
         otel.kind = "consumer",
+        otel.status_code = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
         crucible.run_id = %run_id,
     );
     crate::agent::engine::attach_env_traceparent(&run_span);
@@ -1002,6 +1012,11 @@ pub fn run(
             rerun,
         },
     );
+    if let Err(err) = &result {
+        run_span.record("otel.status_code", "ERROR");
+        let msg = format!("{err:#}");
+        run_span.record("otel.status_description", msg.as_str());
+    }
     if let Some(graph) = engine.graph.take() {
         graph.pane.close();
     }
