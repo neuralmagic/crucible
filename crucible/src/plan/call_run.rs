@@ -356,9 +356,11 @@ impl TaskRunner for WithCalls<'_, '_> {
         self.inner.stage(task, producers)
     }
 
-    fn settled(&mut self, task: &Task, passed: bool) {
-        if !is_call(task) {
-            self.inner.settled(task, passed);
+    fn settled(&mut self, task: &Task, passed: bool) -> Result<(), String> {
+        if is_call(task) {
+            Ok(())
+        } else {
+            self.inner.settled(task, passed)
         }
     }
 

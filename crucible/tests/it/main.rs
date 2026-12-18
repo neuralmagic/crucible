@@ -4,6 +4,7 @@ mod authoring_e2e;
 mod blocks_e2e;
 mod budget_e2e;
 mod call_e2e;
+mod checkpoint_e2e;
 mod compile_anchors;
 mod compile_warnings;
 mod contract_version;

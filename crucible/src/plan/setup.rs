@@ -142,6 +142,7 @@ impl Loaded {
                 paths: self.paths,
                 frozen_injects,
                 commit_per_task,
+                git_memory: None,
                 captured_bytes: std::sync::atomic::AtomicU64::new(0),
                 staged: Default::default(),
                 param_files: self.param_files,

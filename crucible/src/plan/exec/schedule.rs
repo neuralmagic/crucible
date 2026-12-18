@@ -30,7 +30,7 @@ use crate::plan::ir::{
     declared_questions,
 };
 use crate::plan::machine::{BlockedReason, TaskEvent};
-use crate::plan::task_runner::{Staged, TaskRunner};
+use crate::plan::task_runner::{Staged, TaskRunner, settle_result};
 use crucible_contract::decision_request::RunEvidence;
 use crucible_contract::session::TaskStatus;
 
@@ -501,12 +501,12 @@ impl<'p, 'c> Schedule<'p, 'c> {
                     run_batch_with_retries(batch, cfg, runner, ledger, &exempt);
                 let stage = dispatch.first().map_or(Stage::Iteration, |(_, t)| t.stage);
                 ledger.overrun(stage, overrun)?;
-                for ((f, t), (run, result, event)) in dispatch.iter().zip(batch_results) {
+                for ((f, t), (run, mut result, mut event)) in dispatch.iter().zip(batch_results) {
                     if result.attempts > 0 {
                         ledger
                             .machine(*f, &t.name)?
                             .advance(TaskEvent::Dispatched)?;
-                        runner.settled(run, result.status == TaskStatus::Pass);
+                        settle_result(runner, run, &mut result, &mut event);
                     }
                     ledger.record(*f, t, result, event, Settles::Node)?;
                 }
@@ -592,6 +592,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
         };
         let mut result = result;
+        let mut event = event;
         note_unparsed(&mut result, &unparsed);
         ledger.overrun(t.stage, overrun)?;
         let engine_settled = settles_in_engine(&t.task);
@@ -599,7 +600,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             ledger.count_dispatch();
         }
         if engine_settled || result.attempts > 0 {
-            runner.settled(&run, result.status == TaskStatus::Pass);
+            settle_result(runner, &run, &mut result, &mut event);
         }
         ledger.record(f, t, result, event, Settles::Node)
     }

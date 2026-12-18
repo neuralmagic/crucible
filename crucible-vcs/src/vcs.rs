@@ -266,6 +266,31 @@ fn commit_patch(
     }
 }
 
+/// Whether `descendant` is reachable from `ancestor` in the workspace's commit graph.
+pub fn descends(ws: &Path, descendant: &str, ancestor: &str) -> Result<bool> {
+    let repo = Repository::open(ws).context("open workspace repo")?;
+    let descendant =
+        git2::Oid::from_str(descendant).with_context(|| format!("parse sha {descendant}"))?;
+    let ancestor =
+        git2::Oid::from_str(ancestor).with_context(|| format!("parse sha {ancestor}"))?;
+    repo.graph_descendant_of(descendant, ancestor)
+        .context("walking the workspace's commit graph")
+}
+
+/// The net change from `from` to `to`, as a binary-safe patch.
+pub fn patch_between(ws: &Path, from: &str, to: &str) -> Result<Vec<u8>> {
+    let repo = Repository::open(ws).context("open workspace repo")?;
+    let from_id = git2::Oid::from_str(from).with_context(|| format!("parse sha {from}"))?;
+    let to_id = git2::Oid::from_str(to).with_context(|| format!("parse sha {to}"))?;
+    let from = repo
+        .find_commit(from_id)
+        .with_context(|| format!("find commit {from_id}"))?;
+    let to = repo
+        .find_commit(to_id)
+        .with_context(|| format!("find commit {to_id}"))?;
+    commit_patch(ws, &repo, &from, &to)
+}
+
 /// A commit on the walk to `base` whose parent object the workspace does not hold.
 #[derive(Debug, thiserror::Error)]
 #[error("the workspace does not hold the parent of commit {0}")]

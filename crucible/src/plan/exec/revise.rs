@@ -16,7 +16,7 @@ use crate::plan::exec::types::{
 };
 use crate::plan::ir::{REVISION_INPUT, ReviseLoop, Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, TaskEvent};
-use crate::plan::task_runner::{Staged, TaskRunner};
+use crate::plan::task_runner::{Staged, TaskRunner, settle_result};
 use crucible_contract::session::TaskStatus;
 
 struct RoundRow<'p> {
@@ -174,14 +174,14 @@ pub(crate) fn run<'p>(
                                 graced: false,
                                 capped: ledger.capped(parent, t),
                             };
-                            let (result, event, overrun) =
+                            let (mut result, mut event, overrun) =
                                 run_one(&run, p.inputs, cfg, runner, ledger, held);
                             ledger.overrun(t.stage, overrun)?;
                             if result.attempts > 0 {
                                 ledger
                                     .machine(parent, &name)?
                                     .advance(TaskEvent::Dispatched)?;
-                                runner.settled(&run, result.status == TaskStatus::Pass);
+                                settle_result(runner, &run, &mut result, &mut event);
                             }
                             if cfg.early_completion
                                 && t.stage == Stage::Iteration

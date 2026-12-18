@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use anyhow::Context as _;
 use crucible_contract::TransportCause;
 use crucible_contract::emits::DeclaredFile;
 use serde_json::Value;
@@ -179,6 +180,8 @@ pub struct WorkspaceRunner<D> {
     /// memory is per task; false for the scored loop, which owns the same repository for
     /// keep/discard of whole candidates and would find per-task commits in the middle of it.
     pub commit_per_task: bool,
+    /// The run's git memory as it settles, when this runner records one.
+    pub git_memory: Option<GitMemory>,
     /// Bytes captured by this run so far. C-TASK-FILES bounds the run, not any one task: a
     /// pipeline capturing a little at every stage can still fill a disk.
     pub captured_bytes: AtomicU64,
@@ -191,12 +194,129 @@ pub struct WorkspaceRunner<D> {
     pub budget_left: f64,
 }
 
+/// The state a run's git memory starts with: its run start and, for a rerun, the parent's
+/// reused commits, which the workspace already holds.
+pub struct GitMemorySeed {
+    pub start: crate::plan::resume::RunStart,
+    pub commits: Vec<crucible_vcs::git_memory::TaskCommit>,
+    pub fetched: Vec<String>,
+}
+
+pub struct GitMemory {
+    start: crate::plan::resume::RunStart,
+    commits: Vec<crucible_vcs::git_memory::TaskCommit>,
+    fetched: Vec<String>,
+    /// The commit every later task must build on, and the base of its patch.
+    checkpoint: String,
+}
+
 impl<D> WorkspaceRunner<D> {
     /// Count what an interrupted process of this run already captured against the run's bound,
     /// which covers the run and not any one process of it.
     pub fn take_over(&mut self) {
         self.captured_bytes =
             AtomicU64::new(tree_bytes(CapturedFiles::new(&self.paths.state).root()));
+    }
+
+    /// Start recording the run's git memory at the workspace's current commit. A rerun seeds it
+    /// with the parent's reused commits, which the workspace already holds.
+    pub fn begin_git_memory(&mut self, seed: GitMemorySeed) -> anyhow::Result<()> {
+        if !self.commit_per_task {
+            return Ok(());
+        }
+        let checkpoint = crucible_vcs::vcs::head_sha(&self.paths.workspace)
+            .context("reading the workspace's starting commit")?;
+        crate::plan::rerun::write_git_memory(
+            &self.paths.state,
+            &seed.start,
+            &seed.commits,
+            &seed.fetched,
+        )
+        .context("writing the run's starting git memory")?;
+        self.git_memory = Some(GitMemory {
+            start: seed.start,
+            commits: seed.commits,
+            fetched: seed.fetched,
+            checkpoint,
+        });
+        Ok(())
+    }
+
+    /// Record one settled task's net change against the run's checkpoint, or discard it. A
+    /// passing task whose commit does not descend from the checkpoint rewrote the workspace
+    /// history; it is refused rather than recorded as a task that never settled.
+    fn settle_checkpoint(&mut self, task: &Task, passed: bool) -> Result<(), String> {
+        let workspace = &self.paths.workspace;
+        let Some(memory) = self.git_memory.as_mut() else {
+            return Err("git memory was not initialized for this run".to_string());
+        };
+        if !passed {
+            return crucible_vcs::git_memory::restore(workspace, &memory.checkpoint, &[])
+                .map_err(|e| format!("restoring the workspace after {} failed: {e:#}", task.name));
+        }
+        let checkpoint = memory.checkpoint.clone();
+        let label = crucible_vcs::git_memory::task_label(&task.name.0);
+        let new = match crucible_vcs::git_memory::snapshot(workspace, &label) {
+            Ok(new) => new,
+            Err(e) => {
+                let _ = crucible_vcs::git_memory::restore(workspace, &checkpoint, &[]);
+                return Err(format!(
+                    "committing {}'s workspace change failed: {e:#}",
+                    task.name
+                ));
+            }
+        };
+        if new == checkpoint {
+            return Ok(());
+        }
+        let descends = match crucible_vcs::vcs::descends(workspace, &new, &checkpoint) {
+            Ok(descends) => descends,
+            Err(e) => {
+                let _ = crucible_vcs::git_memory::restore(workspace, &checkpoint, &[]);
+                return Err(format!(
+                    "checking {}'s commit graph failed: {e:#}",
+                    task.name
+                ));
+            }
+        };
+        if !descends {
+            let _ = crucible_vcs::git_memory::restore(workspace, &checkpoint, &[]);
+            return Err(format!(
+                "{} rewrote the workspace history: commit {new} does not descend from the run's \
+                 checkpoint {checkpoint}; a run must build on its settled tasks",
+                task.name
+            ));
+        }
+        let patch = match crucible_vcs::vcs::patch_between(workspace, &checkpoint, &new) {
+            Ok(patch) => patch,
+            Err(e) => {
+                let _ = crucible_vcs::git_memory::restore(workspace, &checkpoint, &[]);
+                return Err(format!(
+                    "recording {}'s workspace change failed: {e:#}",
+                    task.name
+                ));
+            }
+        };
+        let mut commits = memory.commits.clone();
+        commits.push(crucible_vcs::git_memory::TaskCommit {
+            task: task.name.0.clone(),
+            patch,
+        });
+        if let Err(e) = crate::plan::rerun::write_git_memory(
+            &self.paths.state,
+            &memory.start,
+            &commits,
+            &memory.fetched,
+        ) {
+            let _ = crucible_vcs::git_memory::restore(workspace, &checkpoint, &[]);
+            return Err(format!(
+                "writing the git memory after {} failed: {e:#}",
+                task.name
+            ));
+        }
+        memory.commits = commits;
+        memory.checkpoint = new;
+        Ok(())
     }
 }
 
@@ -302,30 +422,26 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
     /// An isolated task contributes nothing either way. Its worktree is discarded by contract
     /// and only its declared output continues, so there is no workspace change to record. A
     /// task in a block execution's worktree records into that worktree instead.
-    fn settled(&mut self, task: &Task, passed: bool) {
+    fn settled(&mut self, task: &Task, passed: bool) -> Result<(), String> {
         if !self.commit_per_task || task.isolation.is_some() {
-            return;
+            return Ok(());
         }
-        let block_root;
-        let workspace = match &task.block_worktree {
-            Some(key) => {
-                block_root = block_worktree(&self.paths, key);
-                if !block_root.join(".git").exists() {
-                    return;
-                }
-                &block_root
-            }
-            None => &self.paths.workspace,
+        let Some(key) = &task.block_worktree else {
+            return self.settle_checkpoint(task, passed);
         };
+        let root = block_worktree(&self.paths, key);
+        if !root.join(".git").exists() {
+            return Ok(());
+        }
         let outcome = if passed {
             crucible_vcs::git_memory::snapshot(
-                workspace,
+                &root,
                 &crucible_vcs::git_memory::task_label(&task.name.0),
             )
             .map(|_| ())
         } else {
-            crucible_vcs::vcs::head_sha(workspace)
-                .and_then(|head| crucible_vcs::git_memory::restore(workspace, &head, &[]))
+            crucible_vcs::vcs::head_sha(&root)
+                .and_then(|head| crucible_vcs::git_memory::restore(&root, &head, &[]))
         };
         if let Err(error) = outcome {
             // Git memory failing is worth saying out loud: a resumed run rebuilds from these
@@ -336,6 +452,7 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
                 if passed { "commit" } else { "discard" }
             );
         }
+        Ok(())
     }
 
     /// Isolated tasks that are ready together run concurrently, each in its own worktree.
