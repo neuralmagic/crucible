@@ -339,6 +339,32 @@ pub(crate) fn current_trace_env() -> Option<(String, Option<String>)> {
     trace_env_from_context(&tracing::Span::current().context())
 }
 
+pub(crate) fn attach_env_traceparent(span: &tracing::Span) {
+    use opentelemetry::propagation::TextMapPropagator as _;
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    let Ok(tp) = std::env::var("TRACEPARENT") else {
+        return;
+    };
+    let tp = tp.trim();
+    if tp.is_empty() {
+        return;
+    }
+    let mut carrier = HashMap::with_capacity(2);
+    carrier.insert("traceparent".to_string(), tp.to_string());
+    if let Ok(ts) = std::env::var("TRACESTATE") {
+        let ts = ts.trim();
+        if !ts.is_empty() {
+            carrier.insert("tracestate".to_string(), ts.to_string());
+        }
+    }
+    let cx = TraceContextPropagator::new().extract(&carrier);
+    if cx.span().span_context().is_valid() {
+        let _ = span.set_parent(cx);
+    }
+}
+
 /// The pure half of [`current_trace_env`]: inject `cx` through the W3C propagator, returning the
 /// `traceparent` (and a non-empty `tracestate`) only when `cx` carries a valid span context.
 fn trace_env_from_context(cx: &opentelemetry::Context) -> Option<(String, Option<String>)> {
