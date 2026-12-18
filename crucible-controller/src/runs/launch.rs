@@ -14,7 +14,31 @@ use anyhow::{Context, Result};
 
 /// Dispatch `issue`'s playbook launch, parking it when its pack is unconvertible.
 pub(crate) async fn launch(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
-    let Err(e) = start(db, cfg, issue).await else {
+    use tracing::Instrument as _;
+
+    let playbook = match &issue.kind {
+        crate::issues::model::InputKind::Playbook { playbook, .. } => playbook.as_str(),
+        _ => "",
+    };
+    let stored_tp = crate::issues::store::get_traceparent(db.pool(), &issue.key)
+        .await
+        .ok()
+        .flatten();
+    let span = tracing::info_span!(
+        "launch.dispatch",
+        otel.kind = "internal",
+        issue_key = %issue.key,
+        crucible.issue_key = %issue.key,
+        crucible.playbook = %playbook,
+    );
+    crate::telemetry::attach_traceparent(&span, stored_tp.as_deref());
+    if stored_tp.is_none() {
+        let minted = span.in_scope(crate::runs::workpod::trace::current_trace_env);
+        if let Some((tp, _)) = minted {
+            let _ = crate::issues::store::set_traceparent(db.pool(), &issue.key, &tp).await;
+        }
+    }
+    let Err(e) = start(db, cfg, issue).instrument(span).await else {
         return Ok(());
     };
     let Some(refusal) = e.downcast_ref::<crate::playbooks::pack_trees::Unconvertible>() else {

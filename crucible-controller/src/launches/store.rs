@@ -67,6 +67,9 @@ pub(crate) async fn insert_playbook_launch_with(
         launch.dispatch.model,
     )
     .await?;
+    if let Some((tp, _)) = crate::runs::workpod::trace::current_trace_env() {
+        crate::issues::store::set_traceparent(&mut **tx, key, &tp).await?;
+    }
     sqlx::query!(
         "INSERT INTO playbook_launches (key, playbook, params, schema_digest, max_cost, max_time, \
          advance_dedupe, dedupe_schedule, origin, draft_version, created_by, launcher_groups, \

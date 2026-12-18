@@ -8,10 +8,15 @@
 //! flushes and shuts the tracer provider down so buffered spans aren't lost on exit.
 
 use opentelemetry::KeyValue;
-use opentelemetry::trace::{Span as _, TracerProvider as _};
+use opentelemetry::propagation::TextMapPropagator as _;
+use opentelemetry::trace::{
+    Span as _, SpanKind, TraceContextExt as _, TraceId, TracerProvider as _,
+};
 use opentelemetry_otlp::WithExportConfig as _;
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::{SamplingDecision, SamplingResult, SdkTracerProvider, ShouldSample};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -113,15 +118,67 @@ fn build_provider(endpoint: &str, pool_tags: Vec<KeyValue>) -> anyhow::Result<Sd
         .with_attributes(attrs)
         .build();
     Ok(SdkTracerProvider::builder()
+        .with_sampler(DropOrphanDbSampler)
         .with_span_processor(DbPoolTags { tags: pool_tags })
         .with_batch_exporter(exporter)
         .with_resource(resource)
         .build())
 }
 
+#[derive(Debug, Clone)]
+struct DropOrphanDbSampler;
+
+impl ShouldSample for DropOrphanDbSampler {
+    fn should_sample(
+        &self,
+        parent_context: Option<&opentelemetry::Context>,
+        _trace_id: TraceId,
+        name: &str,
+        _span_kind: &SpanKind,
+        _attributes: &[KeyValue],
+        _links: &[opentelemetry::trace::Link],
+    ) -> SamplingResult {
+        if let Some(cx) = parent_context {
+            let span_ref = cx.span();
+            let sc = span_ref.span_context();
+            if sc.is_valid() {
+                return SamplingResult {
+                    decision: SamplingDecision::RecordAndSample,
+                    attributes: Vec::new(),
+                    trace_state: sc.trace_state().clone(),
+                };
+            }
+        }
+        if name.starts_with("db.") {
+            return SamplingResult {
+                decision: SamplingDecision::Drop,
+                attributes: Vec::new(),
+                trace_state: Default::default(),
+            };
+        }
+        SamplingResult {
+            decision: SamplingDecision::RecordAndSample,
+            attributes: Vec::new(),
+            trace_state: Default::default(),
+        }
+    }
+}
+
+pub(crate) fn attach_traceparent(span: &tracing::Span, traceparent: Option<&str>) {
+    let Some(tp) = traceparent.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let mut carrier = std::collections::HashMap::with_capacity(1);
+    carrier.insert("traceparent".to_string(), tp.to_string());
+    let cx = TraceContextPropagator::new().extract(&carrier);
+    if cx.span().span_context().is_valid() {
+        let _ = span.set_parent(cx);
+    }
+}
+
 /// `with_endpoint` uses its argument verbatim, but an OTLP/HTTP collector only serves traces at
 /// `/v1/traces`, and a base URL silently 404s every batch. Accept either form.
-fn traces_url(endpoint: &str) -> String {
+pub(crate) fn traces_url(endpoint: &str) -> String {
     let base = endpoint.trim_end_matches('/');
     if base.ends_with("/v1/traces") {
         base.to_string()
@@ -259,5 +316,48 @@ mod tests {
     #[test]
     fn an_unparseable_url_yields_no_tags() {
         assert!(pool_tags("not a url").is_empty());
+    }
+
+    #[test]
+    fn orphan_db_sampler_drops_root_db_spans_and_keeps_child_and_launch_spans() {
+        use crate::telemetry::DropOrphanDbSampler;
+        use opentelemetry::trace::{
+            SpanContext, SpanId, SpanKind, TraceContextExt as _, TraceFlags, TraceId, TraceState,
+        };
+        use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample as _};
+
+        let sampler = DropOrphanDbSampler;
+        let trace_id = TraceId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+        let root_db =
+            sampler.should_sample(None, trace_id, "db.get_run", &SpanKind::Client, &[], &[]);
+        assert_eq!(root_db.decision, SamplingDecision::Drop);
+
+        let root_launch = sampler.should_sample(
+            None,
+            trace_id,
+            "launch.dispatch",
+            &SpanKind::Internal,
+            &[],
+            &[],
+        );
+        assert_eq!(root_launch.decision, SamplingDecision::RecordAndSample);
+
+        let parent_sc = SpanContext::new(
+            trace_id,
+            SpanId::from_hex("0123456789abcdef").unwrap(),
+            TraceFlags::SAMPLED,
+            false,
+            TraceState::default(),
+        );
+        let parent_cx = opentelemetry::Context::new().with_remote_span_context(parent_sc);
+        let child_db = sampler.should_sample(
+            Some(&parent_cx),
+            trace_id,
+            "db.get_run",
+            &SpanKind::Client,
+            &[],
+            &[],
+        );
+        assert_eq!(child_db.decision, SamplingDecision::RecordAndSample);
     }
 }

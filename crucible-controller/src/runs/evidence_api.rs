@@ -17,7 +17,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::put;
+use axum::routing::{post, put};
 use axum::{Extension, Json, Router};
 use crucible_contract::{ArtifactKind, EvidenceRefused, EvidenceStored};
 use std::path::PathBuf;
@@ -30,15 +30,137 @@ pub(crate) struct EvidenceState {
     pub(crate) guard: HumanOrKeyGuard,
 }
 
+const MAX_OTLP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_OTLP_INFLIGHT: usize = 8;
+
+#[derive(Clone)]
+struct OtlpRelay {
+    client: reqwest::Client,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl OtlpRelay {
+    fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_OTLP_INFLIGHT)),
+        }
+    }
+}
+
+fn allowed_otlp_content_type(headers: &axum::http::HeaderMap) -> Result<&'static str, String> {
+    let Some(raw) = headers.get(header::CONTENT_TYPE) else {
+        return Ok("application/x-protobuf");
+    };
+    let Ok(val) = raw.to_str() else {
+        return Err("invalid Content-Type header".to_string());
+    };
+    let media = val.split(';').next().unwrap_or("").trim();
+    if media.eq_ignore_ascii_case("application/x-protobuf") {
+        Ok("application/x-protobuf")
+    } else if media.eq_ignore_ascii_case("application/json") {
+        Ok("application/json")
+    } else {
+        Err(format!("unsupported OTLP Content-Type: {media}"))
+    }
+}
+
+fn allowed_otlp_content_encoding(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<&'static str>, String> {
+    let Some(raw) = headers.get(header::CONTENT_ENCODING) else {
+        return Ok(None);
+    };
+    let Ok(val) = raw.to_str() else {
+        return Err("invalid Content-Encoding header".to_string());
+    };
+    let enc = val.trim();
+    if enc.is_empty() || enc.eq_ignore_ascii_case("identity") {
+        Ok(None)
+    } else if enc.eq_ignore_ascii_case("gzip") {
+        Ok(Some("gzip"))
+    } else {
+        Err(format!("unsupported OTLP Content-Encoding: {enc}"))
+    }
+}
+
 pub(crate) fn router(state: EvidenceState) -> Router {
+    let relay = OtlpRelay::new();
     Router::new()
         .route("/api/evidence/runs/{run_id}/{kind}", put(upload).get(fetch))
         .route("/api/runs/{run_id}/evidence/{kind}", put(upload).get(fetch))
+        .route("/api/evidence/otlp/v1/traces", post(relay_otlp_traces))
+        .layer(Extension(relay))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_pod_token_or_human,
         ))
         .with_state(state)
+}
+
+async fn relay_otlp_traces(
+    grant: Option<Extension<Grant>>,
+    Extension(relay): Extension<OtlpRelay>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+) -> Response {
+    if grant.is_none() {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "OTLP trace relay requires a run pod token".to_string(),
+        );
+    }
+    let content_type = match allowed_otlp_content_type(&headers) {
+        Ok(ct) => ct,
+        Err(msg) => return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg),
+    };
+    let content_encoding = match allowed_otlp_content_encoding(&headers) {
+        Ok(ce) => ce,
+        Err(msg) => return refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg),
+    };
+    let Ok(_permit) = relay.permits.clone().try_acquire_owned() else {
+        return refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "OTLP trace relay saturated".to_string(),
+        );
+    };
+    let upstream = match std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+        Ok(ep) if !ep.trim().is_empty() => crate::telemetry::traces_url(ep.trim()),
+        _ => return StatusCode::ACCEPTED.into_response(),
+    };
+    let bytes = match axum::body::to_bytes(body, MAX_OTLP_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("OTLP payload exceeds {MAX_OTLP_BODY_BYTES} bytes"),
+            );
+        }
+    };
+    let mut req = relay
+        .client
+        .post(&upstream)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(bytes);
+    if let Some(ce) = content_encoding {
+        req = req.header(header::CONTENT_ENCODING, ce);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            status.into_response()
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "otlp relay: upstream forward failed");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
 }
 
 /// Admit a pod token with its grant, or hand the request to the human guard.
@@ -681,5 +803,30 @@ mod tests {
             StatusCode::OK,
             "the open guard admits everyone else"
         );
+    }
+
+    #[test]
+    fn otlp_relay_allowlists_content_type_and_encoding() {
+        use crate::runs::evidence_api::{allowed_otlp_content_encoding, allowed_otlp_content_type};
+
+        let mut h = axum::http::HeaderMap::new();
+        assert_eq!(
+            allowed_otlp_content_type(&h).unwrap(),
+            "application/x-protobuf"
+        );
+        h.insert(
+            header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
+        assert_eq!(allowed_otlp_content_type(&h).unwrap(), "application/json");
+        h.insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
+        assert!(allowed_otlp_content_type(&h).is_err());
+
+        let mut enc = axum::http::HeaderMap::new();
+        assert_eq!(allowed_otlp_content_encoding(&enc).unwrap(), None);
+        enc.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        assert_eq!(allowed_otlp_content_encoding(&enc).unwrap(), Some("gzip"));
+        enc.insert(header::CONTENT_ENCODING, "br".parse().unwrap());
+        assert!(allowed_otlp_content_encoding(&enc).is_err());
     }
 }

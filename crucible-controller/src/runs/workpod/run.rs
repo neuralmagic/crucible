@@ -988,6 +988,7 @@ pub(crate) async fn dispatch_run(
         // Inject this dispatch's W3C trace context so the loop pod's engine re-roots its `run`
         // span under it (a no-op when the controller isn't exporting spans).
         crate::runs::workpod::trace::inject_dispatch_context(&mut pod);
+        crate::runs::workpod::trace::inject_otlp_relay(&mut pod);
         if let Some(gateway) = gateway.as_ref() {
             gateway
                 .start(

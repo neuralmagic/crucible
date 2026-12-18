@@ -22,8 +22,34 @@ use std::time::Duration;
 ///
 /// This is where the completion edge's span lives — the ingest is the work, whereas the
 /// [`ingest_completion`] check that precedes it is a poll that finds nothing on almost every tick.
-#[tracing::instrument(skip(db, session), fields(issue_key = %key, %run_id))]
 pub async fn complete_run(
+    db: &Db,
+    key: &str,
+    run_id: &str,
+    pod: Option<&str>,
+    session: &str,
+) -> Result<RunDisposition> {
+    use tracing::Instrument as _;
+
+    let stored_tp = crate::issues::store::get_traceparent(db.pool(), key)
+        .await
+        .ok()
+        .flatten();
+    let span = tracing::info_span!(
+        "complete_run",
+        otel.kind = "internal",
+        issue_key = %key,
+        %run_id,
+        crucible.issue_key = %key,
+        crucible.run_id = %run_id,
+    );
+    crate::telemetry::attach_traceparent(&span, stored_tp.as_deref());
+    complete_run_inner(db, key, run_id, pod, session)
+        .instrument(span)
+        .await
+}
+
+async fn complete_run_inner(
     db: &Db,
     key: &str,
     run_id: &str,

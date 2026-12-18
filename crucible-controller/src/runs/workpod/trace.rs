@@ -20,7 +20,7 @@ const TRACESTATE_ENV: &str = "TRACESTATE";
 /// Serialize the current tracing span's OTel context to W3C `(traceparent, tracestate)`, or `None`
 /// when tracing isn't recording — no OTLP layer installed, or an invalid/all-zeros span context.
 /// A local `TraceContextPropagator` (not the global) mirrors the engine's extraction side.
-fn current_trace_env() -> Option<(String, Option<String>)> {
+pub(crate) fn current_trace_env() -> Option<(String, Option<String>)> {
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
     trace_env_from_context(&tracing::Span::current().context())
 }
@@ -47,6 +47,74 @@ fn trace_env_from_context(cx: &opentelemetry::Context) -> Option<(String, Option
 pub(crate) fn inject_dispatch_context(pod: &mut Pod) {
     if let Some((traceparent, tracestate)) = current_trace_env() {
         apply_trace_env(pod, &traceparent, tracestate.as_deref());
+    }
+}
+
+pub(crate) fn inject_otlp_relay(pod: &mut Pod) {
+    let otlp_enabled = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if !otlp_enabled {
+        return;
+    }
+    let fallback = std::env::var("CONTROLLER_EXTERNAL_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(spec) = pod.spec.as_mut() else {
+        return;
+    };
+    for c in spec.containers.iter_mut() {
+        let controller_url = c
+            .env
+            .as_ref()
+            .and_then(|env| {
+                env.iter()
+                    .find(|v| v.name == "CRUCIBLE_CONTROLLER_URL")
+                    .and_then(|v| v.value.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| fallback.clone());
+        let Some(base) = controller_url else {
+            continue;
+        };
+        let endpoint = format!("{}/api/evidence/otlp/v1/traces", base.trim_end_matches('/'));
+        apply_container_otlp_relay_env(c, &endpoint);
+    }
+}
+
+fn apply_container_otlp_relay_env(
+    c: &mut k8s_openapi::api::core::v1::Container,
+    traces_endpoint: &str,
+) {
+    const TRACES_EP: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+    const PROTOCOL: &str = "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL";
+    let env = c.env.get_or_insert_with(Default::default);
+    if env.iter().any(|v| v.name == TRACES_EP) {
+        return;
+    }
+    env.push(EnvVar {
+        name: TRACES_EP.to_string(),
+        value: Some(traces_endpoint.to_string()),
+        value_from: None,
+    });
+    env.retain(|v| v.name != PROTOCOL);
+    env.push(EnvVar {
+        name: PROTOCOL.to_string(),
+        value: Some("http/protobuf".to_string()),
+        value_from: None,
+    });
+}
+
+#[cfg(test)]
+fn apply_otlp_relay_env(pod: &mut Pod, traces_endpoint: &str) {
+    let Some(spec) = pod.spec.as_mut() else {
+        return;
+    };
+    for c in spec.containers.iter_mut() {
+        apply_container_otlp_relay_env(c, traces_endpoint);
     }
 }
 
@@ -166,6 +234,28 @@ mod tests {
         assert!(
             !env.iter().any(|v| v.name == TRACESTATE_ENV),
             "stale tracestate cleared on re-stamp"
+        );
+    }
+
+    #[test]
+    fn otlp_relay_sets_http_traces_endpoint_without_overwriting_explicit_override() {
+        let mut pod = pod_with_containers(1);
+        apply_otlp_relay_env(&mut pod, "https://ext.example/api/evidence/otlp/v1/traces");
+        assert_eq!(
+            env_of(&pod, 0, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").as_deref(),
+            Some("https://ext.example/api/evidence/otlp/v1/traces")
+        );
+        assert_eq!(
+            env_of(&pod, 0, "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL").as_deref(),
+            Some("http/protobuf")
+        );
+        apply_otlp_relay_env(
+            &mut pod,
+            "https://other.example/api/evidence/otlp/v1/traces",
+        );
+        assert_eq!(
+            env_of(&pod, 0, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").as_deref(),
+            Some("https://ext.example/api/evidence/otlp/v1/traces")
         );
     }
 }
