@@ -3451,7 +3451,7 @@ fn the_playbook_wrapper_reports_the_code_of_an_engine_that_settles_at_once() {
 fn the_playbook_wrapper_forwards_a_termination_and_waits_for_the_engine() {
     let starts = Starts::with_engine(
         &render_playbook(&k8s_profile(""), playbook_launch()),
-        "#!/bin/sh\ntouch \"$FAKE_DIR/started\"\ntrap 'echo stopped > \"$FAKE_DIR/stopped\"; exit 0' TERM\nwhile :; do sleep 0.05; done\n",
+        "#!/bin/sh\ntrap 'echo stopped > \"$FAKE_DIR/stopped\"; exit 0' TERM\ntouch \"$FAKE_DIR/started\"\nwhile :; do sleep 0.05; done\n",
     );
     let mut child = std::process::Command::new("sh")
         .arg("-c")
