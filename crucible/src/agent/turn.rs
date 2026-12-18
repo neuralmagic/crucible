@@ -141,6 +141,7 @@ pub(crate) struct StreamPump {
     chain: ToolChain,
     events: Vec<AgentEvent>,
     chain_events: Vec<AgentEvent>,
+    mcp_spans: McpSpanTracker,
 }
 
 impl StreamPump {
@@ -161,6 +162,7 @@ impl StreamPump {
             chain,
             events: Vec::new(),
             chain_events: Vec::new(),
+            mcp_spans: McpSpanTracker::default(),
         }
     }
 
@@ -181,7 +183,9 @@ impl StreamPump {
             chain,
             events,
             chain_events,
+            mcp_spans,
         } = self;
+        mcp_spans.observe_raw_line(line);
         // Compact mode runs two decoders over one line, so the Value parse is shared; solo,
         // the decoder parses through its own entry, which is a typed fast path where the
         // harness has one. Both decode into reused buffers.
@@ -203,6 +207,7 @@ impl StreamPump {
                 Some(redactor) => {
                     let scrubbed = redactor.event(ev);
                     let scrubbed = &*scrubbed;
+                    mcp_spans.observe_event(scrubbed);
                     if json {
                         let line = redactor.text(line);
                         sink(&line, RawStream::Stdout, Some(scrubbed));
@@ -211,6 +216,7 @@ impl StreamPump {
                     }
                 }
                 None => {
+                    mcp_spans.observe_event(ev);
                     if json {
                         sink(line, RawStream::Stdout, Some(ev));
                     } else if let Some(human) = human_line(ev) {
@@ -238,16 +244,115 @@ impl StreamPump {
     /// The turn's running cost and chain stop once the stream ends, after the chain's end-of-turn
     /// reports reach `sink`.
     pub(crate) fn finish(
-        self,
+        mut self,
         redactor: Option<&crucible_harness::redact::Redactor>,
         sink: &mut impl FnMut(&str, RawStream, Option<&AgentEvent>),
     ) -> PumpEnd {
+        self.mcp_spans.finish();
         report_chain(redactor, &self.chain, sink);
         PumpEnd {
             cost: self.cost,
             stopped: self.chain.into_stopped(),
         }
     }
+}
+
+#[derive(Default)]
+struct McpSpanTracker {
+    open: std::collections::HashMap<
+        String,
+        std::collections::VecDeque<(String, std::time::SystemTime)>,
+    >,
+}
+
+impl McpSpanTracker {
+    fn observe_raw_line(&mut self, line: &str) {
+        if !line.contains("\"tool_execution_start\"") {
+            return;
+        }
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        if msg.get("type").and_then(serde_json::Value::as_str) != Some("tool_execution_start") {
+            return;
+        }
+        let Some(name) = msg.get("toolName").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        if !is_mcp_tool(name) {
+            return;
+        }
+        self.open
+            .entry(name.to_string())
+            .or_default()
+            .push_back((String::new(), std::time::SystemTime::now()));
+    }
+
+    fn observe_event(&mut self, ev: &AgentEvent) {
+        let AgentEvent::Tool {
+            name,
+            summary,
+            result,
+            failed,
+            ..
+        } = ev
+        else {
+            return;
+        };
+        if !is_mcp_tool(name) {
+            return;
+        }
+        if result.is_none() && !*failed {
+            self.open
+                .entry(name.clone())
+                .or_default()
+                .push_back((summary.clone(), std::time::SystemTime::now()));
+            return;
+        }
+        let end = std::time::SystemTime::now();
+        let (start_summary, start) = self
+            .open
+            .get_mut(name)
+            .and_then(std::collections::VecDeque::pop_front)
+            .unwrap_or_else(|| (String::new(), end));
+        let input = if !start_summary.is_empty() {
+            start_summary.as_str()
+        } else {
+            summary.as_str()
+        };
+        let err = failed.then(|| result.as_deref().unwrap_or(summary.as_str()));
+        crate::agent::engine::emit_mcp_tool_span(
+            &tracing::Span::current(),
+            name,
+            input,
+            err,
+            *failed,
+            start,
+            end,
+        );
+    }
+
+    fn finish(&mut self) {
+        let end = std::time::SystemTime::now();
+        let parent = tracing::Span::current();
+        for (name, mut pending) in self.open.drain() {
+            while let Some((summary, start)) = pending.pop_front() {
+                crate::agent::engine::emit_mcp_tool_span(
+                    &parent,
+                    &name,
+                    &summary,
+                    Some("turn ended before tool result"),
+                    true,
+                    start,
+                    end,
+                );
+            }
+        }
+    }
+}
+
+fn is_mcp_tool(name: &str) -> bool {
+    name.starts_with("mcp__") || name.starts_with("mcp:") || name == "mcp_tool_call"
 }
 
 /// Send each of `chain`'s end-of-turn reports to `sink` as a `Log` event.
@@ -766,5 +871,63 @@ mod tests {
             line,
             "\u{1f527} mcp__buildit__run failed: push to https://***@quay.io/ refused, GH_TOKEN=***"
         );
+    }
+
+    #[test]
+    fn mcp_span_tracker_pairs_starts_and_results_and_ignores_non_mcp_tools() {
+        let mut tracker = crate::agent::turn::McpSpanTracker::default();
+        tracker.observe_event(&AgentEvent::Tool {
+            name: "Bash".into(),
+            summary: "$ ls".into(),
+            subagent: false,
+            input: None,
+            result: None,
+            failed: false,
+        });
+        assert!(tracker.open.is_empty());
+
+        tracker.observe_event(&AgentEvent::Tool {
+            name: "mcp__kueue__workload_submit".into(),
+            summary: "queue=gpu".into(),
+            subagent: false,
+            input: None,
+            result: None,
+            failed: false,
+        });
+        assert_eq!(
+            tracker
+                .open
+                .get("mcp__kueue__workload_submit")
+                .map(std::collections::VecDeque::len),
+            Some(1)
+        );
+        tracker.observe_event(&AgentEvent::Tool {
+            name: "mcp__kueue__workload_submit".into(),
+            summary: "result".into(),
+            subagent: false,
+            input: None,
+            result: Some("ok".into()),
+            failed: false,
+        });
+        assert_eq!(
+            tracker
+                .open
+                .get("mcp__kueue__workload_submit")
+                .map(std::collections::VecDeque::len),
+            Some(0)
+        );
+
+        tracker.observe_raw_line(
+            r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"mcp__kueue__workload_status"}"#,
+        );
+        assert_eq!(
+            tracker
+                .open
+                .get("mcp__kueue__workload_status")
+                .map(std::collections::VecDeque::len),
+            Some(1)
+        );
+        tracker.finish();
+        assert!(tracker.open.is_empty());
     }
 }

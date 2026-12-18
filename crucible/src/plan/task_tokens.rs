@@ -189,6 +189,17 @@ impl TokenEndpoint {
     }
 
     fn fetch(&self, server: &RunServer, task: &str) -> Result<Issued, TaskTokenError> {
+        let span = tracing::info_span!(
+            "task_tokens.exchange",
+            otel.name = %format!("oauth.token {}", server.name),
+            otel.kind = "client",
+            otel.status_code = tracing::field::Empty,
+            otel.status_description = tracing::field::Empty,
+            server = %server.name,
+            task = %task,
+            http.status_code = tracing::field::Empty,
+        );
+        let _entered = span.enter();
         let http = |source| TaskTokenError::Http {
             server: server.name.to_string(),
             source,
@@ -213,22 +224,36 @@ impl TokenEndpoint {
         let body = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(&form)
             .finish();
-        let response = self
+        let mut req = self
             .client
             .post(&self.url)
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .map_err(http)?;
+            .body(body);
+        if let Some((tp, ts)) = crate::agent::engine::current_trace_env() {
+            req = req.header("traceparent", tp);
+            if let Some(ts) = ts {
+                req = req.header("tracestate", ts);
+            }
+        }
+        let response = req.send().map_err(|e| {
+            span.record("otel.status_code", "ERROR");
+            let msg = e.to_string();
+            span.record("otel.status_description", msg.as_str());
+            http(e)
+        })?;
         let status = response.status();
+        span.record("http.status_code", status.as_u16());
         if !status.is_success() {
             let code = response
                 .json::<Refusal>()
                 .map(|r| r.error)
                 .unwrap_or_default();
+            let reason = format!("HTTP {status} {code}").trim_end().to_string();
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_description", reason.as_str());
             return Err(TaskTokenError::Refused {
                 server: server.name.to_string(),
-                reason: format!("HTTP {status} {code}").trim_end().to_string(),
+                reason,
             });
         }
         response.json().map_err(http)

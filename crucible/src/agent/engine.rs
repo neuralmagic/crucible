@@ -132,6 +132,64 @@ pub(crate) fn synthesize_tool_spans(
     }
 }
 
+pub(crate) fn emit_mcp_tool_span(
+    parent: &tracing::Span,
+    name: &str,
+    summary: &str,
+    error: Option<&str>,
+    failed: bool,
+    start: std::time::SystemTime,
+    end: std::time::SystemTime,
+) {
+    use opentelemetry::KeyValue;
+    use opentelemetry::trace::{Span as _, TraceContextExt as _, Tracer as _};
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    let Some(provider) = PROVIDER.get() else {
+        return;
+    };
+    let cx = parent.context();
+    if !cx.span().span_context().is_valid() {
+        return;
+    }
+    let (server, tool) = split_mcp_name(name);
+    let mut attrs = vec![
+        KeyValue::new("tool.name", name.to_string()),
+        KeyValue::new("mcp.server", server.to_string()),
+        KeyValue::new("mcp.tool", tool.to_string()),
+        KeyValue::new("tool.error", failed),
+    ];
+    if !summary.is_empty() {
+        attrs.push(KeyValue::new("tool.input", summary.to_string()));
+    }
+    let end = end.max(start);
+    let tracer = provider.tracer(SERVICE_NAME);
+    let builder = tracer
+        .span_builder(name.to_string())
+        .with_kind(opentelemetry::trace::SpanKind::Client)
+        .with_start_time(start)
+        .with_attributes(attrs);
+    let mut span = tracer.build_with_context(builder, &cx);
+    if failed {
+        let msg = error
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mcp tool call failed");
+        span.set_status(opentelemetry::trace::Status::error(msg.to_string()));
+    }
+    span.end_with_timestamp(end);
+}
+
+fn split_mcp_name(name: &str) -> (&str, &str) {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        return rest.split_once("__").unwrap_or((rest, ""));
+    }
+    if let Some(rest) = name.strip_prefix("mcp:") {
+        return rest.split_once(':').unwrap_or((rest, ""));
+    }
+    ("", name)
+}
+
 /// What the engine exports for a turn, resolved from the installed OTLP providers. Spans and content
 /// logs install independently (spans on a traces endpoint; content logs on the opt-in flag plus a
 /// logs endpoint), so content-only is reachable via a logs-specific endpoint override, not linear.
