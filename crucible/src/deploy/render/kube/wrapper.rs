@@ -148,10 +148,11 @@ mkdir -p "$D/state"
 n=$(( $(cat "$D/state/starts" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$D/state/starts"
 if [ "$n" -le {MAX_PLAYBOOK_STARTS} ]; then{rerun_setup}{echo_setup}
-  crucible plan run --manifest "$D/{manifest_file}" --max-cost {max_cost} --max-time {max_time}{driver_flag}{harness_flag}{model_flag}{variant_flag}{param_flags}{interactive_flag}{resume_flag} &
-  engine=$!
   signalled=
   trap 'signalled=1; kill -TERM "$engine" 2>/dev/null' TERM INT
+  crucible plan run --manifest "$D/{manifest_file}" --max-cost {max_cost} --max-time {max_time}{driver_flag}{harness_flag}{model_flag}{variant_flag}{param_flags}{interactive_flag}{resume_flag} &
+  engine=$!
+  if [ -n "$signalled" ]; then kill -TERM "$engine" 2>/dev/null; fi
   wait "$engine"
   rc=$?
   while [ -n "$signalled" ]; do
@@ -201,11 +202,12 @@ exit $rc
         let ended = crate::plan::INVALID_VERDICT_EXIT;
         Ok(format!(
             r#"D={domain_dir}
+signalled=
+trap 'signalled=1; kill -TERM "$engine" 2>/dev/null' TERM INT
 crucible --manifest="$D/{manifest_file}" --ui=stream --agent-backend=openshell \
   --sandbox-image={sandbox_image} --control-port={CONTROL_PORT} --iterations={iterations} --max-cost={max_cost}{results_bucket_flag}{pr_repo_flag}{compute_driver_flag}{harness_flag}{model_flag}{resume_flag} &
 engine=$!
-signalled=
-trap 'signalled=1; kill -TERM "$engine" 2>/dev/null' TERM INT
+if [ -n "$signalled" ]; then kill -TERM "$engine" 2>/dev/null; fi
 wait "$engine"
 rc=$?
 while [ -n "$signalled" ]; do
