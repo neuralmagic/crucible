@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::dispatch::run_one;
+use crate::plan::exec::dispatch::{run_one, settle_result};
 use crate::plan::exec::frame::FrameId;
 use crate::plan::exec::handler;
 use crate::plan::exec::inputs::settled_entry;
@@ -174,14 +174,14 @@ pub(crate) fn run<'p>(
                                 graced: false,
                                 capped: ledger.capped(parent, t),
                             };
-                            let (result, event, overrun) =
+                            let (mut result, mut event, overrun) =
                                 run_one(&run, p.inputs, cfg, runner, ledger, held);
                             ledger.overrun(t.stage, overrun)?;
                             if result.attempts > 0 {
                                 ledger
                                     .machine(parent, &name)?
                                     .advance(TaskEvent::Dispatched)?;
-                                runner.settled(&run, result.status == TaskStatus::Pass);
+                                settle_result(runner, &run, &mut result, &mut event);
                             }
                             if cfg.early_completion
                                 && t.stage == Stage::Iteration

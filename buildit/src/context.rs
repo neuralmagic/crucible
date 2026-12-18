@@ -482,9 +482,7 @@ mod tests {
 
         let stage = tempfile::tempdir().unwrap();
         let ctx = stage.path().join("ctx");
-        let workspace = Workspace::Local {
-            dir: second.path().to_path_buf(),
-        };
+        let workspace = Workspace::local(second.path().to_path_buf());
         workspace
             .fetch_context(
                 &SandboxName::parse("loop").unwrap(),

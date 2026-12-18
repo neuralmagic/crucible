@@ -27,6 +27,7 @@ const ENV_PUSH_AUTHFILE: &str = "FORGE_AUTHFILE";
 pub struct RunSocket {
     pub path: PathBuf,
     pub workdir: PathBuf,
+    pub extra_roots: Vec<PathBuf>,
     pub local_run_id: Option<String>,
 }
 
@@ -149,6 +150,12 @@ impl Buildit<'_> {
                 ("--socket-workdir", &socket.workdir),
             ] {
                 args.extend([flag.to_string(), path.to_string_lossy().into_owned()]);
+            }
+            for root in &socket.extra_roots {
+                args.extend([
+                    "--socket-extra-root".to_string(),
+                    root.to_string_lossy().into_owned(),
+                ]);
             }
         }
         Ok(args)
@@ -478,6 +485,7 @@ mod tests {
         let socket = paths.buildit_socket();
         assert_eq!(socket.path, dir.join("state/buildit.sock"));
         assert_eq!(socket.workdir, dir.join("ws"));
+        assert_eq!(socket.extra_roots, vec![dir.join("state/plan-blocks")]);
         let s = site(ISSUER, None);
         let run = RunSite {
             run_id: "r",
@@ -519,6 +527,7 @@ mod tests {
             let socket = RunSocket {
                 path: dir.path().join(id),
                 workdir: dir.path().to_owned(),
+                extra_roots: Vec::new(),
                 local_run_id: Some(id.to_owned()),
             };
             let b = Buildit {

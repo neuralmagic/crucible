@@ -204,6 +204,7 @@ fn an_agent_task_naming_an_undeclared_sandbox_is_a_measured_failure() {
             None,
         ),
         commit_per_task: false,
+        workspace_state: Default::default(),
         captured_bytes: AtomicU64::new(0),
         staged: Default::default(),
         param_files: Vec::new(),

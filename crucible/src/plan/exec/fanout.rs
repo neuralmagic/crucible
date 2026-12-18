@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
-use crate::plan::exec::dispatch::{Exempt, run_batch_with_retries, run_one};
+use crate::plan::exec::dispatch::{Exempt, run_batch_with_retries, run_one, settle_result};
 use crate::plan::exec::engine_settled::{decide_from_output, settles_in_engine};
 use crate::plan::exec::frame::{Frame, FrameId, Visible};
 use crate::plan::exec::halt::RunHalt;
@@ -739,7 +739,7 @@ fn settle_instance(
     f: FrameId,
     instance: &Task,
     run: &Task,
-    (mut result, event): (TaskResult, TaskEvent),
+    (mut result, mut event): (TaskResult, TaskEvent),
     unparsed: &BTreeMap<TaskName, Vec<String>>,
     runner: &mut dyn TaskRunner,
     ledger: &mut RunLedger<'_, '_>,
@@ -755,7 +755,7 @@ fn settle_instance(
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
         );
-        runner.settled(run, result.status == TaskStatus::Pass);
+        settle_result(runner, run, &mut result, &mut event);
     }
     ledger.record(f, instance, result.clone(), event, Settles::Item)?;
     Ok(result)

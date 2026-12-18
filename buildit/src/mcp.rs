@@ -249,6 +249,12 @@ pub struct McpArgs {
     /// The directory the socket's builds read their contexts from and `run` publishes into
     #[arg(long, env = "MCP_SOCKET_WORKDIR", requires = "socket")]
     pub socket_workdir: Option<PathBuf>,
+    #[arg(
+        long = "socket-extra-root",
+        requires = "socket",
+        help = "Additional directories the socket's builds may read contexts from"
+    )]
+    pub socket_extra_roots: Vec<PathBuf>,
 }
 
 pub fn run_pod_label(run_id: &str) -> String {
@@ -347,7 +353,10 @@ pub async fn serve(client: kube::Client, args: McpArgs) -> Result<()> {
             path,
             Caller {
                 sandbox: run_sandbox(args.run_id.as_deref())?,
-                workspace: Workspace::Local { dir },
+                workspace: Workspace::Local {
+                    dir,
+                    extra_roots: args.socket_extra_roots,
+                },
                 launched_by: None,
             },
         )),
@@ -1717,7 +1726,7 @@ impl Broker {
             &self.local_workdir,
             workdir.or(self.default_workdir.clone()),
         ) {
-            (Some(dir), _) => Some(Workspace::Local { dir: dir.clone() }),
+            (Some(dir), _) => Some(Workspace::local(dir.clone())),
             (None, Some(workdir)) => Some(Workspace::Openshell { workdir }),
             (None, None) => None,
         }
@@ -2240,7 +2249,7 @@ impl Broker {
 
     async fn start_build(&self, caller: &Caller, p: BuildParams) -> Result<Started> {
         let cache = self.cache()?;
-        let context = caller.workspace.context(&p.context)?;
+        let context = caller.workspace.resolve_context(&p.context)?;
         let recipe = Recipe::of(&p)?;
         let builder = recipe.builder(p.builder, self.site.builder)?;
         let compression = compression(p.compression, builder, self.site.compression)?;
@@ -2253,7 +2262,7 @@ impl Broker {
         tokio::task::block_in_place(|| {
             caller
                 .workspace
-                .fetch_context(&caller.sandbox, &context, &ctx)
+                .fetch_resolved_context(&caller.sandbox, &context, &ctx)
         })?;
         let tar = crate::context::staged_tar_bytes(&ctx)?;
         let digest = crate::context::digest(&tar)?;
@@ -2318,7 +2327,7 @@ impl Broker {
                     jobs::layer_cache_refs(
                         &self.site,
                         caller.sandbox.as_str(),
-                        &layer_cache_scope(&context, &dockerfile, p.target.as_deref()),
+                        &layer_cache_scope(context.rel(), &dockerfile, p.target.as_deref()),
                         cache.layer_cache_writer(starter),
                     )
                     .as_ref(),
@@ -6331,7 +6340,7 @@ mod tests {
         let listener = bind_socket(&socket).unwrap();
         let ours = Caller {
             sandbox: run_caller,
-            workspace: Workspace::Local { dir: work.clone() },
+            workspace: Workspace::local(work.clone()),
             launched_by: None,
         };
         let app = socket_router(broker, ours, ToolPolicy::from_toml(POLICY).unwrap());
@@ -6941,7 +6950,7 @@ mod tests {
         let listener = bind_socket(&socket).unwrap();
         let ours = Caller {
             sandbox: run_caller,
-            workspace: Workspace::Local { dir: work.clone() },
+            workspace: Workspace::local(work.clone()),
             launched_by: None,
         };
         let app = socket_router(broker, ours, ToolPolicy::from_toml(POLICY).unwrap());
@@ -7641,7 +7650,7 @@ mod tests {
         let client = crate::client_for(Some(&context)).await.unwrap();
         let caller = Caller {
             sandbox: run_sandbox(Some("buildit-socket-e2e")).unwrap(),
-            workspace: Workspace::Local { dir: work.clone() },
+            workspace: Workspace::local(work.clone()),
             launched_by: None,
         };
         let socket = tmp.path().join("buildit.sock");
@@ -7767,9 +7776,7 @@ mod tests {
         std::fs::write(&tokens, "").unwrap();
         let caller = Caller {
             sandbox: SandboxName::parse("sb-1").unwrap(),
-            workspace: Workspace::Local {
-                dir: dir.path().to_path_buf(),
-            },
+            workspace: Workspace::local(dir.path().to_path_buf()),
             launched_by: None,
         };
         let id = BuildId::parse("buildit-0123456789abcdef").unwrap();

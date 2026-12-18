@@ -29,6 +29,8 @@ pub struct Paths {
     pub admissions: PathBuf,
 }
 
+pub const BLOCK_WORKTREES: &str = "plan-blocks";
+
 impl Paths {
     pub fn for_manifest(
         workspace: PathBuf,
@@ -75,6 +77,7 @@ impl Paths {
             local_run_id: None,
             path: self.state.join("buildit.sock"),
             workdir: self.workspace.clone(),
+            extra_roots: vec![self.state.join(BLOCK_WORKTREES)],
         }
     }
 }
