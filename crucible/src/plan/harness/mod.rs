@@ -175,7 +175,12 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
                     .map(|t| t.servers().to_vec())
                     .unwrap_or_default(),
                 model_route: Some(crate::plan::route::model_attempt_from_env),
-                confine: Some(crate::plan::confine::Confinement::engine(&paths.state)),
+                confine: Some(crate::plan::confine::Confinement::engine(
+                    &paths.state,
+                    std::env::var_os(crucible_contract::task_servers::ENV_LOOP_SPIFFE_SOCKET)
+                        .as_deref()
+                        .map(std::path::Path::new),
+                )),
             };
             return if task.in_prepared_worktree() {
                 shell.run_in_prepared_worktree(task, inputs, deadline, lane)

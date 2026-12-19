@@ -14,8 +14,8 @@ On Linux the engine MUST start each such task under a Landlock domain that grant
 
 - the engine's state directory, other than the task's own working directory inside it;
 - the sandbox gateway's client credentials;
-- each path the controller lists as engine-private, and each path it lists under a variable, unless the task's environment carries that variable.
+- each credential the controller mounts into the engine container, and each credential gated on a variable unless the task's environment carries that variable.
 
 Directories that lead to a denied path MAY stay listable. The task MUST NOT keep `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`, or `CAP_PERFMON`, and the engine process MUST NOT be dumpable, so the task cannot read the engine's memory or environment. On Linux 6.12 and later the domain MUST also scope signals and abstract unix sockets. A kernel without Landlock MUST be reported in the run log for each task it leaves unconfined.
 
-The controller MUST list, as engine-private, every credential it mounts into the engine container: the cluster token and kubeconfig under `KUBECONFIG`, registry authfiles under the variable that names them, the web-identity token under `AWS_WEB_IDENTITY_TOKEN_FILE`, and the workload identity socket and build cache token with no variable."""
+The engine MUST know these mount paths from the same definitions the controller renders them from, with no configuration passed between the two: the cluster token and kubeconfig gated on `KUBECONFIG`, registry authfiles on the variable that names them, the web-identity token on `AWS_WEB_IDENTITY_TOKEN_FILE`, and the build cache token always denied. The workload identity socket's directory MUST be denied, taken from the socket path the engine already reads. A mount the controller adds MUST be classified as private or public, or the build fails."""

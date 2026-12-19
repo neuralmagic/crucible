@@ -34,8 +34,6 @@ pub enum Applied {
     Nothing,
 }
 
-pub const ENV_ENGINE_PRIVATE: &str = "CRUCIBLE_ENGINE_PRIVATE";
-
 impl Confinement {
     pub fn new(denied: impl IntoIterator<Item = PathBuf>) -> Confinement {
         Confinement {
@@ -44,51 +42,42 @@ impl Confinement {
         }
     }
 
-    pub fn gate(mut self, var: &str, paths: impl IntoIterator<Item = PathBuf>) -> Confinement {
-        self.gated
-            .push((var.to_string(), paths.into_iter().collect()));
+    pub fn gate<'a>(mut self, var: &str, paths: impl IntoIterator<Item = &'a str>) -> Confinement {
+        self.gated.push((
+            var.to_string(),
+            paths.into_iter().map(PathBuf::from).collect(),
+        ));
         self
     }
 
-    pub fn encode_private(gated: &[(&str, &[&str])]) -> String {
-        gated
-            .iter()
-            .map(|(var, paths)| format!("{var}={}", paths.join(":")))
-            .collect::<Vec<_>>()
-            .join(";")
-    }
-
-    fn with_private(mut self, encoded: &str) -> Confinement {
-        for entry in encoded.split(';').filter(|e| !e.is_empty()) {
-            let (var, paths) = match entry.split_once('=') {
-                Some((var, paths)) => (Some(var), paths),
-                None => (None, entry),
-            };
-            let paths: Vec<PathBuf> = paths
-                .split(':')
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .collect();
-            match var {
-                Some(var) => self = self.gate(var, paths),
-                None => self.denied.extend(paths),
-            }
-        }
-        self
-    }
-
-    pub fn engine(state: &Path) -> Confinement {
-        let mut denied = vec![state.to_path_buf()];
+    pub fn engine(state: &Path, spiffe_socket: Option<&Path>) -> Confinement {
+        use crate::deploy::render::kube::{
+            AWS_TOKEN_DIR, FORGE_STORAGE_ROOT, KUBE_API_DIR, KUBECONFIG_DIR, PULL_AUTHFILE_PATH,
+            PUSH_AUTHFILE_DIR,
+        };
+        let mut denied = vec![
+            state.to_path_buf(),
+            PathBuf::from(crate::deploy::buildit_cache::TOKEN_DIR),
+        ];
         if let Ok(gateways) = crate::openshell::grpc::mtls_dir()
             && let Some(openshell) = gateways.ancestors().nth(3)
         {
             denied.push(openshell.to_path_buf());
         }
-        let confinement = Confinement::new(denied);
-        match std::env::var(ENV_ENGINE_PRIVATE) {
-            Ok(private) => confinement.with_private(&private),
-            Err(_) => confinement,
-        }
+        denied.extend(spiffe_socket.and_then(Path::parent).map(Path::to_path_buf));
+        Confinement::new(denied)
+            .gate("KUBECONFIG", [KUBE_API_DIR, KUBECONFIG_DIR])
+            .gate("FORGE_STORAGE_ROOT", [FORGE_STORAGE_ROOT])
+            .gate("REGISTRY_AUTH_FILE", [PULL_AUTHFILE_PATH])
+            .gate("FORGE_AUTHFILE", [PUSH_AUTHFILE_DIR])
+            .gate("AWS_WEB_IDENTITY_TOKEN_FILE", [AWS_TOKEN_DIR])
+    }
+
+    pub fn covers(&self, path: &Path) -> bool {
+        self.denied
+            .iter()
+            .chain(self.gated.iter().flat_map(|(_, paths)| paths))
+            .any(|private| path.starts_with(private))
     }
 
     pub fn apply(
@@ -390,22 +379,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn private_paths_round_trip_and_gate_on_their_variable() {
-        let encoded =
-            Confinement::encode_private(&[("KUBECONFIG", &["/var/run/kube", "/etc/kube"])]);
-        assert_eq!(encoded, "KUBECONFIG=/var/run/kube:/etc/kube");
-        let parsed = Confinement::new([PathBuf::from("/state")])
-            .with_private(&format!("{encoded};/always;relative"));
-        assert_eq!(
-            parsed,
-            Confinement::new([PathBuf::from("/state"), PathBuf::from("/always")]).gate(
-                "KUBECONFIG",
-                [PathBuf::from("/var/run/kube"), PathBuf::from("/etc/kube")]
-            )
-        );
-    }
-
     #[cfg(target_os = "linux")]
     fn run(confinement: &Confinement, granted: &[&Path], script: &str) -> (bool, String) {
         run_carrying(confinement, granted, script, &[])
@@ -493,11 +466,37 @@ mod tests {
         std::fs::create_dir_all(&kube).unwrap();
         std::fs::create_dir_all(root.join("state")).unwrap();
         std::fs::write(kube.join("token"), "sa-token").unwrap();
-        let confinement = Confinement::new([root.join("state")]).gate("KUBECONFIG", [kube.clone()]);
+        let confinement =
+            Confinement::new([root.join("state")]).gate("KUBECONFIG", [kube.to_str().unwrap()]);
         let read = format!("cat {}/token", kube.display());
         let (ok, out) = run_carrying(&confinement, &[], &read, &["KUBECONFIG"]);
         assert!(ok && out.contains("sa-token"), "{out}");
         let (ok, out) = run_carrying(&confinement, &[], &read, &[]);
         assert!(!ok, "{out}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_confined_command_still_reaches_the_engine_socket_handed_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().canonicalize().unwrap().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let socket = state.join("buildit.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            std::io::Write::write_all(&mut conn, b"pong").unwrap();
+        });
+        let (ok, out) = run(
+            &Confinement::new([state.clone()]),
+            &[],
+            &format!(
+                "python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); \
+                 s.connect(\"{}\"); print(s.recv(4).decode())'",
+                socket.display()
+            ),
+        );
+        assert!(ok && out.contains("pong"), "{out}");
+        server.join().unwrap();
     }
 }

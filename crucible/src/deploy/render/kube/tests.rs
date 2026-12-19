@@ -3581,3 +3581,62 @@ fn the_playbook_wrapper_stops_resuming_after_its_bound() {
         (MAX_PLAYBOOK_STARTS + 1).to_string()
     );
 }
+
+#[test]
+fn every_credential_the_loop_pod_mounts_is_private_to_the_engine() {
+    let mut profile = k8s_profile(
+        "aws_role_arn = \"arn:aws:iam::1:role/publish\"\n\
+         [kueue]\nclusters = [\"hub\"]\nworkload_namespaces = [\"q\"]\ntls = true\n\
+         [buildit]\nnamespace = \"crucible-builds\"\n\
+         [buildit.cache]\ntoken_secret = \"buildit-cache-token\"\n",
+    );
+    profile.cluster.loop_svid = true;
+    profile.cluster.sandbox_spiffe_socket = Some("/run/spire/agent.sock".into());
+    profile.secrets.push_authfile = Some("quay-push".into());
+    let yaml = render_k8s(&profile);
+    let pod: core::Pod = serde_norway::from_str(yaml.split("\n---\n").next().unwrap()).unwrap();
+    let container = &pod.spec.unwrap().containers[0];
+    let env = |name: &str| {
+        container
+            .env
+            .iter()
+            .flatten()
+            .find(|e| e.name == name)
+            .and_then(|e| e.value.clone())
+    };
+    let socket = env(crucible_contract::task_servers::ENV_LOOP_SPIFFE_SOCKET).unwrap();
+    let domain = Path::new("/opt/crucible/domains/alpha");
+    let confinement =
+        crate::plan::confine::Confinement::engine(&domain.join("state"), Some(Path::new(&socket)));
+    let public = [
+        domain,
+        Path::new(PACK_SRC_DIR),
+        Path::new(BUILDIT_BIN_DIR),
+        Path::new(crate::deploy::profile::KueueCfg::TLS_CA_MOUNT_DIR),
+    ];
+    let mounts: Vec<&str> = container
+        .volume_mounts
+        .iter()
+        .flatten()
+        .map(|m| m.mount_path.as_str())
+        .collect();
+    for expected in [
+        "/run/spire",
+        "/etc/buildit-cache",
+        "/var/run/secrets/aws",
+        "/etc/quay",
+    ] {
+        assert!(
+            mounts.contains(&expected),
+            "{expected} not mounted: {mounts:?}"
+        );
+    }
+    for mount in mounts {
+        let path = Path::new(mount);
+        assert!(
+            confinement.covers(path) || public.iter().any(|p| path.starts_with(p)),
+            "{mount} is mounted into the loop pod but neither private to the engine nor listed as \
+             public"
+        );
+    }
+}
