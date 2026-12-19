@@ -12,7 +12,9 @@ use std::fmt;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use crucible::ateapi::{ActorPhase, AteApiClient, AteApiConfig, CreateActorSpec};
+use crucible::ateapi::{
+    ActorPhase, AteApiClient, AteApiConfig, CreateActorSpec, SuspendDurability,
+};
 use crucible::deadline::Deadline;
 use crucible::sandbox::Disposition;
 use crucible_contract::TransportCause;
@@ -453,7 +455,11 @@ async fn apply_disposition(
                 Ok(_) => Ok(()),
                 Err(err) if is_grpc_code(&err, tonic::Code::FailedPrecondition) => {
                     let _ = client
-                        .suspend_actor(atespace, actor_name)
+                        .suspend_actor_with_durability(
+                            atespace,
+                            actor_name,
+                            SuspendDurability::Synchronous,
+                        )
                         .await
                         .map_err(|s_err| ateapi_err("SuspendActor", s_err))?;
                     Ok(())
@@ -463,13 +469,19 @@ async fn apply_disposition(
         }
         Disposition::Hibernate => {
             let _ = client
-                .suspend_actor(atespace, actor_name)
+                .suspend_actor_with_durability(atespace, actor_name, SuspendDurability::Synchronous)
                 .await
                 .map_err(|err| ateapi_err("SuspendActor", err))?;
             Ok(())
         }
         Disposition::Destroy => {
-            let _ = client.suspend_actor(atespace, actor_name).await;
+            let _ = client
+                .suspend_actor_with_durability(
+                    atespace,
+                    actor_name,
+                    SuspendDurability::Asynchronous,
+                )
+                .await;
             let _ = client
                 .delete_actor(atespace, actor_name)
                 .await
@@ -1201,6 +1213,20 @@ mod tests {
         actor_certificates: Vec<Vec<u8>>,
     }
 
+    #[derive(Clone, PartialEq, Message)]
+    struct SuspendOptions {
+        #[prost(int32, tag = "1")]
+        mode: i32,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct SuspendActorRequest {
+        #[prost(message, optional, tag = "1")]
+        actor: Option<ObjectRef>,
+        #[prost(message, optional, tag = "2")]
+        options: Option<SuspendOptions>,
+    }
+
     #[derive(Default)]
     struct FakeAteState {
         calls: Vec<String>,
@@ -1208,6 +1234,7 @@ mod tests {
         egress_policies: HashMap<String, EgressPolicy>,
         bearer_headers: Vec<Option<String>>,
         created_pools: Vec<String>,
+        suspend_modes: Vec<(String, i32)>,
     }
 
     #[derive(Clone, Default)]
@@ -1554,11 +1581,14 @@ mod tests {
                     }
                     "/substrate.ateapi.v1.Control/SuspendActor" => {
                         unary(
-                            Unary(move |r: tonic::Request<ActorRefRequest>| {
+                            Unary(move |r: tonic::Request<SuspendActorRequest>| {
                                 this.record_auth(&r);
-                                let name = r.into_inner().actor.map(|a| a.name).unwrap_or_default();
+                                let inner = r.into_inner();
+                                let name = inner.actor.map(|a| a.name).unwrap_or_default();
+                                let mode = inner.options.map(|o| o.mode).unwrap_or_default();
                                 let mut st = this.lock();
                                 st.calls.push(format!("SuspendActor:{name}"));
+                                st.suspend_modes.push((name.clone(), mode));
                                 let res = st
                                     .actors
                                     .get_mut(&name)
@@ -2495,6 +2525,76 @@ mod tests {
                 format!("SuspendActor:{expected_actor}"),
                 format!("DeleteActor:{expected_actor}"),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_suspends_synchronously_for_hibernate_and_asynchronously_for_destroy() {
+        let fake = FakeAteApi::default();
+        let endpoint = fake.serve().await;
+        let ok_ndjson = "{\"v\":1,\"kind\":\"result\",\"subtype\":\"success\",\"turns\":1,\"cost_usd\":0.01}\n{\"v\":1,\"kind\":\"exit\",\"code\":0}\n";
+        let (router_url, _) = spawn_fake_router_sequence(vec![
+            FakeRouterResponse {
+                status_line: "200 OK".into(),
+                body: ok_ndjson.into(),
+                stall_after_body: None,
+            },
+            FakeRouterResponse {
+                status_line: "200 OK".into(),
+                body: ok_ndjson.into(),
+                stall_after_body: None,
+            },
+        ]);
+        let cfg = SubstrateConfig {
+            endpoint,
+            atespace: "crucible-test".into(),
+            actor_template: "crucible-agent".into(),
+            worker_pool: None,
+            router_url: Some(router_url),
+            actor_port: DEFAULT_ACTOR_PORT,
+            ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
+            tls_domain: None,
+            token: Some("tok".into()),
+            token_file: None,
+        };
+        let args = test_args();
+        let turn = args.sandbox_turn();
+        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let session = SessionTurn {
+            logical_name: "work".into(),
+            provider_id: "sess-durability".into(),
+            completed_turns: 0,
+        };
+        let expected_actor = actor_name_for_key(&session.provider_id);
+        let redactor = Redactor::with_rules(args.secret_rules.clone());
+
+        let hibernate_req = TurnInput {
+            turn: &turn,
+            paths: &paths,
+            prompt: "turn 1",
+            json: true,
+            session: Some(&session),
+            deadline: None,
+            disposition: Disposition::Hibernate,
+        };
+        execute_turn(&cfg, &hibernate_req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect("hibernate turn succeeds");
+
+        let destroy_req = TurnInput {
+            disposition: Disposition::Destroy,
+            ..hibernate_req
+        };
+        execute_turn(&cfg, &destroy_req, &redactor, &mut |_, _, _| {})
+            .await
+            .expect("destroy turn succeeds");
+
+        let modes = fake.lock().suspend_modes.clone();
+        assert_eq!(
+            modes,
+            vec![(expected_actor.clone(), 1), (expected_actor, 2)]
         );
     }
 

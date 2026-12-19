@@ -13,7 +13,7 @@ pub enum TurnFailure {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
     /// The openshell driver's multi-step flow failed; `cause` says at which step.
-    #[error("openshell orchestration failed: {message}")]
+    #[error("sandbox orchestration failed: {message}")]
     Orchestration {
         cause: TransportCause,
         message: String,

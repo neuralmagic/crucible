@@ -328,10 +328,33 @@ struct GetActorRequest {
     actor: Option<ObjectRef>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuspendDurability {
+    Synchronous,
+    Asynchronous,
+}
+
+impl SuspendDurability {
+    fn proto_mode(self) -> i32 {
+        match self {
+            Self::Synchronous => 1,
+            Self::Asynchronous => 2,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct SuspendOptions {
+    #[prost(int32, tag = "1")]
+    mode: i32,
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct SuspendActorRequest {
     #[prost(message, optional, tag = "1")]
     actor: Option<ObjectRef>,
+    #[prost(message, optional, tag = "2")]
+    options: Option<SuspendOptions>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -658,6 +681,21 @@ impl AteApiClient {
 
     #[tracing::instrument(name = "ateapi.suspend_actor", skip(self), fields(atespace, actor = name))]
     pub async fn suspend_actor(&self, atespace: &str, name: &str) -> Result<Actor> {
+        self.suspend_actor_with_durability(atespace, name, SuspendDurability::Asynchronous)
+            .await
+    }
+
+    #[tracing::instrument(
+        name = "ateapi.suspend_actor_with_durability",
+        skip(self),
+        fields(atespace, actor = name, durability = ?durability)
+    )]
+    pub async fn suspend_actor_with_durability(
+        &self,
+        atespace: &str,
+        name: &str,
+        durability: SuspendDurability,
+    ) -> Result<Actor> {
         let resp: SuspendActorResponse = self
             .unary(
                 "/substrate.ateapi.v1.Control/SuspendActor",
@@ -665,6 +703,9 @@ impl AteApiClient {
                     actor: Some(ObjectRef {
                         atespace: atespace.to_owned(),
                         name: name.to_owned(),
+                    }),
+                    options: Some(SuspendOptions {
+                        mode: durability.proto_mode(),
                     }),
                 },
             )
