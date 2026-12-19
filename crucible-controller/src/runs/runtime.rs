@@ -273,7 +273,11 @@ impl WorkRuntime for AteApiGrpcRuntime {
         let _ = reason;
         let suspended = self
             .client
-            .suspend_actor(&self.atespace, actor.as_str())
+            .suspend_actor_with_durability(
+                &self.atespace,
+                actor.as_str(),
+                crucible::ateapi::SuspendDurability::Synchronous,
+            )
             .await
             .with_context(|| format!("suspending substrate actor {actor} via ateapi"))?;
         Ok(suspended.snapshot_id())
