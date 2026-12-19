@@ -222,6 +222,7 @@ fn an_undeclared_sandbox_is_a_failed_attempt_not_the_default_one() {
 #[test]
 fn an_agent_task_naming_an_undeclared_sandbox_is_a_measured_failure() {
     let t = crate::plan::ir::Task {
+        params: Default::default(),
         inputs: Default::default(),
         bounded_outputs: false,
         block_worktree: None,
@@ -369,6 +370,7 @@ use crate::plan::ir::{Join, Plan, Stage};
 
 fn emitting(name: &str, files: &[&str]) -> crate::plan::ir::Task {
     crate::plan::ir::Task {
+        params: Default::default(),
         inputs: Default::default(),
         bounded_outputs: false,
         block_worktree: None,
@@ -4247,6 +4249,7 @@ fn an_agents_history_is_marked_as_external_input_and_kept_out_of_its_inputs() {
 
 fn spending_agent(name: &str) -> Task {
     Task {
+        params: Default::default(),
         inputs: Default::default(),
         bounded_outputs: false,
         block_worktree: None,

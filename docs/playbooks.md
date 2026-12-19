@@ -284,9 +284,12 @@ the parent keeps as part of its git memory, and refuses when the parent kept non
 
 You can edit the tasks that you rerun. If you edit a task that the rerun would reuse, the
 rerun fails and names the task. This prevents a stale result from being reused. Add the task
-to `--from` to run it again. Parameter values count as part of every task's definition, so a
-rerun launched with different values reuses nothing: its results were computed with the
-parent's values. This check compares only what the graph declares. It does not
+to `--from` to run it again. A command or evaluate task that declares the parameters it reads
+(`params = ["validation"]`) receives only those parameters at run time and its definition
+covers only those, so a rerun launched with a different value of a parameter it does not read
+still reuses it; `params = []` declares that it reads none, and a task that declares nothing
+at all receives every parameter and covers every parameter. This check compares only what
+the graph declares. It does not
 compare the scripts in the pack. If you edit only `check.sh`, no task runs again because of
 that edit.
 

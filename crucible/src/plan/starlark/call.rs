@@ -473,6 +473,7 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
         });
     }
     let mut task = Task {
+        params: Default::default(),
         inputs: Default::default(),
         bounded_outputs: false,
         block_worktree: None,

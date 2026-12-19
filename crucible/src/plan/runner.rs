@@ -644,6 +644,7 @@ mod tests {
 
     fn evaluate(name: &str, cmd: &str, threshold: Option<f64>) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -677,6 +678,7 @@ mod tests {
 
     fn command(name: &str, cmd: &str, deps: &[&str]) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1342,6 +1344,7 @@ mod tests {
     #[test]
     fn evaluate_enforces_threshold_and_normalizes_pass() {
         let evaluate = |name: &str, score: f64| Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1384,6 +1387,7 @@ mod tests {
     #[test]
     fn explicit_pass_narrows_a_threshold_but_cannot_widen_it() {
         let evaluate = |name: &str, output: &str| Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1433,6 +1437,7 @@ mod tests {
     #[test]
     fn an_unthresholded_evaluation_is_decided_by_its_script() {
         let evaluate = |name: &str, output: &str| Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1471,6 +1476,7 @@ mod tests {
     #[test]
     fn malformed_evaluation_pass_fails_closed() {
         let task = Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1516,6 +1522,7 @@ mod tests {
     #[test]
     fn an_agent_task_naming_a_sandbox_is_refused_by_the_command_runner() {
         let t = Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1571,6 +1578,7 @@ mod tests {
     #[test]
     fn agent_task_without_agent_cmd_is_refused() {
         let t = Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1686,6 +1694,7 @@ mod tests {
     #[test]
     fn agent_stand_in_receives_prompt_and_knobs() {
         let t = Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1737,6 +1746,7 @@ mod tests {
     #[test]
     fn agent_stand_in_gets_history_marked_in_its_prompt_and_not_in_its_inputs() {
         let t = Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1854,6 +1864,7 @@ mod tests {
         // The wide shape: two proposers (scripted agents), two real measures, one fold.
         // Scores are computed by the measure commands, not injected by the test.
         let agent = |name: &str| Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1898,6 +1909,7 @@ mod tests {
             )
         };
         let pick = Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,

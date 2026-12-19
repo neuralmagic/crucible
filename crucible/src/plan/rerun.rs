@@ -17,7 +17,7 @@ use crate::plan::files::CapturedFiles;
 use crate::plan::ir::block::Section;
 use crate::plan::ir::over::Over;
 use crate::plan::ir::scope::{ListId, resolve_path};
-use crate::plan::ir::{Isolation, Stage, Task, TaskName, ValidPlan};
+use crate::plan::ir::{Isolation, Stage, Task, TaskKind, TaskName, ValidPlan};
 use crate::plan::resume::{ResumeError, RunStart, settled_row};
 use crucible_contract::session::TaskStatus;
 
@@ -102,6 +102,40 @@ pub fn nested_digests(plan: &ValidPlan) -> BTreeMap<String, String> {
     out
 }
 
+/// The parameters `task` can read at run time: the ones it declares, or every parameter when it
+/// is a runtime reader that declares none. A block covers what its body can read: the union of
+/// its body's declarations, or every parameter while any body reader is undeclared. `None` is
+/// every parameter.
+fn read_params(plan: &ValidPlan, task: &Task) -> Option<BTreeSet<String>> {
+    let reads = match &task.task {
+        TaskKind::Command { .. } | TaskKind::Evaluate { .. } | TaskKind::Call { .. } => {
+            task.params.clone()
+        }
+        _ if task.block().is_some() => {
+            let mut union = BTreeSet::new();
+            let mut all = false;
+            for member in task.block()?.members() {
+                match read_params(plan, member) {
+                    Some(reads) => union.extend(reads),
+                    None => {
+                        all = true;
+                        break;
+                    }
+                }
+            }
+            (!all).then_some(union)
+        }
+        _ => Some(BTreeSet::new()),
+    };
+    // A declared reader of parameters the plan does not bind reads nothing at run time.
+    reads.map(|reads| {
+        reads
+            .into_iter()
+            .filter(|name| plan.plan().params.contains_key(name))
+            .collect()
+    })
+}
+
 fn digest<'a>(
     plan: &ValidPlan,
     task: &Task,
@@ -111,8 +145,28 @@ fn digest<'a>(
     let params = &plan.plan().params;
     let mut bytes = serde_json::to_vec(task).unwrap_or_default();
     if with_params && !params.is_empty() {
-        bytes.extend_from_slice(b"\nparams\n");
-        bytes.extend_from_slice(&serde_json::to_vec(params).unwrap_or_default());
+        match read_params(plan, task) {
+            None => {
+                bytes.extend_from_slice(b"\nparams\n");
+                bytes.extend_from_slice(&serde_json::to_vec(params).unwrap_or_default());
+            }
+            Some(reads) if !reads.is_empty() => {
+                bytes.extend_from_slice(b"\nparams\n");
+                for name in reads {
+                    let value = plan
+                        .plan()
+                        .params
+                        .get(&name)
+                        .map(|value| value.json())
+                        .unwrap_or(serde_json::Value::Null);
+                    bytes.extend_from_slice(name.as_bytes());
+                    bytes.push(b'=');
+                    bytes.extend_from_slice(&serde_json::to_vec(&value).unwrap_or_default());
+                    bytes.push(b'\n');
+                }
+            }
+            Some(_) => {}
+        }
     }
     for dep in deps {
         bytes.push(b'\n');
@@ -1712,6 +1766,160 @@ mod tests {
                 );
             }
             other => panic!("expected the changed target refused, got {other:?}"),
+        }
+    }
+
+    const READS: &str = r#"
+        version = 1
+        [budget]
+        usd = 10.0
+        [params]
+        target = "3.6"
+        validation = "how"
+        [[task]]
+        name = "discover"
+        kind = "command"
+        command = "true"
+        params = ["target"]
+        [[task]]
+        name = "spec"
+        kind = "command"
+        command = "write"
+        params = ["validation"]
+        depends_on = ["discover"]
+        [[task]]
+        name = "test"
+        kind = "command"
+        command = "check"
+        params = ["target"]
+        depends_on = ["spec"]
+    "#;
+
+    fn reads_rows() -> Vec<String> {
+        vec![
+            row("discover", "pass", 0.1),
+            row("spec", "pass", 1.0),
+            row("test", "fail", 0.5),
+        ]
+    }
+
+    #[test]
+    fn a_moved_parameter_refuses_only_the_tasks_that_declare_reading_it() {
+        let graph = compile(READS);
+        let dir = parent_dir(&graph, &reads_rows(), &[]);
+        let parent = read(&dir).parent;
+        let moved = compile(&READS.replace(r#"validation = "how""#, r#"validation = "now""#));
+        match plan(&moved, &parent, &names(&["test"])) {
+            Err(RerunError::DefinitionsChanged(changed)) => {
+                assert_eq!(
+                    changed,
+                    names(&["spec"]),
+                    "a parameter no reused task reads moves nothing"
+                );
+            }
+            other => panic!("expected only the reader refused, got {other:?}"),
+        }
+        let moved = compile(&READS.replace(r#"target = "3.6""#, r#"target = "3.7""#));
+        match plan(&moved, &parent, &names(&["test"])) {
+            Err(RerunError::DefinitionsChanged(changed)) => {
+                assert_eq!(changed, names(&["discover", "spec"]));
+            }
+            other => panic!("expected the target readers refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_undeclared_reader_still_covers_every_parameter() {
+        let undeclared = READS.replace(
+            "        command = \"true\"\n        params = [\"target\"]",
+            "        command = \"true\"",
+        );
+        assert_ne!(undeclared, READS, "the declaration was not stripped");
+        let graph = compile(&undeclared);
+        let dir = parent_dir(&graph, &reads_rows(), &[]);
+        let parent = read(&dir).parent;
+        let moved = compile(&undeclared.replace(r#"validation = "how""#, r#"validation = "now""#));
+        match plan(&moved, &parent, &names(&["test"])) {
+            Err(RerunError::DefinitionsChanged(changed)) => {
+                assert_eq!(changed, names(&["discover", "spec"]));
+            }
+            other => panic!("expected the undeclared reader refused too, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_task_that_declares_reading_nothing_survives_every_parameter_change() {
+        let src = READS
+            .replace("params = [\"target\"]", "params = []")
+            .replace("params = [\"validation\"]", "params = []");
+        assert!(
+            !src.contains("params = [\""),
+            "the declarations were not emptied: {src}"
+        );
+        let graph = compile(&src);
+        let dir = parent_dir(&graph, &reads_rows(), &[]);
+        let parent = read(&dir).parent;
+        let moved = compile(&src.replace(r#"validation = "how""#, r#"validation = "now""#));
+        let rerun = plan(&moved, &parent, &names(&["test"])).unwrap();
+        assert!(rerun.reused.contains(&TaskName("discover".into())));
+        assert!(rerun.reused.contains(&TaskName("spec".into())));
+    }
+
+    #[test]
+    fn a_block_covers_the_parameters_its_body_declares_reading() {
+        let src = r#"
+        version = 1
+        [budget]
+        usd = 10.0
+        [params]
+        target = "3.6"
+        validation = "how"
+        [[task]]
+        name = "discover"
+        kind = "command"
+        command = "true"
+        params = ["target"]
+        emits = ["items"]
+        [[task]]
+        name = "search"
+        kind = "block"
+        depends_on = ["discover"]
+        over = { task = "discover", field = "items" }
+        [[task.task]]
+        name = "scan"
+        kind = "command"
+        command = "true"
+        params = ["validation"]
+        [[task]]
+        name = "finish"
+        kind = "command"
+        command = "true"
+        params = ["target"]
+        depends_on = ["search"]
+    "#;
+        let graph = compile(src);
+        let dir = parent_dir(
+            &graph,
+            &[
+                row("discover", "pass", 0.1),
+                row("search[a]/scan", "pass", 0.2),
+                row("search[a]", "pass", 0.2),
+                row("search", "pass", 0.4),
+                row("finish", "fail", 0.1),
+            ],
+            &[],
+        );
+        let parent = read(&dir).parent;
+        let moved = compile(&src.replace(r#"validation = "how""#, r#"validation = "now""#));
+        match plan(&moved, &parent, &names(&["finish"])) {
+            Err(RerunError::DefinitionsChanged(changed)) => {
+                assert_eq!(
+                    changed,
+                    names(&["search"]),
+                    "only the block whose body reads validation refuses"
+                );
+            }
+            other => panic!("expected the reading block refused, got {other:?}"),
         }
     }
 

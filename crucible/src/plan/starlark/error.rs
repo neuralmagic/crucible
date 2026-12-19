@@ -908,6 +908,16 @@ pub enum CompileError {
     },
     #[error("argument {argument:?} must be `lower`, `higher`, or None, got {got:?}")]
     UnknownDirection { argument: String, got: String },
+    #[error(
+        "task {task} reads parameter {param:?} at run time, but the workflow's params table does \
+         not declare it"
+    )]
+    UnknownParamRead { task: String, param: String },
+    #[error(
+        "task {task} declares parameter reads, but only command and evaluate tasks read declared \
+         parameters"
+    )]
+    ParamReadsOnNonReader { task: String },
     #[error("{argument} must be a list of tasks or task-name strings")]
     TaskNamesNotList { argument: String },
     #[error("{argument} entries must be tasks or task-name strings")]

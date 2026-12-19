@@ -399,6 +399,7 @@ pub(crate) mod tests {
 
     fn task(name: &str, deps: &[&str], needs: &str, required: bool) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1296,6 +1297,7 @@ pub(crate) mod tests {
             task("m-c", &[], "any", true),
         ];
         tasks.push(Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1365,6 +1367,7 @@ pub(crate) mod tests {
     fn top_k_fails_on_scoreless_input() {
         let mut tasks = vec![task("m", &[], "any", false)];
         tasks.push(Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1581,6 +1584,7 @@ pub(crate) mod tests {
             task("m-bad", &[], "any", false),
         ];
         let pick = Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -7224,6 +7228,46 @@ pub(crate) mod tests {
             r.seen_inputs["check"],
             vec!["fetch".to_string(), PARAMS_INPUT.to_string()],
             "params sits beside the dependency's output"
+        );
+    }
+
+    /// A task that declares its parameter reads receives only those parameters, so a read of
+    /// any other is a loud runtime failure rather than a silent dependency on a value its
+    /// definition digest does not cover.
+    #[test]
+    fn a_task_that_declares_parameter_reads_receives_only_those() {
+        let mut reader = task("reader", &[], "any", true);
+        reader.params = Some(
+            ["steps".to_owned(), "dry_run".to_owned()]
+                .into_iter()
+                .collect(),
+        );
+        let mut shut = task("shut", &[], "any", true);
+        shut.params = Some(BTreeSet::new());
+        let plan = with_params(vec![reader, shut, task("open", &[], "any", true)]);
+        let mut r = ScriptRunner::new();
+        let out = run_plan(&plan, &mut r);
+
+        assert!(out.valid);
+        assert_eq!(
+            params_of(&r.seen_values["reader"]),
+            Some(&serde_json::json!({"steps": 3, "dry_run": true})),
+        );
+        assert_eq!(
+            params_of(&r.seen_values["open"]),
+            Some(&serde_json::json!({
+                "url": "https://example.test/a b",
+                "steps": 3,
+                "ratio": 0.5,
+                "dry_run": true,
+                "labels": ["ci", "flaky"],
+            })),
+            "an undeclared reader keeps every parameter"
+        );
+        assert_eq!(
+            params_of(&r.seen_values["shut"]),
+            Some(&serde_json::json!({})),
+            "a declared reader of nothing receives nothing"
         );
     }
 

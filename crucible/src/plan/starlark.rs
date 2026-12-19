@@ -1096,6 +1096,55 @@ workflow(type = "playbook", tasks = [work, publish])
     }
 
     #[test]
+    fn a_command_task_declares_the_parameters_it_reads() {
+        let pack = temp_pack("param-reads");
+        let source = r#"
+params = {"validation": {"type": "string", "default": ""}}
+work = command(name = "work", run = "true", params = ["validation"], emits = ["done"])
+workflow(type = "playbook", tasks = [work])
+"#;
+        let compiled = compile_source(source, &pack.join("workflow.star"), &pack).unwrap();
+        assert_eq!(
+            compiled.workflow.tasks[0].params,
+            Some(BTreeSet::from(["validation".to_owned()]))
+        );
+        let _ = std::fs::remove_dir_all(pack);
+    }
+
+    #[test]
+    fn a_task_cannot_read_a_parameter_the_workflow_does_not_declare() {
+        let pack = temp_pack("param-unknown");
+        let source = r#"
+params = {"validation": {"type": "string", "default": ""}}
+work = command(name = "work", run = "true", params = ["nope"], emits = ["done"])
+workflow(type = "playbook", tasks = [work])
+"#;
+        let error = crate::errors::report(
+            &compile_source(source, &pack.join("workflow.star"), &pack).unwrap_err(),
+        );
+        assert!(error.contains("does not declare"), "{error}");
+        assert!(error.contains(r#""nope""#), "{error}");
+        let _ = std::fs::remove_dir_all(pack);
+    }
+
+    #[test]
+    fn only_command_and_evaluate_tasks_declare_parameter_reads() {
+        let pack = temp_pack("param-agent");
+        std::fs::create_dir_all(pack.join("prompts")).unwrap();
+        std::fs::write(pack.join("prompts/go.md"), "go").unwrap();
+        let source = r#"
+params = {"validation": {"type": "string", "default": ""}}
+work = agent(name = "work", prompt = "prompts/go.md", params = ["validation"])
+workflow(type = "playbook", tasks = [work])
+"#;
+        let error = crate::errors::report(
+            &compile_source(source, &pack.join("workflow.star"), &pack).unwrap_err(),
+        );
+        assert!(error.contains("only command and evaluate"), "{error}");
+        let _ = std::fs::remove_dir_all(pack);
+    }
+
+    #[test]
     fn report_severity_field_must_name_a_declared_field_of_its_selected_result() {
         let pack = temp_pack("report-severity");
         std::fs::create_dir_all(pack.join("reports")).unwrap();

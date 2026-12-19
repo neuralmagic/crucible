@@ -326,6 +326,13 @@ pub struct Task {
     /// breaks its declared emits or files, within the attempt's deadline. Zero for none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub repair: u32,
+    /// The plan parameters this command, evaluate, or call task reads at run time. The task's
+    /// dispatched `params` input holds only these, and its definition digest covers only
+    /// these. A runtime reader that declares no reads (`params = []`) holds none and covers
+    /// none; a reader that declares nothing at all holds every parameter and covers every
+    /// parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<BTreeSet<String>>,
 }
 
 impl Task {

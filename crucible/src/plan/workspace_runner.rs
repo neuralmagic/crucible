@@ -821,6 +821,7 @@ mod tests {
 
     fn emitting(name: &str, files: &[&str]) -> crate::plan::ir::Task {
         crate::plan::ir::Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,

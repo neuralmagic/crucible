@@ -665,6 +665,7 @@ mod tests {
 
     fn task(name: &str, block_worktree: Option<&str>) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: block_worktree.map(str::to_owned),
