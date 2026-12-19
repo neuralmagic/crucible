@@ -349,7 +349,9 @@ pub(crate) struct PlanRunArgs {
     /// CRUCIBLE_POD_TOKEN or a person's CONTROLLER_API_TOKEN.
     #[arg(long, value_name = "PARENT", requires = "manifest")]
     pub rerun_of: Option<crucible::plan::rerun::ParentRef>,
-    /// A task the rerun dispatches again, with everything downstream of it. Repeatable.
+    /// A task the rerun dispatches again, with everything downstream of it: a
+    /// main-graph task, a block (which reruns whole), or a task inside a block's
+    /// body as BLOCK[KEY]/TASK, which resumes that instance at the task. Repeatable.
     #[arg(long, value_name = "TASK", requires = "rerun_of")]
     pub from: Vec<String>,
     #[arg(
@@ -537,7 +539,9 @@ pub(crate) struct DeployArgs {
     /// not pass, again. RUN is the controller's run id.
     #[arg(long, value_name = "RUN", requires = "playbook")]
     pub rerun_of: Option<String>,
-    /// A task the rerun dispatches again, with everything downstream of it. Repeatable.
+    /// A task the rerun dispatches again, with everything downstream of it: a
+    /// main-graph task, a block (which reruns whole), or a task inside a block's
+    /// body as BLOCK[KEY]/TASK, which resumes that instance at the task. Repeatable.
     #[arg(long, value_name = "TASK", requires = "rerun_of")]
     pub from: Vec<String>,
     /// Publish-on-keep: the `owner/repo` fork the rendered loop opens its kept-commits draft PR against

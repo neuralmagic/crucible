@@ -275,6 +275,13 @@ their dependents as before, and the rerun replays their commits onto the commit 
 parent started. The session log marks each reused row with `reused_from`, which names the run
 that settled it. The spend of reused rows does not count against the new limits.
 
+The same rule reaches inside a block. `--from search[b]/grade` resumes one instance of a
+mapped block at `grade`, reusing what that instance settled passing before it and skipping an
+instance that passed throughout; `--from search/grade` resumes every instance the parent
+opened at that task; `--from search` reruns the block whole. A rerun that re-enters a
+`worktree = True` block rebuilds the instance's clone from what its tasks committed, which
+the parent keeps as part of its git memory, and refuses when the parent kept none.
+
 You can edit the tasks that you rerun. If you edit a task that the rerun would reuse, the
 rerun fails and names the task. This prevents a stale result from being reused. Add the task
 to `--from` to run it again. Parameter values count as part of every task's definition, so a
