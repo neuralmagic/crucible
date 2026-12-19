@@ -4,7 +4,9 @@ import path from "node:path";
 import os from "node:os";
 import { spawn, execFileSync } from "node:child_process";
 
-const PORT = Number(process.env.ACTOR_PORT || "8080");
+const PORT = Number(process.env.ACTOR_PORT || "80");
+const TASK_RESULT_FILE = "PLAN_TASK_RESULT.json";
+const MAX_TASK_RESULT_BYTES = 1024 * 1024;
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -306,6 +308,19 @@ const server = http.createServer(async (req, res) => {
             turns: 1,
             cost_usd: totalCost,
           });
+        }
+        if (exitCode === 0) {
+          const resultPath = path.join(workspaceDir, TASK_RESULT_FILE);
+          if (fs.existsSync(resultPath)) {
+            const stat = fs.statSync(resultPath);
+            if (stat.isFile() && stat.size <= MAX_TASK_RESULT_BYTES) {
+              writeLine(res, {
+                v: 1,
+                kind: "substrate_task_result",
+                content: fs.readFileSync(resultPath, "utf8"),
+              });
+            }
+          }
         }
         writeLine(res, { v: 1, kind: "exit", code: exitCode });
         res.end();

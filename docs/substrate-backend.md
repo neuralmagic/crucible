@@ -80,7 +80,7 @@ When a controller-launched run grants MCP servers (`CRUCIBLE_AGENT_SERVERS`, `CR
 | `CRUCIBLE_SUBSTRATE_ATESPACE` | No | `crucible-spike` | Substrate atespace |
 | `CRUCIBLE_SUBSTRATE_WORKER_POOL` | No | — | Optional `WorkerPool` label selector (`ate.dev/worker-pool`); overridden by profile `worker_pool` |
 | `CRUCIBLE_SUBSTRATE_ROUTER_URL` | No | — | `atenet-router` HTTPS/HTTP base URL for `POST /turn` (or `POST /run` in controller) |
-| `CRUCIBLE_SUBSTRATE_ACTOR_PORT` | No | `8080` | Actor runner HTTP port encoded in `Host` (port `80` omits `:80`) |
+| `CRUCIBLE_SUBSTRATE_ACTOR_PORT` | No | `80` | Actor runner HTTP port encoded in `Host` (port `80` omits `:80`; matches `atenet-router` v1.1.0 default) |
 | `CRUCIBLE_SUBSTRATE_CA_FILE` | No | System roots | PEM CA bundle (`servicedns.podcert.ate.dev` trust bundle) |
 | `CRUCIBLE_SUBSTRATE_CLIENT_CERT_FILE` | No | — | PEM client certificate (or combined `podCertificate` `credential-bundle.pem`) for `atenet-router` mTLS |
 | `CRUCIBLE_SUBSTRATE_CLIENT_KEY_FILE` | No | — | Separate PEM private key when `CRUCIBLE_SUBSTRATE_CLIENT_CERT_FILE` holds only the certificate chain |
@@ -178,6 +178,7 @@ Every Substrate operation emits structured `tracing` spans (`ateapi.*`, `substra
 
 ## Current limitations
 
-- **Workspace diff sync**: Level A `POST /turn` persists a per-session Git workspace inside the actor across hibernate/resume, but does not yet upload host worktree diffs in or pull commits back automatically; use Substrate profiles for read-only/MCP tasks or pair with an OpenShell profile for host-worktree codegen until sync lands.
+- **Workspace diff sync**: Level A `POST /turn` persists a per-session Git workspace inside the actor across hibernate/resume and syncs `PLAN_TASK_RESULT.json` back to the host workspace for playbook grading via the `substrate_task_result` stream frame, but does not yet upload host worktree diffs in or pull commits back automatically; use Substrate profiles for read-only/MCP tasks or pair with an OpenShell profile for host-worktree codegen until full diff sync lands.
+- **OpenShift DNS NetworkPolicy**: `ate-controller` generates a `WorkerPool` egress `NetworkPolicy` permitting UDP/TCP port `53`; on OpenShift clusters whose `openshift-dns` pods listen on target port `5353`, add an additive egress `NetworkPolicy` permitting `WorkerPool` pods to reach `openshift-dns` on UDP/TCP `5353`.
 - **Custom manifest `replace_headers`**: Controller-granted MCP servers automatically emit `TokenExchangeSource` rules; exposing custom per-endpoint `ate-secret://` `credential_uri` rules in `crucible.toml` is a planned follow-up.
 - **MicroVM `SandboxConfig`**: `WorkerPool` routing supports `microvm` (Cloud Hypervisor) pools, but the cluster operator must install a `SandboxConfig` with `sandboxClass: microvm` assets (`cloud-hypervisor`, kernel, rootfs).
