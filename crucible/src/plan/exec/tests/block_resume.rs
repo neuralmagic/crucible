@@ -270,7 +270,7 @@ fn a_resumed_loop_measures_its_duration_from_the_first_rounds_logged_start() {
 }
 
 #[test]
-fn a_rerun_reuses_or_reruns_a_root_block_whole_and_rejects_nested_targets() {
+fn a_rerun_reuses_a_block_whole_names_it_whole_or_resumes_inside_it() {
     let plan = plain();
     let first = run(&plan, ExecCfg::default(), &mut plain_runner());
     let parent =
@@ -288,10 +288,16 @@ fn a_rerun_reuses_or_reruns_a_root_block_whole_and_rejects_nested_targets() {
     resume(&plan, &from_search.prior, &mut r, false);
     assert_eq!(dispatched(&r), ["search/a", "search/b", "tip"]);
 
-    assert!(matches!(
-        crate::plan::rerun::plan(&plan, &parent, &["search/b".into()]),
-        Err(crate::plan::rerun::RerunError::UnknownTask(task)) if task == "search/b"
-    ));
+    let from_inside = crate::plan::rerun::plan(&plan, &parent, &["search/b".into()]).unwrap();
+    assert!(
+        from_inside
+            .prior
+            .results
+            .contains_key(&TaskName::from("search/a"))
+    );
+    let mut r = plain_runner();
+    resume(&plan, &from_inside.prior, &mut r, false);
+    assert_eq!(dispatched(&r), ["search/b", "tip"]);
 }
 
 #[test]
@@ -362,7 +368,8 @@ fn a_rerun_that_reuses_a_block_needs_the_captured_sets_of_the_tasks_inside_it() 
     std::fs::write(dir.path().join("session.jsonl"), with_shutdown(&first.log)).unwrap();
     let start =
         crate::plan::resume::RunStart::begin("parent", "abc".into(), "tree".into(), &plan, None);
-    crate::plan::rerun::write_git_memory(dir.path(), &start, &[], &[]).unwrap();
+    crate::plan::rerun::write_git_memory(dir.path(), &start, &[], &[], &Default::default())
+        .unwrap();
     let parent = crate::plan::rerun::ParentDir::read(dir.path()).unwrap();
     let rerun = crate::plan::rerun::plan(&plan, &parent.parent, &["tip".into()]).unwrap();
     let missing = || match rerun.evidence(&plan, &parent) {

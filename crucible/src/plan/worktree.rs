@@ -115,3 +115,53 @@ pub fn apply(main_ws: &Path, diff: &str) -> Result<()> {
     }
     vcs::apply_patch(main_ws, diff.as_bytes()).context("applying a patch in the main workspace")
 }
+
+/// Where block executions' worktrees live, under the run's state.
+pub const BLOCK_WORKTREES: &str = "plan-blocks";
+
+/// The name of the worktree block execution `key` runs in. A digest, because the key is an
+/// instance-scoped task name that can hold characters a directory name cannot.
+pub fn worktree_name(key: &str) -> String {
+    let digest = crucible_contract::artifact::content_digest(key.as_bytes());
+    format!("block-{}", digest.trim_start_matches("sha256:"))
+}
+
+/// The worktree block execution `key` runs in, under the run's `state`.
+pub fn block_worktree(state: &Path, key: &str) -> std::path::PathBuf {
+    state.join(BLOCK_WORKTREES).join(worktree_name(key))
+}
+
+/// Make a block execution's worktree on its first task: a clone of the workspace as it stands,
+/// whose remotes are the workspace's own, so its tasks fetch and push where a task in the
+/// workspace would. `memory` is where the run keeps what this worktree's tasks commit, started
+/// here so a rerun can tell a worktree that committed nothing from one whose memory is gone.
+pub fn open_block_worktree(
+    workspace: &Path,
+    worktree: &Path,
+    memory: &Path,
+    pending: Option<&str>,
+) -> Result<(), String> {
+    if worktree.join(".git").exists() {
+        return Ok(());
+    }
+    let parent = worktree.parent().unwrap_or(worktree);
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("creating the block worktree root failed: {e}"))?;
+    let pending = match pending {
+        Some(p) => p.to_owned(),
+        None => capture_diff(workspace)
+            .map_err(|e| format!("capturing the workspace's uncommitted state failed: {e:#}"))?,
+    };
+    let _ = std::fs::remove_dir_all(memory);
+    std::fs::create_dir_all(memory)
+        .map_err(|e| format!("creating the block worktree's git memory failed: {e}"))?;
+    std::fs::write(memory.join(crate::plan::rerun::GIT_MEMORY_INDEX), "[]")
+        .map_err(|e| format!("starting the block worktree's git memory failed: {e}"))?;
+    let made =
+        setup(workspace, worktree, &pending).and_then(|()| mirror_workspace(workspace, worktree));
+    if let Err(e) = made {
+        let _ = std::fs::remove_dir_all(worktree);
+        return Err(format!("block worktree setup failed: {e}"));
+    }
+    Ok(())
+}

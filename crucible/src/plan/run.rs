@@ -281,12 +281,15 @@ pub fn parse_params(pairs: &[String]) -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
-/// Keep the run's task commits beside its other evidence, so a rerun can replay them.
+/// Keep the run's task commits beside its other evidence, so a rerun can replay them. The
+/// block worktrees are gone by now: what their tasks committed was kept beside each one as it
+/// settled, and is folded in here.
 fn record_git_memory(paths: &Paths) -> Result<()> {
     let start = RunStart::read(&paths.state)?;
     let commits = crucible_vcs::git_memory::task_commits(&paths.workspace, &start.base)?;
     let fetched = crate::workspace::fetched_blobs(&paths.workspace)?;
-    crate::plan::rerun::write_git_memory(&paths.state, &start, &commits, &fetched)?;
+    let blocks = crate::plan::rerun::read_block_staging(&paths.state)?;
+    crate::plan::rerun::write_git_memory(&paths.state, &start, &commits, &fetched, &blocks)?;
     Ok(())
 }
 
@@ -323,10 +326,14 @@ fn start_rerun(
     };
     let parent = crate::plan::rerun::ParentDir::read(&dir)?;
     let seeded = crate::plan::rerun::plan(plan, &parent.parent, &rerun.from)?;
-    let commits = seeded.evidence(plan, &parent)?;
-    let fetched = crate::plan::rerun::read_fetched_blobs(&parent.dir)?;
-    let base =
-        crate::plan::setup::restore_for_rerun(manifest, loaded, &parent.start, &commits, &fetched)?;
+    let evidence = seeded.evidence(plan, &parent)?;
+    let base = crate::plan::setup::restore_for_rerun(
+        manifest,
+        loaded,
+        &parent.start,
+        &evidence,
+        &paths.state,
+    )?;
     seeded
         .restore_captured(&parent, &paths.state)
         .context("restoring the parent's captured files")?;

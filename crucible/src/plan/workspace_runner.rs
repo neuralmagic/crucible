@@ -19,6 +19,7 @@ use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem};
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::{Isolation, Task, TaskKind, TaskName};
 use crate::plan::task_runner::{Staged, TaskRunner};
+use crate::plan::worktree::{BLOCK_WORKTREES, block_worktree, open_block_worktree, worktree_name};
 
 /// Runs one attempt of one task in the root prepared for it.
 pub trait Dispatch: Sync {
@@ -254,7 +255,10 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
 
     /// Remove every block execution's worktree but the live ones. It reads the directory rather
     /// than remembering what it made, so a worktree an interrupted process left behind is
-    /// reused by its resumed execution and removed once that execution settles.
+    /// reused by its resumed execution and removed once that execution settles. What a
+    /// departing worktree's clone fetched is kept with its memory first, since the clone dies
+    /// here; a worktree whose memory cannot be read loses its memory whole, so a rerun reuses
+    /// nothing from its execution.
     fn keep_worktrees(&mut self, live: &BTreeSet<String>) {
         let keep: BTreeSet<String> = live.iter().map(|key| worktree_name(key)).collect();
         let Ok(entries) = std::fs::read_dir(self.paths.state.join(BLOCK_WORKTREES)) else {
@@ -262,6 +266,11 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         };
         for entry in entries.flatten() {
             if !keep.contains(entry.file_name().to_string_lossy().as_ref()) {
+                if crate::plan::rerun::capture_block_blobs(&self.paths.state, &entry.path())
+                    .is_err()
+                {
+                    crate::plan::rerun::forget_block_memory(&self.paths.state, &entry.path());
+                }
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
@@ -301,7 +310,8 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
     ///
     /// An isolated task contributes nothing either way. Its worktree is discarded by contract
     /// and only its declared output continues, so there is no workspace change to record. A
-    /// task in a block execution's worktree records into that worktree instead.
+    /// task in a block execution's worktree records into that worktree instead, and what it
+    /// committed there is remembered beside the worktree, which dies with its execution.
     fn settled(&mut self, task: &Task, passed: bool) {
         if !self.commit_per_task || task.isolation.is_some() {
             return;
@@ -309,7 +319,7 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         let block_root;
         let workspace = match &task.block_worktree {
             Some(key) => {
-                block_root = block_worktree(&self.paths, key);
+                block_root = block_worktree(&self.paths.state, key);
                 if !block_root.join(".git").exists() {
                     return;
                 }
@@ -318,16 +328,38 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
             None => &self.paths.workspace,
         };
         let outcome = if passed {
-            crucible_vcs::git_memory::snapshot(
-                workspace,
-                &crucible_vcs::git_memory::task_label(&task.name.0),
-            )
-            .map(|_| ())
+            let label = crucible_vcs::git_memory::task_label(&task.name.0);
+            match &task.block_worktree {
+                Some(key) => crucible_vcs::vcs::head_sha(workspace).and_then(|before| {
+                    crucible_vcs::git_memory::snapshot(workspace, &label).and_then(|head| {
+                        let commits = if head == before {
+                            Ok(Vec::new())
+                        } else {
+                            crucible_vcs::git_memory::task_commits(workspace, &before)
+                        }?;
+                        for commit in commits {
+                            crate::plan::rerun::append_block_memory(
+                                &self.paths.state,
+                                key,
+                                &commit,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                }),
+                None => crucible_vcs::git_memory::snapshot(workspace, &label).map(|_| ()),
+            }
         } else {
             crucible_vcs::vcs::head_sha(workspace)
                 .and_then(|head| crucible_vcs::git_memory::restore(workspace, &head, &[]))
         };
         if let Err(error) = outcome {
+            if let Some(key) = &task.block_worktree {
+                crate::plan::rerun::forget_block_memory(
+                    &self.paths.state,
+                    &block_worktree(&self.paths.state, key),
+                );
+            }
             // Git memory failing is worth saying out loud: a resumed run rebuilds from these
             // commits, so a silent miss here is a silent gap there.
             eprintln!(
@@ -351,7 +383,7 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
         // block worktree.
         let needs_clone = batch.len() > 1
             && batch.iter().any(|b| match &b.task.block_worktree {
-                Some(key) => !block_worktree(&self.paths, key).join(".git").exists(),
+                Some(key) => !block_worktree(&self.paths.state, key).join(".git").exists(),
                 None => b.task.isolation == Some(Isolation::Worktree),
             });
         let pending = if needs_clone {
@@ -506,8 +538,12 @@ fn run_attempt_inner<D: Dispatch>(
         _ => &[],
     };
     if let Some(key) = &task.block_worktree {
-        let worktree = block_worktree(paths, key);
-        if let Err(e) = open_block_worktree(&paths.workspace, &worktree, pending) {
+        let worktree = block_worktree(&paths.state, key);
+        let memory = paths
+            .state
+            .join(crate::plan::rerun::BLOCK_MEMORY_DIR)
+            .join(worktree_name(key));
+        if let Err(e) = open_block_worktree(&paths.workspace, &worktree, &memory, pending) {
             return Attempt::transport(TransportCause::Workspace, e);
         }
         if let Err(e) = materialize_inputs(&paths.state, &worktree, staged, param_files) {
@@ -795,46 +831,6 @@ fn prepare_and_run<D: Dispatch>(
         cost_usd: out.cost_usd,
         repairs: out.repairs,
     }
-}
-
-/// Where block executions' worktrees live, under the run's state.
-const BLOCK_WORKTREES: &str = "plan-blocks";
-
-fn block_worktree(paths: &Paths, key: &str) -> PathBuf {
-    paths.state.join(BLOCK_WORKTREES).join(worktree_name(key))
-}
-
-fn worktree_name(key: &str) -> String {
-    let digest = crucible_contract::artifact::content_digest(key.as_bytes());
-    format!("block-{}", digest.trim_start_matches("sha256:"))
-}
-
-/// Make a block execution's worktree on its first task: a clone of the workspace as it stands,
-/// whose remotes are the workspace's own, so its tasks fetch and push where a task in the
-/// workspace would.
-fn open_block_worktree(
-    workspace: &Path,
-    worktree: &Path,
-    pending: Option<&str>,
-) -> Result<(), String> {
-    if worktree.join(".git").exists() {
-        return Ok(());
-    }
-    let parent = worktree.parent().unwrap_or(worktree);
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("creating the block worktree root failed: {e}"))?;
-    let pending = match pending {
-        Some(p) => p.to_owned(),
-        None => crate::plan::worktree::capture_diff(workspace)
-            .map_err(|e| format!("capturing the workspace's uncommitted state failed: {e:#}"))?,
-    };
-    let made = crate::plan::worktree::setup(workspace, worktree, &pending)
-        .and_then(|()| crate::plan::worktree::mirror_workspace(workspace, worktree));
-    if let Err(e) = made {
-        let _ = std::fs::remove_dir_all(worktree);
-        return Err(format!("block worktree setup failed: {e:#}"));
-    }
-    Ok(())
 }
 
 fn task_worktree_name(name: &TaskName) -> String {
