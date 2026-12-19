@@ -52,7 +52,10 @@ pub(crate) const ENV_TOKEN: &str = "CRUCIBLE_SUBSTRATE_TOKEN";
 pub(crate) const ENV_TOKEN_FILE: &str = "CRUCIBLE_SUBSTRATE_TOKEN_FILE";
 
 pub(crate) const DEFAULT_ATESPACE: &str = "crucible-spike";
-pub(crate) const DEFAULT_ACTOR_PORT: u16 = 8080;
+pub(crate) const DEFAULT_ACTOR_PORT: u16 = 80;
+const TASK_RESULT_EVENT_KIND: &str = "substrate_task_result";
+const TASK_RESULT_FILE: &str = "PLAN_TASK_RESULT.json";
+const MAX_TASK_RESULT_BYTES: usize = 1024 * 1024;
 const DEFAULT_SA_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 const ACTOR_HOST_DOMAIN: &str = "actors.resources.substrate.ate.dev";
 const TARGET_ACTOR_HEADER: &str = "ate-target-actor";
@@ -163,6 +166,8 @@ pub(crate) enum SubstrateError {
     AgentExit { code: i32 },
     #[error("substrate actor sandbox binding failed: {message}")]
     SandboxBind { message: String },
+    #[error("substrate task result sync failed: {message}")]
+    TaskResult { message: String },
     #[error(transparent)]
     Egress(#[from] EgressCompileError),
     #[error("{}", .0.note())]
@@ -474,14 +479,58 @@ async fn apply_disposition(
     }
 }
 
+fn try_write_task_result(
+    clean_line: &str,
+    workspace: &std::path::Path,
+    redactor: &Redactor,
+) -> Result<bool, SubstrateError> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(clean_line) else {
+        return Ok(false);
+    };
+    if val.get("v").and_then(serde_json::Value::as_u64) != Some(1)
+        || val.get("kind").and_then(serde_json::Value::as_str) != Some(TASK_RESULT_EVENT_KIND)
+    {
+        return Ok(false);
+    }
+    let content = val
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| SubstrateError::TaskResult {
+            message: "substrate_task_result frame missing string content".into(),
+        })?;
+    if content.len() > MAX_TASK_RESULT_BYTES {
+        return Err(SubstrateError::TaskResult {
+            message: format!(
+                "{TASK_RESULT_FILE} exceeds {MAX_TASK_RESULT_BYTES} bytes ({})",
+                content.len()
+            ),
+        });
+    }
+    let redacted = redactor.text(content);
+    serde_json::from_str::<serde_json::Value>(&redacted).map_err(|err| {
+        SubstrateError::TaskResult {
+            message: format!("{TASK_RESULT_FILE} is not valid JSON: {err}"),
+        }
+    })?;
+    let dest = workspace.join(TASK_RESULT_FILE);
+    std::fs::write(&dest, redacted.as_bytes()).map_err(|err| SubstrateError::TaskResult {
+        message: format!("writing {}: {err}", dest.display()),
+    })?;
+    Ok(true)
+}
+
 fn emit_line(
     line: &str,
+    workspace: &std::path::Path,
     redactor: &Redactor,
     cost_usd: &mut f64,
     exit_code: &mut Option<i32>,
     sink: &mut dyn FnMut(&str, RawStream, Option<&AgentEvent>),
-) {
+) -> Result<(), SubstrateError> {
     let clean_line = line.trim_end_matches('\r');
+    if try_write_task_result(clean_line, workspace, redactor)? {
+        return Ok(());
+    }
     let redacted_line = redactor.text(clean_line).into_owned();
     let parsed = AgentEvent::from_json_line(clean_line);
     if let Some(ev) = parsed {
@@ -496,6 +545,7 @@ fn emit_line(
     } else if !redacted_line.is_empty() {
         sink(&redacted_line, RawStream::Stdout, None);
     }
+    Ok(())
 }
 
 struct RouterTarget<'a> {
@@ -762,11 +812,25 @@ async fn stream_router_turn(
         while let Some(idx) = buf.find('\n') {
             let line = buf[..idx].to_owned();
             buf.drain(..=idx);
-            emit_line(&line, redactor, cost_usd, &mut exit_code, sink);
+            emit_line(
+                &line,
+                &req.paths.workspace,
+                redactor,
+                cost_usd,
+                &mut exit_code,
+                sink,
+            )?;
         }
     }
     if !buf.is_empty() {
-        emit_line(&buf, redactor, cost_usd, &mut exit_code, sink);
+        emit_line(
+            &buf,
+            &req.paths.workspace,
+            redactor,
+            cost_usd,
+            &mut exit_code,
+            sink,
+        )?;
     }
     if let Some(code) = exit_code
         && code != 0
@@ -2537,5 +2601,58 @@ mod tests {
         } else {
             assert_eq!(res_2.expect("resume and destroy actor"), 0.0);
         }
+    }
+
+    #[test]
+    fn emit_line_writes_redacted_task_result_json_and_rejects_invalid_json() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let secret = ["ghp", "_R2d9sXbQk7LmP4vT8wYzA1cE6fH3jN0uKoIq"].concat();
+        let redactor = Redactor::default();
+        redactor.add(&secret);
+        let frame = serde_json::json!({
+            "v": 1,
+            "kind": crate::substrate::TASK_RESULT_EVENT_KIND,
+            "content": format!(r#"{{"job":"substrate-mcp-1","secret":"{secret}"}}"#),
+        })
+        .to_string();
+        let mut cost = 0.0;
+        let mut exit_code = None;
+        let mut seen = Vec::new();
+        crate::substrate::emit_line(
+            &frame,
+            tmp.path(),
+            &redactor,
+            &mut cost,
+            &mut exit_code,
+            &mut |line, _, _| {
+                seen.push(line.to_owned());
+            },
+        )
+        .expect("task result frame should succeed");
+        assert!(
+            seen.is_empty(),
+            "control frame should not leak into agent log"
+        );
+        let written = std::fs::read_to_string(tmp.path().join(crate::substrate::TASK_RESULT_FILE))
+            .expect("PLAN_TASK_RESULT.json written");
+        assert!(written.contains("substrate-mcp-1"));
+        assert!(!written.contains(&secret));
+
+        let invalid = serde_json::json!({
+            "v": 1,
+            "kind": crate::substrate::TASK_RESULT_EVENT_KIND,
+            "content": "not json",
+        })
+        .to_string();
+        let err = crate::substrate::emit_line(
+            &invalid,
+            tmp.path(),
+            &redactor,
+            &mut cost,
+            &mut exit_code,
+            &mut |_, _, _| {},
+        )
+        .expect_err("invalid JSON task result must fail closed");
+        assert!(matches!(err, SubstrateError::TaskResult { .. }));
     }
 }
