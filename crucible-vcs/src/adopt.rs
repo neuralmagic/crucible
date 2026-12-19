@@ -9,7 +9,8 @@
 //!                                  refs/HEAD mirrored, shallow copied
 //!                                  config    allowed keys mirrored, the rest dropped
 //!                                  worktrees metadata rewritten to engine paths
-//!                                  hooks, modules, config.worktree: dropped
+//!                                  modules   each submodule repository taken in the same way
+//!                                  hooks, config.worktree: dropped
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +28,6 @@ pub enum Dropped {
     Ref { repo: PathBuf, name: String },
     Object { repo: PathBuf, id: String },
     Worktree { repo: PathBuf, name: String },
-    Modules { repo: PathBuf },
     WorktreeConfig { repo: PathBuf },
     Link(PathBuf),
 }
@@ -40,7 +40,6 @@ impl fmt::Display for Dropped {
             Dropped::Ref { repo, name } => write!(f, "{} ref {name}", repo.display()),
             Dropped::Object { repo, id } => write!(f, "{} object {id}", repo.display()),
             Dropped::Worktree { repo, name } => write!(f, "{} worktree {name}", repo.display()),
-            Dropped::Modules { repo } => write!(f, "{} modules", repo.display()),
             Dropped::WorktreeConfig { repo } => write!(f, "{} config.worktree", repo.display()),
             Dropped::Link(link) => write!(f, "{} link", link.display()),
         }
@@ -74,7 +73,7 @@ pub struct Adoption {
 }
 
 struct Moved {
-    previous: PathBuf,
+    previous: Option<PathBuf>,
     engine: PathBuf,
     saved: Option<PathBuf>,
 }
@@ -118,8 +117,14 @@ fn undo(moved: Vec<Moved>) -> Result<()> {
                 }
             }
         }
-        remove(&item.previous)?;
-        rename(&item.engine, &item.previous)?;
+        match &item.previous {
+            Some(previous) => {
+                remove(previous)?;
+                rename(&item.engine, previous)?;
+            }
+            None if item.saved.is_none() => remove(&item.engine)?,
+            None => {}
+        }
     }
     Ok(())
 }
@@ -130,6 +135,8 @@ fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<
     find(trees.staged, Path::new(""), &mut dirs, &mut links)?;
     let mut dropped = Vec::new();
     let mut handled_links = BTreeSet::new();
+    let gitdirs = link_targets(trees, &links);
+    let mut held_count = 0;
     for (n, rel) in dirs.iter().enumerate() {
         let held = quarantine.join(format!("repo-{n}"));
         rename(&trees.staged.join(rel), &held)?;
@@ -143,7 +150,7 @@ fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<
             }
             rename(&previous, &engine)?;
             moved.push(Moved {
-                previous,
+                previous: Some(previous),
                 engine: engine.clone(),
                 saved: Some(saved),
             });
@@ -157,8 +164,19 @@ fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<
             src: &held,
             dst: &engine,
             trees,
+            worktree: None,
         };
         dropped.extend(repo.import(&mut handled_links)?);
+        let mut modules = Modules {
+            trees,
+            gitdirs: &gitdirs,
+            quarantine,
+            saved: &mut held_count,
+            handled_links: &mut handled_links,
+            moved: &mut *moved,
+            dropped: &mut dropped,
+        };
+        modules.take(rel, &held)?;
     }
     let root = Path::new(".git");
     if !dirs.iter().any(|d| d == root) && !links.iter().any(|l| l == root) {
@@ -175,7 +193,7 @@ fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<
         if is_dir(&previous) {
             rename(&previous, &path)?;
             moved.push(Moved {
-                previous,
+                previous: Some(previous),
                 engine: path,
                 saved: None,
             });
@@ -213,6 +231,74 @@ struct Repo<'a> {
     src: &'a Path,
     dst: &'a Path,
     trees: &'a Trees<'a>,
+    worktree: Option<Option<String>>,
+}
+
+/// The submodule repositories under a repository's `modules/`, each adopted like the repository
+/// that holds it and matched to the `.git` link of its working tree.
+struct Modules<'a, 'b> {
+    trees: &'a Trees<'a>,
+    gitdirs: &'a BTreeMap<PathBuf, PathBuf>,
+    quarantine: &'a Path,
+    saved: &'b mut usize,
+    handled_links: &'b mut BTreeSet<PathBuf>,
+    moved: &'b mut Vec<Moved>,
+    dropped: &'b mut Vec<Dropped>,
+}
+
+impl Modules<'_, '_> {
+    fn take(&mut self, parent: &Path, src: &Path) -> Result<()> {
+        let mut found = Vec::new();
+        gitdirs_under(&src.join("modules"), Path::new(""), &mut found)?;
+        for name in found {
+            let rel = parent.join("modules").join(&name);
+            let module_src = src.join("modules").join(&name);
+            let dst = self.trees.staged.join(&rel);
+            if is_dir(&dst) {
+                let saved = self.quarantine.join(format!("module-{}", self.saved));
+                *self.saved += 1;
+                std::fs::create_dir_all(&saved)
+                    .context("saving the engine's submodule metadata")?;
+                for item in METADATA {
+                    copy_tree(&dst.join(item), &saved.join(item))?;
+                }
+                self.moved.push(Moved {
+                    previous: None,
+                    engine: dst.clone(),
+                    saved: Some(saved),
+                });
+            } else {
+                git2::Repository::init_bare(&dst)
+                    .with_context(|| format!("creating a repository for {}", rel.display()))?;
+                self.moved.push(Moved {
+                    previous: None,
+                    engine: dst.clone(),
+                    saved: None,
+                });
+            }
+            let link = self.gitdirs.get(&rel);
+            let worktree = link.and_then(|link| {
+                let tree = link.parent()?;
+                self.handled_links.insert(link.clone());
+                std::fs::write(
+                    self.trees.staged.join(link),
+                    format!("gitdir: {}\n", relative(tree, &rel).display()),
+                )
+                .ok()?;
+                Some(relative(&rel, tree).to_string_lossy().into_owned())
+            });
+            let repo = Repo {
+                rel: &rel,
+                src: &module_src,
+                dst: &dst,
+                trees: self.trees,
+                worktree: Some(worktree),
+            };
+            self.dropped.extend(repo.import(self.handled_links)?);
+            self.take(&rel, &module_src)?;
+        }
+        Ok(())
+    }
 }
 
 impl Repo<'_> {
@@ -228,11 +314,6 @@ impl Repo<'_> {
         self.head(&dst)?;
         write_index(&dst, &self.dst.join("index"), "HEAD")?;
         self.worktrees(&dst, &refs, handled_links, &mut dropped)?;
-        if dir_has_entries(&self.src.join("modules")) {
-            dropped.push(Dropped::Modules {
-                repo: self.rel.to_path_buf(),
-            });
-        }
         if self.src.join("config.worktree").exists() {
             dropped.push(Dropped::WorktreeConfig {
                 repo: self.rel.to_path_buf(),
@@ -337,6 +418,9 @@ impl Repo<'_> {
         let mut config = git2::Config::open(&dst_path).context("opening the engine config")?;
         let names: BTreeSet<&String> = src.keys().chain(dst.keys()).collect();
         for name in names {
+            if self.worktree.is_some() && name.eq_ignore_ascii_case("core.worktree") {
+                continue;
+            }
             let want = src.get(name);
             let have = dst.get(name);
             if want == have {
@@ -360,6 +444,20 @@ impl Repo<'_> {
                 config
                     .set_multivar(name, "^\u{1}$", value)
                     .with_context(|| format!("setting {name}"))?;
+            }
+        }
+        if let Some(worktree) = &self.worktree {
+            match worktree {
+                Some(path) => config
+                    .set_str("core.worktree", path)
+                    .context("pointing a submodule at its working tree")?,
+                None => {
+                    if dst.contains_key("core.worktree") {
+                        config
+                            .remove_multivar("core.worktree", ".*")
+                            .context("clearing core.worktree")?;
+                    }
+                }
             }
         }
         Ok(())
@@ -600,8 +698,82 @@ fn is_file(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
-fn dir_has_entries(path: &Path) -> bool {
-    std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some())
+fn gitdirs_under(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let dir = root.join(rel);
+    for entry in std::fs::read_dir(&dir).into_iter().flatten() {
+        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        if !entry
+            .file_type()
+            .context("inspecting a returned entry")?
+            .is_dir()
+        {
+            continue;
+        }
+        let child = rel.join(entry.file_name());
+        let path = root.join(&child);
+        if is_file(&path.join("HEAD")) && is_dir(&path.join("objects")) {
+            out.push(child);
+        } else {
+            gitdirs_under(root, &child, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn link_targets(trees: &Trees<'_>, links: &[PathBuf]) -> BTreeMap<PathBuf, PathBuf> {
+    let mut out = BTreeMap::new();
+    for link in links {
+        let Some(tree) = link.parent() else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(trees.staged.join(link)) else {
+            continue;
+        };
+        let Some(target) = text.trim().strip_prefix("gitdir: ") else {
+            continue;
+        };
+        let target = Path::new(target);
+        let rel = match target.strip_prefix(trees.sandbox) {
+            Ok(rel) => normalize(rel),
+            Err(_) if target.is_relative() => normalize(&tree.join(target)),
+            Err(_) => None,
+        };
+        if let Some(rel) = rel {
+            out.insert(rel, link.clone());
+        }
+    }
+    out
+}
+
+fn normalize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::Normal(name) => out.push(name),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn relative(from: &Path, to: &Path) -> PathBuf {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut out = PathBuf::new();
+    for _ in shared..from.len() {
+        out.push("..");
+    }
+    for part in &to[shared..] {
+        out.push(part);
+    }
+    out
 }
 
 fn rename(from: &Path, to: &Path) -> Result<()> {
@@ -1118,5 +1290,109 @@ mod tests {
         );
         assert_eq!(git(&ws, &["tag", "--list", "keep"]), "keep");
         assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    }
+
+    fn add_submodule(world: &World, ws: &Path, name: &str) {
+        git(
+            ws,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &world.url(),
+                name,
+            ],
+        );
+    }
+
+    #[test]
+    fn an_initialised_submodule_keeps_working_and_loses_what_would_run() {
+        let world = World::new();
+        let previous = world.engine_clone("engine");
+        let (ws, dropped) = world.turn(&previous, |ws| {
+            add_submodule(&world, ws, "vendor/lib");
+            git(ws, &["commit", "-qm", "vendor lib"]);
+            let module = ws.join("vendor/lib");
+            std::fs::write(module.join("lib.py"), "patched\n").unwrap();
+            git(&module, &["commit", "-qam", "patch lib"]);
+            git(
+                &module,
+                &["config", "core.fsmonitor", &world.mark("module")],
+            );
+            let hook = ws.join(".git/modules/vendor/lib/hooks/pre-commit");
+            std::fs::write(&hook, format!("#!/bin/sh\n{}\n", world.mark("hook"))).unwrap();
+            let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+            std::fs::set_permissions(&hook, perms).unwrap();
+        });
+
+        let module = ws.join("vendor/lib");
+        assert_eq!(
+            std::fs::read_to_string(module.join(".git")).unwrap(),
+            "gitdir: ../../.git/modules/vendor/lib\n"
+        );
+        assert_eq!(
+            get(&ws.join(".git/modules/vendor/lib"), "core.worktree").as_deref(),
+            Some("../../../../vendor/lib")
+        );
+        git(&ws, &["status", "--short"]);
+        git(&module, &["status", "--short"]);
+        assert_eq!(git(&module, &["log", "-1", "--format=%s"]), "patch lib");
+        assert!(git(&ws, &["submodule", "status"]).contains("vendor/lib"));
+        std::fs::write(ws.join("after.txt"), "x\n").unwrap();
+        git(&ws, &["add", "-A"]);
+        git(&ws, &["commit", "-qm", "after"]);
+        git(&module, &["commit", "-q", "--allow-empty", "-m", "after"]);
+        assert_eq!(world.pwned(), Vec::<String>::new());
+        let names: Vec<String> = dropped.iter().map(ToString::to_string).collect();
+        for expected in [
+            ".git/modules/vendor/lib config core.fsmonitor",
+            ".git/modules/vendor/lib hook pre-commit",
+        ] {
+            assert!(
+                names.contains(&expected.to_string()),
+                "{expected} not in {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|n| n.ends_with(" link")),
+            "the submodule link was dropped: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_adoption_restores_the_engine_submodules() {
+        let world = World::new();
+        let previous = world.engine_clone("engine");
+        add_submodule(&world, &previous, "a");
+        add_submodule(&world, &previous, "b");
+        git(&previous, &["commit", "-qm", "submodules"]);
+        let before = (
+            engine_state(&previous),
+            engine_state(&previous.join("a")),
+            engine_state(&previous.join("b")),
+        );
+        let (_staged, _published, _quarantine, adoption) = world.attempt(&previous, |ws| {
+            let a = ws.join("a");
+            git(&a, &["checkout", "-q", "-b", "agent"]);
+            git(&a, &["commit", "-q", "--allow-empty", "-m", "agent"]);
+            git(
+                &a,
+                &["remote", "add", "upstream", "https://example.invalid/u.git"],
+            );
+            std::fs::write(ws.join(".git/modules/b/HEAD"), "not a commit\n").unwrap();
+        });
+        assert!(
+            adoption.is_err(),
+            "a garbage submodule HEAD fails the adoption"
+        );
+        let after = (
+            engine_state(&previous),
+            engine_state(&previous.join("a")),
+            engine_state(&previous.join("b")),
+        );
+        assert_eq!(after, before);
     }
 }

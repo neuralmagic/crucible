@@ -14,6 +14,7 @@ The engine MUST read a returned repository only as data, with a library that run
 - refs under `refs/` and `HEAD`, mirrored so refs the agent deleted are deleted;
 - the shallow list, when every line is an object id;
 - configuration keys on an allow-list of data keys: remote URLs and refspecs, branch tracking, `user` identity, and core keys that select no program; every other key MUST be dropped, and the engine's value MUST stay;
-- linked worktrees whose working directory is inside the returned tree and whose `HEAD` resolves, with their metadata rewritten to the published paths.
+- linked worktrees whose working directory is inside the returned tree and whose `HEAD` resolves, with their metadata rewritten to the published paths;
+- each submodule repository under `modules/`, taken by these same rules, with its `core.worktree` and its working tree's `.git` link rewritten as relative paths between the two when the link names it.
 
-Hooks, `modules/`, `config.worktree`, include directives, and any other file MUST NOT be taken. Each dropped item MUST be reported in the run log by repository and name."""
+Hooks, `config.worktree`, include directives, and any other file MUST NOT be taken. Each dropped item MUST be reported in the run log by repository and name."""
