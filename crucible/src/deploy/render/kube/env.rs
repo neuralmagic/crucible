@@ -1,6 +1,8 @@
+use crate::deploy::buildit_cache;
 use crate::deploy::render::kube::{
-    AWS_TOKEN_PATH, FORGE_STORAGE_ROOT, KUBECONFIG_PATH, PULL_AUTHFILE_PATH, PUSH_AUTHFILE_PATH,
-    Renderer, driver_image_env, kubernetes_sandbox_env, secret_env_vars,
+    AWS_TOKEN_DIR, AWS_TOKEN_PATH, FORGE_STORAGE_ROOT, KUBE_API_DIR, KUBECONFIG_DIR,
+    KUBECONFIG_PATH, PULL_AUTHFILE_PATH, PUSH_AUTHFILE_DIR, PUSH_AUTHFILE_PATH, Renderer,
+    driver_image_env, kubernetes_sandbox_env, secret_env_vars,
 };
 use crate::deploy::render::pod::{downward, env_var};
 use crate::openshell::gateway::{AWS_SANDBOX_ROLE_ENV, ComputeDriver};
@@ -16,6 +18,41 @@ impl Renderer<'_> {
     /// profile's + `[deploy]`'s generic maps, so no domain or Vertex name is baked into the engine.
     /// The directory the loop pod mounts the SPIFFE Workload API at, when the profile says the
     /// cluster gives loop pods an SVID.
+    fn engine_private(&self) -> String {
+        let mut gated: Vec<(&str, Vec<&str>)> = vec![
+            ("KUBECONFIG", vec![KUBE_API_DIR, KUBECONFIG_DIR]),
+            ("FORGE_STORAGE_ROOT", vec![FORGE_STORAGE_ROOT]),
+        ];
+        if self.profile.secrets.pull_authfile.is_some() {
+            gated.push(("REGISTRY_AUTH_FILE", vec![PULL_AUTHFILE_PATH]));
+        }
+        if self.profile.secrets.push_authfile.is_some() {
+            gated.push(("FORGE_AUTHFILE", vec![PUSH_AUTHFILE_DIR]));
+        }
+        if self.profile.cluster.aws_role_arn.is_some()
+            || self.profile.cluster.aws_sandbox_role_arn.is_some()
+        {
+            gated.push(("AWS_WEB_IDENTITY_TOKEN_FILE", vec![AWS_TOKEN_DIR]));
+        }
+        let gated: Vec<(&str, &[&str])> = gated
+            .iter()
+            .map(|(var, paths)| (*var, paths.as_slice()))
+            .collect();
+        let mut always: Vec<String> = Vec::new();
+        if let Some(dir) = self.loop_spiffe_dir() {
+            always.push(dir);
+        }
+        if buildit_cache::configured(self.profile).is_some() {
+            always.push(buildit_cache::TOKEN_DIR.to_string());
+        }
+        let mut encoded = crate::plan::confine::Confinement::encode_private(&gated);
+        for path in always {
+            encoded.push(';');
+            encoded.push_str(&path);
+        }
+        encoded
+    }
+
     pub(in crate::deploy::render::kube) fn loop_spiffe_dir(&self) -> Option<String> {
         if !self
             .profile
@@ -177,6 +214,11 @@ impl Renderer<'_> {
         {
             env.push(env_var(AWS_SANDBOX_ROLE_ENV, arn.to_string()));
         }
+
+        env.push(env_var(
+            crate::plan::confine::ENV_ENGINE_PRIVATE,
+            self.engine_private(),
+        ));
 
         // Under the kubernetes driver, project the config the runtime `gateway_toml()` reads to
         // build the `[openshell.drivers.kubernetes]` block.

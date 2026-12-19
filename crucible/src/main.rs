@@ -47,9 +47,9 @@ mod plan {
     #[cfg(test)]
     pub use crucible::plan::resume;
     pub use crucible::plan::{
-        INPUTS_ENV, INPUTS_FILE_ENV, STAGED_INPUTS, TASK_NAME_ENV, admission, attempt, exec,
-        history, input_delivery, ir, machine, route, run, runner, setup, starlark, task_runner,
-        term_img, workspace_runner,
+        INPUTS_ENV, INPUTS_FILE_ENV, STAGED_INPUTS, TASK_NAME_ENV, admission, attempt, confine,
+        exec, history, input_delivery, ir, machine, route, run, runner, setup, starlark,
+        task_runner, term_img, workspace_runner,
     };
 
     pub mod cli;

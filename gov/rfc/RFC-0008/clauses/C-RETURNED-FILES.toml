@@ -2,12 +2,20 @@
 
 [govctl]
 id = "C-RETURNED-FILES"
-title = "Returned files"
+title = "Command task confinement"
 kind = "normative"
 status = "active"
 
 [content]
 text = """
-A file the engine executes in a step after an agent turn MUST come from the pack, the engine, or a declared input, and MUST be laid down for that step after the returned tree is published. Interpreters MUST start in a mode that does not import modules from the script's directory or the working directory.
+A command or evaluate task runs code the agent may have written: a build, a test suite, or a file planted beside a pack's own tools. It MUST therefore not reach what the engine holds and the agent does not.
 
-Re-laying only the named files of a frozen inject does not satisfy this: a file beside them, such as a module that shadows a standard library import, is still the agent's."""
+On Linux the engine MUST start each such task under a Landlock domain that grants everything the engine process could open except:
+
+- the engine's state directory, other than the task's own working directory inside it;
+- the sandbox gateway's client credentials;
+- each path the controller lists as engine-private, and each path it lists under a variable, unless the task's environment carries that variable.
+
+Directories that lead to a denied path MAY stay listable. The task MUST NOT keep `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`, or `CAP_PERFMON`, and the engine process MUST NOT be dumpable, so the task cannot read the engine's memory or environment. On Linux 6.12 and later the domain MUST also scope signals and abstract unix sockets. A kernel without Landlock MUST be reported in the run log for each task it leaves unconfined.
+
+The controller MUST list, as engine-private, every credential it mounts into the engine container: the cluster token and kubeconfig under `KUBECONFIG`, registry authfiles under the variable that names them, the web-identity token under `AWS_WEB_IDENTITY_TOKEN_FILE`, and the workload identity socket and build cache token with no variable."""

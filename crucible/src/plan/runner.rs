@@ -50,6 +50,7 @@ pub struct ShellRunner {
     /// What answers a model-decided route. `None` fails one, and leaves the decision client out
     /// of a binary that never sets it.
     pub model_route: Option<crate::plan::route::ModelRoute>,
+    pub confine: Option<crate::plan::confine::Confinement>,
 }
 
 impl TaskRunner for ShellRunner {
@@ -264,6 +265,24 @@ impl ShellRunner {
                 if self.github {
                     for (name, value) in crucible_contract::git::task_env() {
                         cmd.env(name, std::env::var(name).unwrap_or(value));
+                    }
+                }
+                if let Some(confine) = &self.confine {
+                    let carried = self.env.container_values(&cmd);
+                    let carries = |var: &str| carried.contains_key(std::ffi::OsStr::new(var));
+                    match confine.apply(
+                        &mut cmd,
+                        &[self.workdir.as_path(), workdir.as_path()],
+                        carries,
+                    ) {
+                        Ok(crate::plan::confine::Applied::Unsupported) => eprintln!(
+                            "[task] {} runs unconfined: this kernel has no Landlock",
+                            task.name.0
+                        ),
+                        Ok(_) => {}
+                        Err(e) => {
+                            return Attempt::failed(0.0, format!("confining the task: {e:#}"));
+                        }
                     }
                 }
             }
@@ -639,6 +658,7 @@ mod tests {
             github: false,
             task_servers: Vec::new(),
             model_route: Some(crate::plan::route::model_attempt_from_env),
+            confine: None,
         }
     }
 
@@ -1558,6 +1578,7 @@ mod tests {
             github: false,
             task_servers: Vec::new(),
             model_route: Some(crate::plan::route::model_attempt_from_env),
+            confine: None,
         };
         let a = r.run(&t, 1, &BTreeMap::new(), None);
         match a.outcome {

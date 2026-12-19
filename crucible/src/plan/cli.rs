@@ -968,6 +968,7 @@ pub fn run(
                 task_servers: Vec::new(),
                 github: false,
                 model_route: Some(crate::plan::route::model_attempt_from_env),
+                confine: None,
             }),
         },
         (None, None) => unreachable!("clap requires --file without --manifest"),

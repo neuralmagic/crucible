@@ -7,6 +7,7 @@ pub mod admitted;
 pub mod attempt;
 pub mod authoring;
 pub mod call_run;
+pub mod confine;
 pub mod decide;
 pub mod decision_api;
 pub mod deps;
