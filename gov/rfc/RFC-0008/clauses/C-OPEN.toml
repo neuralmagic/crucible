@@ -1,0 +1,14 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-OPEN"
+title = "Open questions"
+kind = "informative"
+status = "active"
+
+[content]
+text = """
+- Command tasks run with the run's build, scheduling, and forge credentials in the same process domain as the engine. Whether they move to a sandbox of their own, or receive scoped credentials per task, is not settled here.
+- A remote URL the agent sets is kept so later steps can fetch from it. Whether URLs must also match the forge allow-list of the run's git proxy is not settled here.
+- Steps that run the agent directly on the engine workspace, without a sandbox, are outside this RFC's boundary.
+- The engine-recorded per-task patches are the intended input to a signed provenance statement for the changes a run proposes. The statement's format and signer are left to a later RFC."""

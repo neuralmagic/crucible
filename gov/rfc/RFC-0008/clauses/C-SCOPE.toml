@@ -1,0 +1,13 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-SCOPE"
+title = "Scope"
+kind = "informative"
+status = "active"
+
+[content]
+text = """
+An agent turn runs in a sandbox with a copy of the run's workspace and returns the whole tree when it ends. Everything in that tree is written by the agent. Later steps run in the engine with the run's credentials: command tasks, judges, checkpointing, and the engine's own git calls. A file in the returned tree that one of those steps executes, or a git setting one of them reads, runs agent-chosen code outside the sandbox.
+
+This RFC sets what the engine takes from a returned tree and how. Inside the sandbox the agent keeps an ordinary repository and an ordinary git: fetch, worktrees, cherry-pick, and history edits work as they do today."""

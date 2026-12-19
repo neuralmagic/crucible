@@ -53,7 +53,7 @@ pub(crate) async fn retrieve_workspace(
         .await
         {
             Ok(()) => {
-                return publish_workspace(staged.path(), workspace)
+                return publish_workspace(staged.path(), workspace, std::path::Path::new(remote))
                     .await
                     .map_err(|e| OpenshellCliError::WorkspaceRecovery {
                         sandbox: sandbox_name.to_string(),
@@ -71,8 +71,39 @@ pub(crate) async fn retrieve_workspace(
     .into())
 }
 
-async fn publish_workspace(staged: &std::path::Path, workspace: &std::path::Path) -> Result<()> {
+async fn publish_workspace(
+    staged: &std::path::Path,
+    workspace: &std::path::Path,
+    sandbox: &std::path::Path,
+) -> Result<()> {
     let parent = workspace.parent().context("workspace has no parent")?;
+    let quarantine = tempfile::Builder::new()
+        .prefix(".crucible-returned-git-")
+        .tempdir_in(parent)
+        .context("creating the returned repository quarantine")?;
+    let (staged_owned, workspace_owned, sandbox_owned, held) = (
+        staged.to_path_buf(),
+        workspace.to_path_buf(),
+        sandbox.to_path_buf(),
+        quarantine.path().to_path_buf(),
+    );
+    let adoption = tokio::task::spawn_blocking(move || {
+        crucible_vcs::adopt::adopt(
+            &crucible_vcs::adopt::Trees {
+                staged: &staged_owned,
+                previous: &workspace_owned,
+                published: &workspace_owned,
+                sandbox: &sandbox_owned,
+            },
+            &held,
+        )
+    })
+    .await
+    .context("adopting the returned repositories")??;
+    for item in &adoption.dropped {
+        tracing::warn!(dropped = %item, "returned repository data not adopted");
+        eprintln!("[crucible] not adopted from the sandbox: {item}");
+    }
     let backup = parent.join(format!(
         ".crucible-replaced-{}",
         uuid::Uuid::now_v7().simple()
@@ -81,10 +112,16 @@ async fn publish_workspace(staged: &std::path::Path, workspace: &std::path::Path
         .await
         .context("moving the previous workspace aside")?;
     if let Err(e) = fs::rename(staged, workspace).await {
-        let rollback = fs::rename(&backup, workspace).await;
+        let rollback = match fs::rename(&backup, workspace).await {
+            Ok(()) => tokio::task::spawn_blocking(move || adoption.undo())
+                .await
+                .context("returning the engine's repositories")
+                .and_then(|undone| undone),
+            Err(r) => Err(r.into()),
+        };
         return Err(e).context(match rollback {
             Ok(()) => "publishing retrieved workspace (previous workspace restored)".to_string(),
-            Err(r) => format!("publishing retrieved workspace; rollback also failed: {r}"),
+            Err(r) => format!("publishing retrieved workspace; rollback also failed: {r:#}"),
         });
     }
     if let Err(e) = fs::remove_dir_all(&backup).await {
@@ -143,7 +180,9 @@ mod tests {
             .await
             .unwrap();
 
-        publish_workspace(&staged, &workspace).await.unwrap();
+        publish_workspace(&staged, &workspace, std::path::Path::new("/sandbox/ws"))
+            .await
+            .unwrap();
 
         assert_eq!(
             fs::read(workspace.join(collision)).await.unwrap(),

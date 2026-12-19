@@ -1,0 +1,13 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-ENGINE-REPO"
+title = "The engine owns its repositories"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+Every repository in the workspace after a turn MUST be the engine's repository from before the turn, or a repository the engine created, updated under [[RFC-0008:C-ADOPT]]. A returned git directory MUST NOT become, or replace any file of, an engine repository by being moved, copied, or published with the tree. A returned `.git` file or link MUST NOT be published unless the engine wrote it under [[RFC-0008:C-ADOPT]].
+
+This applies to every repository in the tree, including nested ones and those an agent created during the turn."""

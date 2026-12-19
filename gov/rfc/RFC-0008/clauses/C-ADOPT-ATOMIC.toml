@@ -1,0 +1,11 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-ADOPT-ATOMIC"
+title = "Adoption is all or nothing"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+If adoption of any repository fails, or the adopted tree cannot be published, every engine repository MUST be left at its location with the refs, `HEAD`, configuration, shallow list, index, and worktree metadata it had before the turn. Objects already stored MAY remain."""

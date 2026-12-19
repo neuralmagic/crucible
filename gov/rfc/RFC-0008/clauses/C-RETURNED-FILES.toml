@@ -1,0 +1,13 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-RETURNED-FILES"
+title = "Returned files"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A file the engine executes in a step after an agent turn MUST come from the pack, the engine, or a declared input, and MUST be laid down for that step after the returned tree is published. Interpreters MUST start in a mode that does not import modules from the script's directory or the working directory.
+
+Re-laying only the named files of a frozen inject does not satisfy this: a file beside them, such as a module that shadows a standard library import, is still the agent's."""

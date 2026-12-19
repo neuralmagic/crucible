@@ -1,0 +1,30 @@
+#:schema ../../schema/rfc.schema.json
+
+[govctl]
+id = "RFC-0008"
+title = "Agent workspace trust boundary"
+version = "0.1.0"
+status = "draft"
+phase = "spec"
+owners = ["@Will Eaton"]
+created = "2026-12-18"
+
+[[sections]]
+title = "Summary"
+clauses = ["clauses/C-SCOPE.toml"]
+
+[[sections]]
+title = "Specification"
+clauses = [
+    "clauses/C-ENGINE-REPO.toml",
+    "clauses/C-ADOPT.toml",
+    "clauses/C-ADOPT-ATOMIC.toml",
+    "clauses/C-ENGINE-GIT.toml",
+    "clauses/C-RETURNED-FILES.toml",
+    "clauses/C-OPEN.toml",
+]
+
+[[changelog]]
+version = "0.1.0"
+date = "2026-12-18"
+notes = "Initial draft"
