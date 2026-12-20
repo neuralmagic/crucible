@@ -1948,7 +1948,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let session = SessionTurn {
             logical_name: "work".into(),
             provider_id: "sess-create-1".into(),
@@ -2045,7 +2049,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let req = TurnInput {
             turn: &turn,
             paths: &paths,
@@ -2141,7 +2149,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let session = SessionTurn {
             logical_name: "work".into(),
             provider_id: "sess-mcp-1".into(),
@@ -2248,7 +2260,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let req = TurnInput {
             turn: &turn,
             paths: &paths,
@@ -2302,7 +2318,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let session = SessionTurn {
             logical_name: "work".into(),
             provider_id: "sess-fail-1".into(),
@@ -2376,7 +2396,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let req = TurnInput {
             turn: &turn,
             paths: &paths,
@@ -2425,7 +2449,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let session = SessionTurn {
             logical_name: "work".into(),
             provider_id: "sess-deadline-1".into(),
@@ -2492,7 +2520,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let session = SessionTurn {
             logical_name: "work".into(),
             provider_id: "sess-exit-1".into(),
@@ -2561,7 +2593,11 @@ mod tests {
         };
         let args = test_args();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-test".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-test".into(),
+            "/tmp/substrate-test/state".into(),
+            None,
+        );
         let session = SessionTurn {
             logical_name: "work".into(),
             provider_id: "sess-durability".into(),
@@ -2612,7 +2648,11 @@ mod tests {
         .run;
         args.secret_rules = crate::testing::secret_rules();
         let turn = args.sandbox_turn();
-        let paths = Paths::for_worktree("/tmp/substrate-live-smoke".into(), None);
+        let paths = Paths::for_worktree(
+            "/tmp/substrate-live-smoke".into(),
+            "/tmp/substrate-live-smoke/state".into(),
+            None,
+        );
         let redactor = Redactor::with_rules(args.secret_rules.clone());
         let provider_id = format!("live-smoke-{}", std::process::id());
 

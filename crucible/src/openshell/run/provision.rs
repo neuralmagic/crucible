@@ -336,7 +336,7 @@ pub(crate) async fn upload_relays(
         for value in &rendered.values {
             redactor.add(value);
         }
-        let tmp = write_temp("cred", &rendered.content).await?;
+        let tmp = write_temp(&p.engine_state, "cred", &rendered.content).await?;
         run_os(
             &sandbox::file_upload_args(name, &tmp.path().to_string_lossy(), &rf.dest),
             &format!("cred upload {}", rf.dest),
@@ -387,12 +387,13 @@ pub(crate) fn sandbox_env(
 }
 
 pub(crate) async fn upload_env_and_prompt(
+    state: &std::path::Path,
     name: &str,
     env_script: &str,
     prompt: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let env_tmp = write_temp("env", env_script).await?;
+    let env_tmp = write_temp(state, "env", env_script).await?;
     run_os(
         &sandbox::file_upload_args(
             name,
@@ -403,7 +404,7 @@ pub(crate) async fn upload_env_and_prompt(
         cancel,
     )
     .await?;
-    let prompt_tmp = write_temp("prompt", prompt).await?;
+    let prompt_tmp = write_temp(state, "prompt", prompt).await?;
     run_os(
         &sandbox::file_upload_args(
             name,
@@ -456,12 +457,13 @@ pub(crate) fn mcp_servers<'a>(
 }
 
 pub(crate) async fn upload_seeds(
+    state: &std::path::Path,
     name: &str,
     seeds: &[crate::agent::harness::SeedFile],
     cancel: &CancellationToken,
 ) -> Result<()> {
     for seed in seeds {
-        let seed_tmp = write_temp("seed", &seed.content).await?;
+        let seed_tmp = write_temp(state, "seed", &seed.content).await?;
         run_os(
             &sandbox::file_upload_args(name, &seed_tmp.path().to_string_lossy(), seed.dest),
             &format!("seed upload {}", seed.dest),
@@ -473,6 +475,7 @@ pub(crate) async fn upload_seeds(
 }
 
 pub(crate) async fn upload_mcp_skills(
+    state: &std::path::Path,
     name: &str,
     harness: Harness,
     servers: &[McpServer<'_>],
@@ -537,7 +540,7 @@ pub(crate) async fn upload_mcp_skills(
         )
         .await;
         for file in &skill_files {
-            let tmp = write_temp("mcp-skill", &file.content).await?;
+            let tmp = write_temp(state, "mcp-skill", &file.content).await?;
             run_os(
                 &sandbox::file_upload_args(name, &tmp.path().to_string_lossy(), &file.dest),
                 &format!("skill upload {}", file.dest),

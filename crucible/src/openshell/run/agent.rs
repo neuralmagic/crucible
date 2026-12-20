@@ -190,6 +190,7 @@ pub(crate) fn stream_pump(
 pub(crate) struct AgentExec<'a, 't> {
     pub(crate) turn: &'a SandboxTurn<'t>,
     pub(crate) session: Option<&'a crate::agent::agent_session::SessionTurn>,
+    pub(crate) state: &'a std::path::Path,
     pub(crate) gw: &'a Gateway,
     pub(crate) name: &'a str,
     pub(crate) basename: &'a str,
@@ -210,6 +211,7 @@ pub(crate) async fn run_agent(
     let AgentExec {
         turn,
         session,
+        state: _,
         gw,
         name,
         basename,
@@ -239,6 +241,7 @@ async fn run_interactive(
     let AgentExec {
         turn,
         session,
+        state,
         gw,
         name,
         basename,
@@ -274,7 +277,7 @@ async fn run_interactive(
         &interactive_argv,
         !interactive.should_keep_open(&interactive.task_name),
     );
-    let script_tmp = write_temp("interactive", &remote_script).await?;
+    let script_tmp = write_temp(state, "interactive", &remote_script).await?;
     run_os(
         &sandbox::file_upload_args(
             name,
@@ -325,6 +328,7 @@ async fn run_interactive(
                             "operator ceded control — resuming agent headlessly",
                         );
                         let handoff_tmp = write_temp(
+                            state,
                             "handoff-prompt",
                             crate::openshell::interactive::HANDOFF_PROMPT,
                         )

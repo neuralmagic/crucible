@@ -541,7 +541,7 @@ mod tests {
                 .unwrap_or_default()
         ));
         std::fs::create_dir_all(dir.join("state")).expect("mkdir workspace");
-        Paths::for_worktree(dir, None)
+        Paths::for_worktree(dir.clone(), dir.join("state"), None)
     }
 
     #[test]

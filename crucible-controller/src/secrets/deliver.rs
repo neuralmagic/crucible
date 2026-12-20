@@ -89,6 +89,7 @@ pub struct Delivery {
     pub env: Vec<(String, String)>,
     /// Absolute container path to Secret key, for every file projection.
     pub files: Vec<(String, String)>,
+    pub private_files: Vec<String>,
     /// Plain environment, no Secret behind it: a provider's endpoint and the wire API it speaks.
     pub plain_env: Vec<(String, String)>,
     /// The env projections the registry marked agent-visible: the agent runs the tool itself, or
@@ -156,6 +157,7 @@ impl Delivery {
         self.data.extend(other.data);
         self.env.extend(other.env);
         self.files.extend(other.files);
+        self.private_files.extend(other.private_files);
         self.plain_env.extend(other.plain_env);
         self.agent_visible.extend(other.agent_visible);
         self.jira_env.extend(other.jira_env);
@@ -209,6 +211,9 @@ pub fn assemble(
                 }
                 seen_paths.insert(projection.to_string(), name.clone());
                 delivery.files.push((projection.to_string(), name.clone()));
+                if row.visibility == Visibility::BrokerOnly {
+                    delivery.private_files.push(projection.to_string());
+                }
             }
         }
         let minted = matches!(
@@ -261,7 +266,11 @@ impl Delivery {
                         crucible_contract::git::PLACEHOLDER_TOKEN.to_string(),
                     ));
                 }
-                ProjectionKind::File => self.files.retain(|(path, _)| path != &binding.projection),
+                ProjectionKind::File => {
+                    self.files.retain(|(path, _)| path != &binding.projection);
+                    self.private_files
+                        .retain(|path| path != &binding.projection);
+                }
                 ProjectionKind::Call => {}
             }
             self.git_token = Some(GitToken {
@@ -529,6 +538,16 @@ pub fn stamp(pod: &mut core::Pod, secret: &str, delivery: &Delivery) {
                 .push(core::EnvVar {
                     name: AGENT_VISIBLE_ENV.to_string(),
                     value: Some(delivery.agent_visible.join(",")),
+                    value_from: None,
+                });
+        }
+        if !delivery.private_files.is_empty() {
+            container
+                .env
+                .get_or_insert_with(Default::default)
+                .push(core::EnvVar {
+                    name: crucible_contract::ENV_PRIVATE_PATHS.to_string(),
+                    value: Some(delivery.private_files.join(":")),
                     value_from: None,
                 });
         }

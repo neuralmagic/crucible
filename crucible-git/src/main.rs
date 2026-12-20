@@ -161,6 +161,17 @@ async fn serve(args: ServeArgs) -> Result<()> {
     });
     let sandbox_layer = axum::middleware::from_fn_with_state(sandbox, authenticate);
     let allow = Arc::new(allow::Allow::new(args.bounds_file));
+    let latch_allow = allow.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            if latch_allow.latch().await {
+                tracing::info!("latched run output bounds");
+                break;
+            }
+        }
+    });
     let relay = Arc::new(relay::Relay {
         gh: gh.clone(),
         allow: allow.clone(),

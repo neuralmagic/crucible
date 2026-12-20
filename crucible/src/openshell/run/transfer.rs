@@ -77,6 +77,20 @@ async fn publish_workspace(
     sandbox: &std::path::Path,
 ) -> Result<()> {
     let parent = workspace.parent().context("workspace has no parent")?;
+    let backup = parent.join(format!(
+        ".crucible-replaced-{}",
+        uuid::Uuid::now_v7().simple()
+    ));
+    publish_workspace_at(staged, workspace, &backup, sandbox).await
+}
+
+async fn publish_workspace_at(
+    staged: &std::path::Path,
+    workspace: &std::path::Path,
+    backup: &std::path::Path,
+    sandbox: &std::path::Path,
+) -> Result<()> {
+    let parent = workspace.parent().context("workspace has no parent")?;
     let quarantine = tempfile::Builder::new()
         .prefix(".crucible-returned-git-")
         .tempdir_in(parent)
@@ -104,15 +118,20 @@ async fn publish_workspace(
         tracing::warn!(dropped = %item, "returned repository data not adopted");
         eprintln!("[crucible] not adopted from the sandbox: {item}");
     }
-    let backup = parent.join(format!(
-        ".crucible-replaced-{}",
-        uuid::Uuid::now_v7().simple()
-    ));
-    fs::rename(workspace, &backup)
-        .await
-        .context("moving the previous workspace aside")?;
+    if let Err(e) = fs::rename(workspace, backup).await {
+        let rollback = tokio::task::spawn_blocking(move || adoption.undo())
+            .await
+            .context("returning the engine's repositories")
+            .and_then(|undone| undone);
+        return Err(e).context(match rollback {
+            Ok(()) => {
+                "moving the previous workspace aside (engine repositories restored)".to_string()
+            }
+            Err(r) => format!("moving the previous workspace aside; rollback also failed: {r:#}"),
+        });
+    }
     if let Err(e) = fs::rename(staged, workspace).await {
-        let rollback = match fs::rename(&backup, workspace).await {
+        let rollback = match fs::rename(backup, workspace).await {
             Ok(()) => tokio::task::spawn_blocking(move || adoption.undo())
                 .await
                 .context("returning the engine's repositories")
@@ -124,7 +143,7 @@ async fn publish_workspace(
             Err(r) => format!("publishing retrieved workspace; rollback also failed: {r:#}"),
         });
     }
-    if let Err(e) = fs::remove_dir_all(&backup).await {
+    if let Err(e) = fs::remove_dir_all(backup).await {
         tracing::warn!(path = %backup.display(), error = %e, "retrieved workspace published; old workspace cleanup deferred");
     }
     Ok(())
@@ -133,14 +152,21 @@ async fn publish_workspace(
 /// Write `content` to a `tempfile` guard (unique name, 0600 on unix, unlinked on drop), the
 /// rendered cred / env / prompt / mcp-config staged for upload. `tempfile` is a blocking crate, so
 /// the create+write runs on a blocking thread rather than stalling the runtime.
-pub(crate) async fn write_temp(tag: &str, content: &str) -> Result<tempfile::NamedTempFile> {
+pub(crate) async fn write_temp(
+    dir: &std::path::Path,
+    tag: &str,
+    content: &str,
+) -> Result<tempfile::NamedTempFile> {
+    let dir = dir.to_path_buf();
     let tag = tag.to_owned();
     let content = content.to_owned();
     tokio::task::spawn_blocking(move || -> Result<tempfile::NamedTempFile> {
         use std::io::Write;
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating temp dir {}", dir.display()))?;
         let mut f = tempfile::Builder::new()
             .prefix(&format!("crucible-{tag}-"))
-            .tempfile()
+            .tempfile_in(&dir)
             .with_context(|| format!("creating {tag} temp file"))?;
         f.write_all(content.as_bytes())
             .with_context(|| format!("writing {tag} temp file"))?;
@@ -193,5 +219,82 @@ mod tests {
             b"complete edit"
         );
         assert!(!staged.exists());
+    }
+
+    #[tokio::test]
+    async fn publish_workspace_restores_engine_repositories_if_backup_rename_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("candidate");
+        let staged = root.path().join("staged");
+        let backup = root.path().join("occupied-backup");
+        fs::create_dir_all(&workspace).await.unwrap();
+        fs::create_dir_all(&backup).await.unwrap();
+        fs::write(backup.join("blocker"), b"x").await.unwrap();
+        let init = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        fs::write(workspace.join("a.txt"), b"v1\n").await.unwrap();
+        for args in [
+            &["add", "-A"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let cp = std::process::Command::new("cp")
+            .arg("-R")
+            .arg(&workspace)
+            .arg(&staged)
+            .status()
+            .unwrap();
+        assert!(cp.success());
+        let branch = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&staged)
+            .args(["checkout", "-q", "-b", "agent-branch"])
+            .status()
+            .unwrap();
+        assert!(branch.success());
+
+        let result = publish_workspace_at(
+            &staged,
+            &workspace,
+            &backup,
+            std::path::Path::new("/sandbox/ws"),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(workspace.join(".git").is_dir());
+        assert!(!staged.join(".git").exists());
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["symbolic-ref", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&head.stdout).trim(),
+            "refs/heads/main"
+        );
     }
 }

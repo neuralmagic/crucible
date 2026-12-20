@@ -14,6 +14,7 @@ pub struct Paths {
     pub steer: PathBuf,
     /// Cross-process state dir (gitignored): the session log + control file live here.
     pub state: PathBuf,
+    pub engine_state: PathBuf,
     /// Append-only NDJSON event log the headless loop emits for external tailers.
     pub session_log: PathBuf,
     /// Cross-process stop signal written by the `stop` tool.
@@ -49,17 +50,19 @@ impl Paths {
             admissions: state.join("admissions.jsonl"),
             escalation,
             provisioning,
+            engine_state: state.clone(),
             state,
         }
     }
 
     /// Paths for an isolated task worktree: everything (state, steer, markers) lives inside
     /// the clone so a task cannot touch the parent run's state.
-    pub fn for_worktree(worktree: PathBuf, skills: Option<PathBuf>) -> Self {
+    pub fn for_worktree(worktree: PathBuf, engine_state: PathBuf, skills: Option<PathBuf>) -> Self {
         Self {
             skills,
             steer: worktree.join("STEER.md"),
             state: worktree.join("state"),
+            engine_state,
             session_log: worktree.join("state/session.jsonl"),
             control: worktree.join("state/control.json"),
             // An isolated task worktree takes no external input; the path exists only so

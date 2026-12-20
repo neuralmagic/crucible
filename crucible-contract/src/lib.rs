@@ -12,6 +12,7 @@ pub mod buildit;
 pub mod calls;
 pub mod cluster_link;
 pub mod command;
+pub mod confined;
 pub mod console;
 pub mod decision;
 pub mod decision_request;
@@ -58,9 +59,10 @@ pub use link::{
     ExternalLink, ExternalUrl, LinkError, LinkKind, LinkProvider, MAX_URL_LEN, decode_links,
 };
 pub use markers::{
-    ENV_CONTROLLER_URL, ENV_POD_NAME, ENV_POD_TOKEN, ENV_RUN_DISPLAY_NAME, ENV_RUN_NAME,
-    ENV_UI_BASE_URL, MANAGED_BY_KEY, MANAGED_BY_SELECTOR, MANAGED_BY_VALUE, RUN_SESSION_DELIMITER,
-    RUN_SESSION_ECHO_MARKER, RUN_SESSION_ECHO_MAX, RUN_SESSION_UNDELIVERED, parse_session_echo,
+    ENV_CONTROLLER_URL, ENV_POD_NAME, ENV_POD_TOKEN, ENV_PRIVATE_PATHS, ENV_RUN_DISPLAY_NAME,
+    ENV_RUN_NAME, ENV_UI_BASE_URL, MANAGED_BY_KEY, MANAGED_BY_SELECTOR, MANAGED_BY_VALUE,
+    RUN_SESSION_DELIMITER, RUN_SESSION_ECHO_MARKER, RUN_SESSION_ECHO_MAX, RUN_SESSION_UNDELIVERED,
+    parse_session_echo,
 };
 pub use outputs::{
     BoundSource, BoundViolation, ENV_OUTPUT_PARAMS, ENV_OUTPUTS, ENV_SESSION_LOG,

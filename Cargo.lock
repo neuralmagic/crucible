@@ -2183,6 +2183,7 @@ name = "crucible-vcs"
 version = "0.10.0"
 dependencies = [
  "anyhow",
+ "crucible-contract",
  "duct",
  "git2",
  "tempfile",

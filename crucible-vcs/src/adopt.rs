@@ -53,6 +53,8 @@ pub enum Corrupt {
     Object { id: git2::Oid, written: git2::Oid },
     #[error("returned shallow file for {0} is not a list of ids")]
     Shallow(PathBuf),
+    #[error("returned config for {} is malformed: {reason}", .repo.display())]
+    Config { repo: PathBuf, reason: String },
 }
 
 /// The four places one adoption touches: `staged`, the tree as the sandbox returned it and
@@ -76,6 +78,7 @@ struct Moved {
     previous: Option<PathBuf>,
     engine: PathBuf,
     saved: Option<PathBuf>,
+    prune_to: Option<PathBuf>,
 }
 
 const METADATA: [&str; 7] = [
@@ -122,11 +125,31 @@ fn undo(moved: Vec<Moved>) -> Result<()> {
                 remove(previous)?;
                 rename(&item.engine, previous)?;
             }
-            None if item.saved.is_none() => remove(&item.engine)?,
+            None if item.saved.is_none() => {
+                remove(&item.engine)?;
+                if let Some(limit) = &item.prune_to {
+                    prune_empty_parents(item.engine.parent(), limit);
+                }
+            }
             None => {}
         }
     }
     Ok(())
+}
+
+fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
+    while let Some(current) = dir {
+        if !current.starts_with(stop_at) {
+            break;
+        }
+        if std::fs::remove_dir(current).is_err() {
+            break;
+        }
+        if current == stop_at {
+            break;
+        }
+        dir = current.parent();
+    }
 }
 
 fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<Vec<Dropped>> {
@@ -136,12 +159,14 @@ fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<
     let mut dropped = Vec::new();
     let mut handled_links = BTreeSet::new();
     let gitdirs = link_targets(trees, &links);
+    let submodule_links: BTreeSet<PathBuf> = gitdirs.values().cloned().collect();
     let mut held_count = 0;
-    for (n, rel) in dirs.iter().enumerate() {
+    for (n, found) in dirs.iter().enumerate() {
+        let rel = found.with_file_name(".git");
         let held = quarantine.join(format!("repo-{n}"));
-        rename(&trees.staged.join(rel), &held)?;
-        let engine = trees.staged.join(rel);
-        let previous = trees.previous.join(rel);
+        rename(&trees.staged.join(found), &held)?;
+        let engine = trees.staged.join(&rel);
+        let previous = trees.previous.join(&rel);
         if is_dir(&previous) {
             let saved = quarantine.join(format!("saved-{n}"));
             std::fs::create_dir_all(&saved).context("saving the engine's repository metadata")?;
@@ -153,6 +178,7 @@ fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<
                 previous: Some(previous),
                 engine: engine.clone(),
                 saved: Some(saved),
+                prune_to: None,
             });
         } else {
             let workdir = engine.parent().unwrap_or(trees.staged);
@@ -160,26 +186,28 @@ fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<
                 .with_context(|| format!("creating a repository for {}", rel.display()))?;
         }
         let repo = Repo {
-            rel,
+            rel: &rel,
             src: &held,
             dst: &engine,
             trees,
             worktree: None,
+            submodule_links: &submodule_links,
         };
         dropped.extend(repo.import(&mut handled_links)?);
         let mut modules = Modules {
             trees,
             gitdirs: &gitdirs,
+            submodule_links: &submodule_links,
             quarantine,
             saved: &mut held_count,
             handled_links: &mut handled_links,
             moved: &mut *moved,
             dropped: &mut dropped,
         };
-        modules.take(rel, &held)?;
+        modules.take(&rel, &held)?;
     }
     let root = Path::new(".git");
-    if !dirs.iter().any(|d| d == root) && !links.iter().any(|l| l == root) {
+    if !dirs.iter().any(|d| d.with_file_name(".git") == root) && !links.iter().any(|l| l == root) {
         links.push(root.to_path_buf());
     }
     for rel in links {
@@ -189,14 +217,17 @@ fn take(trees: &Trees<'_>, quarantine: &Path, moved: &mut Vec<Moved>) -> Result<
         let path = trees.staged.join(&rel);
         let present = path.symlink_metadata().is_ok();
         remove(&path)?;
-        let previous = trees.previous.join(&rel);
-        if is_dir(&previous) {
-            rename(&previous, &path)?;
-            moved.push(Moved {
-                previous: Some(previous),
-                engine: path,
-                saved: None,
-            });
+        if rel.file_name().is_some_and(|n| n == ".git") {
+            let previous = trees.previous.join(&rel);
+            if is_dir(&previous) {
+                rename(&previous, &path)?;
+                moved.push(Moved {
+                    previous: Some(previous),
+                    engine: path,
+                    saved: None,
+                    prune_to: None,
+                });
+            }
         }
         if present {
             dropped.push(Dropped::Link(rel));
@@ -232,6 +263,7 @@ struct Repo<'a> {
     dst: &'a Path,
     trees: &'a Trees<'a>,
     worktree: Option<Option<String>>,
+    submodule_links: &'a BTreeSet<PathBuf>,
 }
 
 /// The submodule repositories under a repository's `modules/`, each adopted like the repository
@@ -239,6 +271,7 @@ struct Repo<'a> {
 struct Modules<'a, 'b> {
     trees: &'a Trees<'a>,
     gitdirs: &'a BTreeMap<PathBuf, PathBuf>,
+    submodule_links: &'a BTreeSet<PathBuf>,
     quarantine: &'a Path,
     saved: &'b mut usize,
     handled_links: &'b mut BTreeSet<PathBuf>,
@@ -248,11 +281,16 @@ struct Modules<'a, 'b> {
 
 impl Modules<'_, '_> {
     fn take(&mut self, parent: &Path, src: &Path) -> Result<()> {
+        let src_modules = src.join("modules");
+        let dst_modules = self.trees.staged.join(parent).join("modules");
+        if !is_dir(&src_modules) {
+            return Ok(());
+        }
         let mut found = Vec::new();
-        gitdirs_under(&src.join("modules"), Path::new(""), &mut found)?;
+        gitdirs_under(&src_modules, &dst_modules, Path::new(""), &mut found)?;
         for name in found {
             let rel = parent.join("modules").join(&name);
-            let module_src = src.join("modules").join(&name);
+            let module_src = src_modules.join(&name);
             let dst = self.trees.staged.join(&rel);
             if is_dir(&dst) {
                 let saved = self.quarantine.join(format!("module-{}", self.saved));
@@ -266,6 +304,7 @@ impl Modules<'_, '_> {
                     previous: None,
                     engine: dst.clone(),
                     saved: Some(saved),
+                    prune_to: None,
                 });
             } else {
                 git2::Repository::init_bare(&dst)
@@ -274,25 +313,30 @@ impl Modules<'_, '_> {
                     previous: None,
                     engine: dst.clone(),
                     saved: None,
+                    prune_to: Some(dst_modules.clone()),
                 });
             }
-            let link = self.gitdirs.get(&rel);
-            let worktree = link.and_then(|link| {
-                let tree = link.parent()?;
-                self.handled_links.insert(link.clone());
-                std::fs::write(
-                    self.trees.staged.join(link),
-                    format!("gitdir: {}\n", relative(tree, &rel).display()),
-                )
-                .ok()?;
-                Some(relative(&rel, tree).to_string_lossy().into_owned())
-            });
+            let worktree = match self.gitdirs.get(&rel) {
+                Some(link) => match (link.parent(), confined_file(self.trees.staged, link)) {
+                    (Some(tree), Some(staged_link)) => {
+                        replace_file(
+                            &staged_link,
+                            &format!("gitdir: {}\n", relative(tree, &rel).display()),
+                        )?;
+                        self.handled_links.insert(link.clone());
+                        Some(relative(&rel, tree).to_string_lossy().into_owned())
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
             let repo = Repo {
                 rel: &rel,
                 src: &module_src,
                 dst: &dst,
                 trees: self.trees,
                 worktree: Some(worktree),
+                submodule_links: self.submodule_links,
             };
             self.dropped.extend(repo.import(self.handled_links)?);
             self.take(&rel, &module_src)?;
@@ -304,17 +348,18 @@ impl Modules<'_, '_> {
 impl Repo<'_> {
     fn import(&self, handled_links: &mut BTreeSet<PathBuf>) -> Result<Vec<Dropped>> {
         let mut dropped = Vec::new();
+        self.hooks(&mut dropped)?;
+        sanitize_repo(self.src)?;
         let dst = git2::Repository::open_bare(self.dst)
             .with_context(|| format!("opening the engine repository {}", self.dst.display()))?;
         self.objects(&dst, &mut dropped)?;
         self.shallow()?;
         self.config(&mut dropped)?;
-        self.hooks(&mut dropped)?;
         let refs = self.refs(&dst, &mut dropped)?;
         self.head(&dst)?;
         write_index(&dst, &self.dst.join("index"), "HEAD")?;
         self.worktrees(&dst, &refs, handled_links, &mut dropped)?;
-        if self.src.join("config.worktree").exists() {
+        if self.src.join("config.worktree").symlink_metadata().is_ok() {
             dropped.push(Dropped::WorktreeConfig {
                 repo: self.rel.to_path_buf(),
             });
@@ -334,8 +379,12 @@ impl Repo<'_> {
             if have.contains(&name) {
                 continue;
             }
+            let pack_path = src_packs.join(&name);
+            if !is_file(&pack_path) {
+                continue;
+            }
             let before = names(&dst_packs)?;
-            let bytes = std::fs::read(src_packs.join(&name))
+            let bytes = std::fs::read(&pack_path)
                 .with_context(|| format!("reading returned pack {name}"))?;
             let mut writer = odb.packwriter().context("opening a pack writer")?;
             writer
@@ -344,7 +393,7 @@ impl Repo<'_> {
             writer
                 .commit()
                 .with_context(|| format!("indexing returned pack {name}"))?;
-            if src_packs.join(format!("{stem}.promisor")).exists() {
+            if is_file(&src_packs.join(format!("{stem}.promisor"))) {
                 for made in names(&dst_packs)?.difference(&before) {
                     if let Some(made) = made.strip_suffix(".pack") {
                         std::fs::write(dst_packs.join(format!("{made}.promisor")), b"")
@@ -357,7 +406,10 @@ impl Repo<'_> {
         let source = git2::Odb::new().context("opening the returned loose objects")?;
         let staging = tempfile::tempdir_in(self.src).context("staging returned loose objects")?;
         for name in names(&loose)? {
-            if name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if name.len() == 2
+                && name.bytes().all(|b| b.is_ascii_hexdigit())
+                && is_dir(&loose.join(&name))
+            {
                 rename(&loose.join(&name), &staging.path().join(&name))?;
             }
         }
@@ -394,31 +446,37 @@ impl Repo<'_> {
     }
 
     fn shallow(&self) -> Result<()> {
+        let src = self.src.join("shallow");
         let dst = self.dst.join("shallow");
-        match std::fs::read_to_string(self.src.join("shallow")) {
-            Ok(text) => {
-                let ids: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
-                if ids
-                    .iter()
-                    .any(|id| id.len() != 40 || git2::Oid::from_str(id).is_err())
-                {
-                    return Err(Corrupt::Shallow(self.rel.to_path_buf()).into());
-                }
-                let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
-                std::fs::write(&dst, text).context("writing the adopted shallow file")
-            }
-            Err(_) => remove(&dst),
+        match src.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return remove(&dst),
+            Ok(meta) if meta.is_file() => {}
+            _ => return Err(Corrupt::Shallow(self.rel.to_path_buf()).into()),
         }
+        let text =
+            std::fs::read_to_string(&src).map_err(|_| Corrupt::Shallow(self.rel.to_path_buf()))?;
+        let ids: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+        if ids
+            .iter()
+            .any(|id| id.len() != 40 || git2::Oid::from_str(id).is_err())
+        {
+            return Err(Corrupt::Shallow(self.rel.to_path_buf()).into());
+        }
+        let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        std::fs::write(&dst, text).context("writing the adopted shallow file")
     }
 
     fn config(&self, dropped: &mut Vec<Dropped>) -> Result<()> {
-        let src = entries(&self.src.join("config"))?;
+        let src = src_entries(self.rel, &self.src.join("config"))?;
         let dst_path = self.dst.join("config");
         let dst = entries(&dst_path)?;
         let mut config = git2::Config::open(&dst_path).context("opening the engine config")?;
         let names: BTreeSet<&String> = src.keys().chain(dst.keys()).collect();
         for name in names {
-            if self.worktree.is_some() && name.eq_ignore_ascii_case("core.worktree") {
+            if self.worktree.is_some()
+                && (name.eq_ignore_ascii_case("core.worktree")
+                    || name.eq_ignore_ascii_case("core.bare"))
+            {
                 continue;
             }
             let want = src.get(name);
@@ -448,10 +506,18 @@ impl Repo<'_> {
         }
         if let Some(worktree) = &self.worktree {
             match worktree {
-                Some(path) => config
-                    .set_str("core.worktree", path)
-                    .context("pointing a submodule at its working tree")?,
+                Some(path) => {
+                    config
+                        .set_bool("core.bare", false)
+                        .context("clearing core.bare for a linked submodule")?;
+                    config
+                        .set_str("core.worktree", path)
+                        .context("pointing a submodule at its working tree")?;
+                }
                 None => {
+                    config
+                        .set_bool("core.bare", true)
+                        .context("marking an unlinked submodule bare")?;
                     if dst.contains_key("core.worktree") {
                         config
                             .remove_multivar("core.worktree", ".*")
@@ -464,11 +530,23 @@ impl Repo<'_> {
     }
 
     fn hooks(&self, dropped: &mut Vec<Dropped>) -> Result<()> {
-        for name in names(&self.src.join("hooks"))? {
+        let src_hooks = self.src.join("hooks");
+        if !is_dir(&src_hooks) {
+            return Ok(());
+        }
+        for name in names(&src_hooks)? {
             if name.ends_with(".sample") {
                 continue;
             }
-            let theirs = std::fs::read(self.src.join("hooks").join(&name)).ok();
+            let src_path = src_hooks.join(&name);
+            if !is_file(&src_path) {
+                dropped.push(Dropped::Hook {
+                    repo: self.rel.to_path_buf(),
+                    name,
+                });
+                continue;
+            }
+            let theirs = std::fs::read(&src_path).ok();
             let ours = std::fs::read(self.dst.join("hooks").join(&name)).ok();
             if theirs != ours {
                 dropped.push(Dropped::Hook {
@@ -481,6 +559,11 @@ impl Repo<'_> {
     }
 
     fn refs(&self, dst: &git2::Repository, dropped: &mut Vec<Dropped>) -> Result<BTreeSet<String>> {
+        std::fs::write(
+            self.src.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        )
+        .context("resetting quarantined config before reading refs")?;
         let src = git2::Repository::open_bare(self.src)
             .with_context(|| format!("reading the returned repository {}", self.rel.display()))?;
         let mut direct = BTreeMap::new();
@@ -501,24 +584,42 @@ impl Repo<'_> {
         }
         let odb = dst.odb().context("opening the engine object store")?;
         let mut kept = BTreeSet::new();
-        for (name, id) in &direct {
-            if odb.exists(*id) {
-                dst.reference(name, *id, true, "adopt")
-                    .with_context(|| format!("setting {name}"))?;
+        let mut kept_direct = Vec::new();
+        for (name, id) in direct {
+            if odb.exists(id) {
                 kept.insert(name.clone());
+                kept_direct.push((name, id));
             } else {
                 dropped.push(Dropped::Ref {
                     repo: self.rel.to_path_buf(),
-                    name: name.clone(),
+                    name,
                 });
             }
         }
-        for (name, target) in &symbolic {
-            if kept.contains(target) {
-                dst.reference_symbolic(name, target, true, "adopt")
-                    .with_context(|| format!("setting {name}"))?;
-                kept.insert(name.clone());
+        let mut kept_symbolic = Vec::new();
+        let mut pending = symbolic;
+        loop {
+            let mut progressed = false;
+            let mut rest = BTreeMap::new();
+            for (name, target) in pending {
+                if kept.contains(&target) {
+                    kept.insert(name.clone());
+                    kept_symbolic.push((name, target));
+                    progressed = true;
+                } else {
+                    rest.insert(name, target);
+                }
             }
+            pending = rest;
+            if !progressed {
+                break;
+            }
+        }
+        for name in pending.into_keys() {
+            dropped.push(Dropped::Ref {
+                repo: self.rel.to_path_buf(),
+                name,
+            });
         }
         let stale: Vec<String> = dst
             .references()
@@ -532,6 +633,14 @@ impl Repo<'_> {
                     .delete()
                     .with_context(|| format!("deleting {name}"))?;
             }
+        }
+        for (name, id) in kept_direct {
+            dst.reference(&name, id, true, "adopt")
+                .with_context(|| format!("setting {name}"))?;
+        }
+        for (name, target) in kept_symbolic {
+            dst.reference_symbolic(&name, &target, true, "adopt")
+                .with_context(|| format!("setting {name}"))?;
         }
         Ok(kept)
     }
@@ -560,11 +669,12 @@ impl Repo<'_> {
                     Path::new(g.trim())
                         .strip_prefix(self.trees.sandbox)
                         .ok()
-                        .map(Path::to_path_buf)
+                        .and_then(normalize)
                 })
                 .filter(|rel| {
                     rel.file_name().is_some_and(|f| f == ".git")
-                        && is_file(&self.trees.staged.join(rel))
+                        && !self.submodule_links.contains(rel)
+                        && confined_file(self.trees.staged, rel).is_some()
                 });
             let head = std::fs::read_to_string(meta.join("HEAD")).unwrap_or_default();
             let head = head.trim();
@@ -573,6 +683,13 @@ impl Repo<'_> {
                 None => git2::Oid::from_str(head).is_ok_and(|id| dst.find_commit(id).is_ok()),
             };
             let (Some(link), true) = (mapped, head_ok) else {
+                dropped.push(Dropped::Worktree {
+                    repo: self.rel.to_path_buf(),
+                    name,
+                });
+                continue;
+            };
+            let Some(staged_link) = confined_file(self.trees.staged, &link) else {
                 dropped.push(Dropped::Worktree {
                     repo: self.rel.to_path_buf(),
                     name,
@@ -588,9 +705,9 @@ impl Repo<'_> {
                 format!("{}\n", self.trees.published.join(&link).display()),
             )?;
             write_index(dst, &out.join("index"), head)?;
-            std::fs::write(
-                self.trees.staged.join(&link),
-                format!(
+            replace_file(
+                &staged_link,
+                &format!(
                     "gitdir: {}\n",
                     published_gitdir.join("worktrees").join(&name).display()
                 ),
@@ -659,14 +776,255 @@ fn entries(path: &Path) -> Result<Entries> {
     Ok(out)
 }
 
+fn src_entries(repo: &Path, path: &Path) -> Result<Entries> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Entries::new()),
+        Ok(meta) if meta.is_file() => {}
+        _ => {
+            return Err(Corrupt::Config {
+                repo: repo.to_path_buf(),
+                reason: "not a regular file".to_owned(),
+            }
+            .into());
+        }
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading returned config {}", path.display()))?;
+    parse_config(&text).map_err(|reason| {
+        Corrupt::Config {
+            repo: repo.to_path_buf(),
+            reason,
+        }
+        .into()
+    })
+}
+
+fn parse_config(raw: &str) -> std::result::Result<Entries, String> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut out = Entries::new();
+    let mut section: Option<(String, Option<String>)> = None;
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            section = Some(parse_section_header(rest)?);
+            continue;
+        }
+        let Some((sec, sub)) = &section else {
+            return Err("key outside any section".to_owned());
+        };
+        let (key, value) = parse_config_entry(trimmed, &mut lines)?;
+        let full = match sub {
+            Some(sub) => format!("{sec}.{sub}.{key}"),
+            None => format!("{sec}.{key}"),
+        };
+        out.entry(full).or_default().push(value);
+    }
+    Ok(out)
+}
+
+fn parse_section_header(rest: &str) -> std::result::Result<(String, Option<String>), String> {
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    if i == 0 {
+        return Err("empty section name".to_owned());
+    }
+    let sec = rest[..i].to_ascii_lowercase();
+    let after = &rest[i..];
+    if let Some(tail) = after.strip_prefix(']') {
+        check_header_tail(tail)?;
+        return Ok((sec, None));
+    }
+    if let Some(sub_rest) = after.strip_prefix('.') {
+        let Some((sub, tail)) = sub_rest.split_once(']') else {
+            return Err("unterminated section header".to_owned());
+        };
+        check_header_tail(tail)?;
+        return Ok((sec, Some(sub.to_ascii_lowercase())));
+    }
+    let after_ws = after.trim_start_matches([' ', '\t']);
+    let Some(quoted) = after_ws.strip_prefix('"') else {
+        return Err("malformed section header".to_owned());
+    };
+    let mut sub = String::new();
+    let mut chars = quoted.chars();
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(escaped) => sub.push(escaped),
+                None => return Err("unterminated escape in subsection".to_owned()),
+            },
+            '"' => {
+                closed = true;
+                break;
+            }
+            _ => sub.push(c),
+        }
+    }
+    if !closed {
+        return Err("unterminated quoted subsection".to_owned());
+    }
+    let after_quote = chars.as_str().trim_start_matches([' ', '\t']);
+    let Some(tail) = after_quote.strip_prefix(']') else {
+        return Err("unterminated section header".to_owned());
+    };
+    check_header_tail(tail)?;
+    Ok((sec, Some(sub)))
+}
+
+fn check_header_tail(tail: &str) -> std::result::Result<(), String> {
+    let tail = tail.trim_start_matches([' ', '\t']);
+    if tail.is_empty() || tail.starts_with('#') || tail.starts_with(';') {
+        Ok(())
+    } else {
+        Err("unexpected trailing characters after section header".to_owned())
+    }
+}
+
+fn parse_config_entry<'a>(
+    first: &'a str,
+    lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
+) -> std::result::Result<(String, String), String> {
+    let bytes = first.as_bytes();
+    let mut i = 0;
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return Err("invalid config key".to_owned());
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    let key = first[..i].to_ascii_lowercase();
+    let rest = first[i..].trim_start_matches([' ', '\t']);
+    if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+        return Ok((key, "true".to_owned()));
+    }
+    let Some(after_eq) = rest.strip_prefix('=') else {
+        return Err(format!("expected '=' after key {key}"));
+    };
+    let mut value = String::new();
+    let mut space = String::new();
+    let mut in_quotes = false;
+    let mut segment = after_eq.trim_start_matches([' ', '\t']);
+    loop {
+        let mut chars = segment.chars();
+        let mut continued = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    None => {
+                        continued = true;
+                        break;
+                    }
+                    Some('\\') => {
+                        value.push_str(&space);
+                        space.clear();
+                        value.push('\\');
+                    }
+                    Some('"') => {
+                        value.push_str(&space);
+                        space.clear();
+                        value.push('"');
+                    }
+                    Some('n') => {
+                        value.push_str(&space);
+                        space.clear();
+                        value.push('\n');
+                    }
+                    Some('t') => {
+                        value.push_str(&space);
+                        space.clear();
+                        value.push('\t');
+                    }
+                    Some('b') => {
+                        value.push_str(&space);
+                        space.clear();
+                        value.push('\x08');
+                    }
+                    Some(other) => return Err(format!("invalid escape \\{other} in value")),
+                },
+                '"' => {
+                    value.push_str(&space);
+                    space.clear();
+                    in_quotes = !in_quotes;
+                }
+                '#' | ';' if !in_quotes => break,
+                ' ' | '\t' if !in_quotes => {
+                    if !value.is_empty() || !space.is_empty() {
+                        space.push(c);
+                    }
+                }
+                _ => {
+                    value.push_str(&space);
+                    space.clear();
+                    value.push(c);
+                }
+            }
+        }
+        if continued {
+            let Some(next_line) = lines.next() else {
+                return Err("unterminated line continuation in value".to_owned());
+            };
+            segment = next_line;
+        } else {
+            break;
+        }
+    }
+    if in_quotes {
+        return Err(format!("unterminated quoted value for {key}"));
+    }
+    Ok((key, value))
+}
+
+fn sanitize_repo(src: &Path) -> Result<()> {
+    remove(&src.join("commondir"))?;
+    remove(&src.join("objects/info/alternates"))?;
+    sanitize_dir(src, true)
+}
+
+fn sanitize_dir(dir: &Path, top: bool) -> Result<()> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in read {
+        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        if top && entry.file_name() == "modules" {
+            continue;
+        }
+        let path = entry.path();
+        let kind = entry.file_type().context("inspecting a returned entry")?;
+        if kind.is_dir() {
+            sanitize_dir(&path, false)?;
+        } else if !kind.is_file() {
+            remove(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_git_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
+}
+
 fn find(root: &Path, rel: &Path, dirs: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) -> Result<()> {
     let dir = root.join(rel);
+    let mut entries = Vec::new();
     for entry in std::fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))? {
-        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
-        let child = rel.join(entry.file_name());
+        entries.push(entry.with_context(|| format!("listing {}", dir.display()))?);
+    }
+    let has_exact_git = entries.iter().any(|e| e.file_name() == ".git");
+    for entry in entries {
+        let name = entry.file_name();
+        let child = rel.join(&name);
         let kind = entry.file_type().context("inspecting a returned entry")?;
-        if entry.file_name() == ".git" {
-            if kind.is_dir() {
+        if is_git_name(&name) {
+            if kind.is_dir() && (name == ".git" || !has_exact_git) {
                 dirs.push(child);
             } else {
                 links.push(child);
@@ -698,7 +1056,16 @@ fn is_file(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
-fn gitdirs_under(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn confined_file(root: &Path, rel: &Path) -> Option<PathBuf> {
+    crucible_contract::confined::existing_file(root, rel).ok()
+}
+
+fn replace_file(path: &Path, content: &str) -> Result<()> {
+    remove(path)?;
+    std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
+}
+
+fn gitdirs_under(root: &Path, dst_root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let dir = root.join(rel);
     for entry in std::fs::read_dir(&dir).into_iter().flatten() {
         let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
@@ -714,7 +1081,10 @@ fn gitdirs_under(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
         if is_file(&path.join("HEAD")) && is_dir(&path.join("objects")) {
             out.push(child);
         } else {
-            gitdirs_under(root, &child, out)?;
+            let dst_path = dst_root.join(&child);
+            if !(is_file(&dst_path.join("HEAD")) && is_dir(&dst_path.join("objects"))) {
+                gitdirs_under(root, dst_root, &child, out)?;
+            }
         }
     }
     Ok(())
@@ -723,10 +1093,16 @@ fn gitdirs_under(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
 fn link_targets(trees: &Trees<'_>, links: &[PathBuf]) -> BTreeMap<PathBuf, PathBuf> {
     let mut out = BTreeMap::new();
     for link in links {
+        if link.file_name().is_none_or(|n| n != ".git") {
+            continue;
+        }
         let Some(tree) = link.parent() else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(trees.staged.join(link)) else {
+        let Some(path) = confined_file(trees.staged, link) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
         let Some(target) = text.trim().strip_prefix("gitdir: ") else {
@@ -738,7 +1114,11 @@ fn link_targets(trees: &Trees<'_>, links: &[PathBuf]) -> BTreeMap<PathBuf, PathB
             Err(_) if target.is_relative() => normalize(&tree.join(target)),
             Err(_) => None,
         };
-        if let Some(rel) = rel {
+        if let Some(rel) = rel
+            && rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::Normal(s) if s == "modules"))
+        {
             out.insert(rel, link.clone());
         }
     }
@@ -825,9 +1205,7 @@ fn allowed(name: &str) -> bool {
         ("user" | "author" | "committer", false) => matches!(key, "name" | "email"),
         ("core", false) => matches!(
             key,
-            "repositoryformatversion"
-                | "filemode"
-                | "bare"
+            "filemode"
                 | "logallrefupdates"
                 | "ignorecase"
                 | "precomposeunicode"
@@ -846,10 +1224,7 @@ fn allowed(name: &str) -> bool {
                 | "trustctime"
                 | "untrackedcache"
         ),
-        ("extensions", false) => matches!(
-            key,
-            "objectformat" | "worktreeconfig" | "partialclone" | "refstorage" | "noop"
-        ),
+        ("extensions", false) => matches!(key, "partialclone" | "noop"),
         ("init", false) => key == "defaultbranch",
         ("pull", false) => matches!(key, "rebase" | "ff"),
         ("push", false) => matches!(key, "default" | "autosetupremote" | "followtags"),
@@ -1394,5 +1769,202 @@ mod tests {
             engine_state(&previous.join("b")),
         );
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_worktree_gitdir_cannot_escape_staged_via_parent_refs_or_symlinks() {
+        let world = World::new();
+        let previous = world.engine_clone("engine");
+        let victim_dir = world.root.join("victim");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let victim = victim_dir.join(".git");
+        std::fs::write(&victim, "untouched\n").unwrap();
+        let head = git(&previous, &["rev-parse", "HEAD"]);
+
+        let (_ws, dropped) = world.turn(&previous, |ws| {
+            std::os::unix::fs::symlink(&victim_dir, ws.join("escape")).unwrap();
+            for (name, target) in [
+                ("dotdot", format!("{}/../victim/.git\n", ws.display())),
+                ("symlink", format!("{}/escape/.git\n", ws.display())),
+            ] {
+                let wt = ws.join(".git/worktrees").join(name);
+                std::fs::create_dir_all(&wt).unwrap();
+                std::fs::write(wt.join("HEAD"), format!("{head}\n")).unwrap();
+                std::fs::write(wt.join("gitdir"), target).unwrap();
+            }
+        });
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
+        assert!(dropped.contains(&Dropped::Worktree {
+            repo: PathBuf::from(".git"),
+            name: "dotdot".to_owned(),
+        }));
+        assert!(dropped.contains(&Dropped::Worktree {
+            repo: PathBuf::from(".git"),
+            name: "symlink".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn a_submodule_link_that_is_a_symlink_or_read_only_never_escapes_or_stays_unrewritten() {
+        let world = World::new();
+        let previous = world.engine_clone("engine");
+        let victim = world.root.join("external-git-file");
+        std::fs::write(&victim, "gitdir: ../.git/modules/sym\n").unwrap();
+
+        let (ws, dropped) = world.turn(&previous, |ws| {
+            add_submodule(&world, ws, "sym");
+            add_submodule(&world, ws, "ro");
+            git(ws, &["commit", "-qm", "subs"]);
+
+            std::fs::remove_file(ws.join("sym/.git")).unwrap();
+            std::os::unix::fs::symlink(&victim, ws.join("sym/.git")).unwrap();
+
+            let ro_link = ws.join("ro/.git");
+            std::fs::write(
+                &ro_link,
+                format!("gitdir: {}/.git/modules/ro\n", ws.display()),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&ro_link).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o444);
+            std::fs::set_permissions(&ro_link, perms).unwrap();
+        });
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "gitdir: ../.git/modules/sym\n"
+        );
+        assert!(ws.join("sym/.git").symlink_metadata().is_err());
+        assert!(dropped.contains(&Dropped::Link(PathBuf::from("sym/.git"))));
+        assert_eq!(
+            std::fs::read_to_string(ws.join("ro/.git")).unwrap(),
+            "gitdir: ../.git/modules/ro\n"
+        );
+    }
+
+    #[test]
+    fn config_includes_symlinks_and_structural_keys_are_never_taken() {
+        let world = World::new();
+        let previous = world.engine_clone("engine");
+        let secret_cfg = world.root.join("host-gitconfig");
+        std::fs::write(
+            &secret_cfg,
+            "[remote \"leaked\"]\n\turl = https://token:secret@example.invalid/r.git\n",
+        )
+        .unwrap();
+        let other = world.root.join("other-host-repo");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+        std::fs::write(other.join("secret.txt"), "host-secret\n").unwrap();
+        git(&other, &["add", "secret.txt"]);
+        git(&other, &["commit", "-qm", "secret"]);
+        let secret_oid = git(&other, &["rev-parse", "HEAD:secret.txt"]);
+
+        let (ws, dropped) = world.turn(&previous, |ws| {
+            let mut cfg = std::fs::read_to_string(ws.join(".git/config")).unwrap();
+            cfg.push_str(&format!("\n[include]\n\tpath = {}\n", secret_cfg.display()));
+            std::fs::write(ws.join(".git/config"), cfg).unwrap();
+            git(ws, &["config", "core.bare", "true"]);
+            git(ws, &["config", "extensions.objectformat", "sha256"]);
+            git(ws, &["config", "core.repositoryformatversion", "99"]);
+
+            let prefix = &secret_oid[..2];
+            let target = ws.join(".git/objects").join(prefix);
+            let _ = std::fs::remove_dir_all(&target);
+            std::os::unix::fs::symlink(other.join(".git/objects").join(prefix), &target).unwrap();
+        });
+
+        assert_eq!(get(&ws, "remote.leaked.url"), None);
+        assert_eq!(get(&ws, "core.bare").as_deref(), Some("false"));
+        git(&ws, &["status", "--short"]);
+        assert!(dropped.contains(&Dropped::Key {
+            repo: PathBuf::from(".git"),
+            name: "include.path".to_owned(),
+        }));
+        assert!(dropped.contains(&Dropped::Key {
+            repo: PathBuf::from(".git"),
+            name: "core.bare".to_owned(),
+        }));
+        let cat = Command::new("git")
+            .arg("-C")
+            .arg(&ws)
+            .args(["cat-file", "-e", &secret_oid])
+            .status()
+            .unwrap();
+        assert!(!cat.success(), "symlinked host object was imported");
+    }
+
+    #[test]
+    fn uppercase_git_directories_are_adopted_and_cannot_run_configured_programs() {
+        let world = World::new();
+        let previous = world.engine_clone("engine");
+        let (ws, dropped) = world.turn(&previous, |ws| {
+            let nested = ws.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            git(&nested, &["init", "-q", "-b", "main"]);
+            git(&nested, &["config", "core.fsmonitor", &world.mark("case")]);
+            std::fs::rename(nested.join(".git"), nested.join(".GIT")).unwrap();
+        });
+        git(&ws.join("nested"), &["status", "--short"]);
+        assert_eq!(world.pwned(), Vec::<String>::new());
+        assert!(dropped.contains(&Dropped::Key {
+            repo: PathBuf::from("nested/.git"),
+            name: "core.fsmonitor".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn branch_directory_file_transitions_and_chained_symbolic_refs_adopt_cleanly() {
+        let world = World::new();
+        let previous = world.engine_clone("engine");
+        git(&previous, &["branch", "topic"]);
+        let (ws, dropped) = world.turn(&previous, |ws| {
+            git(ws, &["branch", "-D", "topic"]);
+            git(ws, &["branch", "topic/sub"]);
+            git(
+                ws,
+                &["symbolic-ref", "refs/heads/a-alias", "refs/heads/b-alias"],
+            );
+            git(
+                ws,
+                &["symbolic-ref", "refs/heads/b-alias", "refs/heads/topic/sub"],
+            );
+            git(
+                ws,
+                &["symbolic-ref", "refs/heads/dangling", "refs/heads/missing"],
+            );
+        });
+        assert_eq!(
+            git(&ws, &["rev-parse", "--verify", "refs/heads/topic/sub"]),
+            git(&ws, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".git/refs/heads/a-alias")).unwrap(),
+            "ref: refs/heads/b-alias\n"
+        );
+        assert_eq!(
+            git(&ws, &["symbolic-ref", "refs/heads/a-alias"]),
+            "refs/heads/topic/sub"
+        );
+        assert!(dropped.contains(&Dropped::Ref {
+            repo: PathBuf::from(".git"),
+            name: "refs/heads/dangling".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn non_utf8_shallow_fails_adoption_and_restores_the_engine_shallow_file() {
+        let world = World::new();
+        let previous = world.engine_clone("engine");
+        let head = git(&previous, &["rev-parse", "HEAD"]);
+        std::fs::write(previous.join(".git/shallow"), format!("{head}\n")).unwrap();
+        let (_staged, _published, _quarantine, adoption) = world.attempt(&previous, |ws| {
+            std::fs::write(ws.join(".git/shallow"), [0xffu8, 0xfe, 0x00]).unwrap();
+        });
+        assert!(adoption.is_err());
+        assert_eq!(
+            std::fs::read_to_string(previous.join(".git/shallow")).unwrap(),
+            format!("{head}\n")
+        );
     }
 }

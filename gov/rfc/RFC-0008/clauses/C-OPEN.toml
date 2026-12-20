@@ -12,4 +12,5 @@ text = """
 - A Landlock domain does not stop `connect()` on a pathname unix socket inside a denied directory (verified on Linux 7.2). Tasks rely on this to reach the build socket in the state directory, and it also leaves the workload identity socket reachable. Closing the latter needs a per-task identity socket or a kernel right that mediates unix connects, at which point the build socket must be granted explicitly.
 - A remote URL the agent sets is kept so later steps can fetch from it. Whether URLs must also match the forge allow-list of the run's git proxy is not settled here.
 - Steps that run the agent directly on the engine workspace, without a sandbox, are outside this RFC's boundary.
+- When the OpenShell gateway runs in-pod beside the engine rather than in an isolated gateway pod, `execve` resets the gateway child's `dumpable` flag; on kernels with `yama.ptrace_scope = 0`, `/proc/<gateway-pid>` remains reachable to a same-UID command task.
 - The engine-recorded per-task patches are the intended input to a signed provenance statement for the changes a run proposes. The statement's format and signer are left to a later RFC."""

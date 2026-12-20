@@ -42,12 +42,26 @@ impl Confinement {
         }
     }
 
+    pub fn deny(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Confinement {
+        self.denied.extend(paths);
+        self
+    }
+
     pub fn gate<'a>(mut self, var: &str, paths: impl IntoIterator<Item = &'a str>) -> Confinement {
         self.gated.push((
             var.to_string(),
             paths.into_iter().map(PathBuf::from).collect(),
         ));
         self
+    }
+
+    pub fn for_paths(paths: &crate::paths::Paths) -> Confinement {
+        Confinement::engine(
+            &paths.engine_state,
+            std::env::var_os(crucible_contract::task_servers::ENV_LOOP_SPIFFE_SOCKET)
+                .as_deref()
+                .map(Path::new),
+        )
     }
 
     pub fn engine(state: &Path, spiffe_socket: Option<&Path>) -> Confinement {
@@ -58,11 +72,11 @@ impl Confinement {
         let mut denied = vec![
             state.to_path_buf(),
             PathBuf::from(crate::deploy::buildit_cache::TOKEN_DIR),
+            PathBuf::from(crucible_contract::git::SHARED_DIR),
         ];
-        if let Ok(gateways) = crate::openshell::grpc::mtls_dir()
-            && let Some(openshell) = gateways.ancestors().nth(3)
-        {
-            denied.push(openshell.to_path_buf());
+        denied.extend(crate::openshell::gateway::private_dirs());
+        if let Some(extra) = std::env::var_os(crucible_contract::ENV_PRIVATE_PATHS) {
+            denied.extend(std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()));
         }
         denied.extend(spiffe_socket.and_then(Path::parent).map(Path::to_path_buf));
         Confinement::new(denied)
@@ -95,7 +109,7 @@ impl Confinement {
             .denied
             .iter()
             .chain(gated)
-            .filter_map(|p| p.canonicalize().ok())
+            .filter_map(|p| resolve_denied(p))
             .collect();
         if denied.is_empty() {
             return Ok(Applied::Nothing);
@@ -110,8 +124,27 @@ impl Confinement {
     }
 }
 
-/// What a confined command gets: full access beneath each `granted` path, and only the listing
-/// of each `listed` directory, the ones that lead to a denied path.
+fn resolve_denied(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = path.canonicalize() {
+        return Some(real);
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        cur = cur.parent()?;
+        if let Ok(mut base) = cur.canonicalize() {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+    }
+    None
+}
+
+/// What a confined command gets: full access beneath each `granted` path, and directory listing
+/// beneath `/`, which includes directories on the way to denied paths.
 #[derive(Debug, Default)]
 struct Rules {
     granted: Vec<PathBuf>,
@@ -155,7 +188,6 @@ mod sys {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::process::CommandExt as _;
     use std::path::Path;
-    use std::sync::Arc;
 
     #[repr(C)]
     struct RulesetAttr {
@@ -176,7 +208,7 @@ mod sys {
     const SCOPE_SIGNAL: u64 = 1 << 1;
     const FILE_ACCESS: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 14) | (1 << 15);
     const READ_DIR: u64 = 1 << 3;
-    const DROPPED_CAPS: [u32; 3] = [19, 21, 38];
+    const DROPPED_CAPS: [u32; 4] = [2, 19, 21, 38];
     const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
     #[repr(C)]
@@ -261,13 +293,22 @@ mod sys {
     }
 
     pub fn apply(cmd: &mut std::process::Command, rules: &Rules) -> Result<Applied> {
-        let abi = abi();
-        if abi < 1 {
-            return Ok(Applied::Unsupported);
-        }
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
             return Err(std::io::Error::last_os_error())
                 .context("making the engine process non-dumpable");
+        }
+        let abi = abi();
+        if abi < 1 {
+            unsafe {
+                cmd.pre_exec(move || {
+                    drop_caps()?;
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            return Ok(Applied::Unsupported);
         }
         let access = fs_access(abi);
         let attr = RulesetAttr {
@@ -291,14 +332,16 @@ mod sys {
             return Err(std::io::Error::last_os_error()).context("creating a Landlock ruleset");
         }
         let ruleset_fd = i32::try_from(ruleset).context("Landlock ruleset descriptor")?;
-        let ruleset = Arc::new(unsafe { OwnedFd::from_raw_fd(ruleset_fd) });
+        let ruleset = unsafe { OwnedFd::from_raw_fd(ruleset_fd) };
         let granted = rules.granted.iter().map(|p| (p, false));
         let listed = rules.listed.iter().map(|p| (p, true));
         for (path, list_only) in granted.chain(listed) {
             let Some(fd) = open_path(path) else {
                 continue;
             };
-            let is_dir = std::fs::metadata(path).is_ok_and(|m| m.is_dir());
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let is_dir = unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } == 0
+                && (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR;
             let allowed_access = match (list_only, is_dir) {
                 (true, _) => READ_DIR,
                 (false, true) => access,
@@ -322,14 +365,13 @@ mod sys {
                     .with_context(|| format!("granting {} to a command task", path.display()));
             }
         }
-        let held = Arc::clone(&ruleset);
         unsafe {
             cmd.pre_exec(move || {
                 drop_caps()?;
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::syscall(libc::SYS_landlock_restrict_self, held.as_raw_fd(), 0u32) != 0 {
+                if libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -377,6 +419,46 @@ mod tests {
                 root.join("ok-link"),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_denied_retains_not_yet_created_paths_and_cover_walks_their_existing_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("home/.config")).unwrap();
+        std::fs::create_dir_all(root.join("home/.cache")).unwrap();
+        std::fs::write(root.join("home/.config/git"), "ok").unwrap();
+        let future = root.join("home/.config/openshell");
+        let resolved = resolve_denied(&future).expect("existing ancestor resolves");
+        assert_eq!(resolved, future);
+        let mut rules = Rules::default();
+        cover(&root, &[resolved], &mut rules).unwrap();
+        rules.granted.sort();
+        assert_eq!(
+            rules.listed,
+            vec![root.join("home"), root.join("home/.config")]
+        );
+        assert_eq!(
+            rules.granted,
+            vec![root.join("home/.cache"), root.join("home/.config/git")]
+        );
+    }
+
+    #[test]
+    fn worktree_paths_keep_denying_the_top_level_engine_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let engine_state = root.join("state");
+        let worktree = engine_state.join("plan-blocks/b");
+        let paths = crate::paths::Paths::for_worktree(worktree, engine_state.clone(), None);
+        let confinement = Confinement::engine(&paths.engine_state, None);
+        assert!(confinement.covers(&engine_state.join("session.jsonl")));
+        assert!(confinement.covers(&engine_state.join("files/a/out.txt")));
+        assert!(confinement.covers(Path::new(crate::deploy::render::gateway::CLIENT_TLS_DIR)));
+        assert!(confinement.covers(Path::new(crucible_contract::git::SHARED_DIR)));
+        if let Ok(gw_state) = crate::openshell::gateway::state_dir() {
+            assert!(confinement.covers(&gw_state.join("tls/tls.key")));
+        }
     }
 
     #[cfg(target_os = "linux")]

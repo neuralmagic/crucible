@@ -1271,9 +1271,49 @@ fn client_tls_secret(
 }
 
 /// `~/.local/state/openshell`, the gateway's state/cert home.
-fn state_dir() -> Result<PathBuf> {
+pub(crate) fn config_dir() -> Result<PathBuf> {
+    let base = match std::env::var("XDG_CONFIG_HOME") {
+        Ok(x) if !x.is_empty() => PathBuf::from(x),
+        _ => {
+            let home = std::env::var("HOME").context("HOME unset; cannot locate gateway certs")?;
+            PathBuf::from(home).join(".config")
+        }
+    };
+    Ok(base.join("openshell"))
+}
+
+pub(crate) fn state_dir() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME unset")?;
     Ok(PathBuf::from(home).join(".local/state/openshell"))
+}
+
+pub(crate) fn private_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from(
+        crate::deploy::render::gateway::CLIENT_TLS_DIR,
+    )];
+    if let Some(tls_dir) = std::env::var_os(GATEWAY_CLIENT_TLS_DIR_ENV)
+        && !tls_dir.is_empty()
+    {
+        let path = PathBuf::from(tls_dir);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    if let Ok(state) = state_dir() {
+        dirs.push(state);
+    }
+    if let Ok(cfg) = config_dir() {
+        dirs.push(cfg);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        let fallback = PathBuf::from(home).join(".config/openshell");
+        if !dirs.contains(&fallback) {
+            dirs.push(fallback);
+        }
+    }
+    dirs
 }
 
 /// Write `~/.config/openshell/gateway.toml` if its content changed (avoids churning a config
@@ -1284,8 +1324,7 @@ fn write_config(
     dial_back: Option<&DialBack>,
     tls_secret_name: &str,
 ) -> Result<()> {
-    let home = std::env::var("HOME").context("HOME unset")?;
-    let dir = PathBuf::from(home).join(".config/openshell");
+    let dir = config_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("gateway.toml");
     let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")

@@ -309,15 +309,28 @@ impl TaskTokens {
         wanted: Vec<RunServer>,
         task: &str,
     ) -> Result<Self, TaskTokenError> {
+        Self::grant_in(&std::env::temp_dir(), endpoint, wanted, task)
+    }
+
+    pub fn grant_in(
+        parent: &Path,
+        endpoint: TokenEndpoint,
+        wanted: Vec<RunServer>,
+        task: &str,
+    ) -> Result<Self, TaskTokenError> {
         let file = |server: &RunServer, source| TaskTokenError::File {
             server: server.name.to_string(),
             source,
         };
+        std::fs::create_dir_all(parent).map_err(|e| TaskTokenError::File {
+            server: String::new(),
+            source: e,
+        })?;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new()
             .prefix("crucible-task-tokens-")
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(parent)
             .map_err(|e| TaskTokenError::File {
                 server: String::new(),
                 source: e,

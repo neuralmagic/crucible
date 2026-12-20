@@ -7,6 +7,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+crucible-contract = { path = "../crucible-contract" }
 duct.workspace = true
 git2.workspace = true
 tempfile = "3"

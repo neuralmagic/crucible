@@ -267,18 +267,35 @@ impl ShellRunner {
                         cmd.env(name, std::env::var(name).unwrap_or(value));
                     }
                 }
-                if let Some(confine) = &self.confine {
+                if !container && let Some(confine) = &self.confine {
                     let carried = self.env.container_values(&cmd);
                     let carries = |var: &str| carried.contains_key(std::ffi::OsStr::new(var));
-                    match confine.apply(
-                        &mut cmd,
-                        &[self.workdir.as_path(), workdir.as_path()],
-                        carries,
-                    ) {
-                        Ok(crate::plan::confine::Applied::Unsupported) => eprintln!(
-                            "[task] {} runs unconfined: this kernel has no Landlock",
-                            task.name.0
-                        ),
+                    let mut granted = vec![self.workdir.as_path(), workdir.as_path()];
+                    for server in &self.task_servers {
+                        if let Some(dir) = server.token_file.parent()
+                            && !granted.contains(&dir)
+                        {
+                            granted.push(dir);
+                        }
+                    }
+                    match confine.apply(&mut cmd, &granted, carries) {
+                        Ok(crate::plan::confine::Applied::Unsupported) => {
+                            let note = format!(
+                                "[task] {} runs unconfined: this kernel has no Landlock",
+                                task.name.0
+                            );
+                            tracing::warn!(
+                                task = %task.name.0,
+                                "command task runs unconfined: kernel has no Landlock"
+                            );
+                            eprintln!("{note}");
+                            if let Some(lane) = lane {
+                                lane.record_output(Output::Lines {
+                                    stream: crucible_contract::event::RawStream::Stderr,
+                                    lines: vec![note],
+                                });
+                            }
+                        }
                         Ok(_) => {}
                         Err(e) => {
                             return Attempt::failed(0.0, format!("confining the task: {e:#}"));
