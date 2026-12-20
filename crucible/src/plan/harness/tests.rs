@@ -4480,14 +4480,14 @@ workflow(type = "playbook", tasks = [items, rel])
     // clones are gone: a rerun re-enters the instance by rebuilding its worktree and
     // replaying these.
     let state = dir.join("state");
-    let staged = crate::plan::rerun::read_block_staging(&state).unwrap();
+    let staged = crucible::plan::rerun::read_block_staging(&state).unwrap();
     assert_eq!(staged.len(), 2, "{staged:?}");
-    crate::plan::rerun::write_block_memory(&state, &staged).unwrap();
-    let memory = crate::plan::rerun::read_block_memory(&state).unwrap();
+    crucible::plan::rerun::write_block_memory(&state, &staged).unwrap();
+    let memory = crucible::plan::rerun::read_block_memory(&state).unwrap();
     assert_eq!(memory.len(), 2);
     let rebuilt = dir.join("rebuilt");
     for item in ["a", "b"] {
-        let name = crate::plan::workspace_state::worktree_name(&format!("rel[{item}]"));
+        let name = crucible::plan::workspace_state::worktree_name(&format!("rel[{item}]"));
         let remembered = memory.get(&name).unwrap();
         assert_eq!(
             remembered
@@ -4497,7 +4497,7 @@ workflow(type = "playbook", tasks = [items, rel])
                 .collect::<Vec<_>>(),
             [format!("rel[{item}]/write").as_str()]
         );
-        crate::plan::workspace_state::rebuild_block_worktree(
+        crucible::plan::workspace_state::rebuild_block_worktree(
             &rebuilt, &workspace, &name, remembered,
         )
         .unwrap();

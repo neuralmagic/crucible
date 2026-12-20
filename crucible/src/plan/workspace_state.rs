@@ -243,7 +243,7 @@ impl WorkspaceState {
     pub fn begin_git_memory(&mut self, paths: &Paths, seed: GitMemorySeed) -> Result<()> {
         let checkpoint = crucible_vcs::vcs::head_sha(&paths.workspace)
             .context("reading the workspace's starting commit")?;
-        crate::plan::rerun::write_git_memory(
+        crate::plan::git_memory::write_git_memory(
             &paths.state,
             &seed.start,
             &seed.commits,
@@ -381,7 +381,7 @@ impl WorkspaceState {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating the block worktree root failed: {e}"))?;
         let name = worktree_name(key);
-        crate::plan::rerun::start_block_memory(&paths.state, &name)
+        crate::plan::git_memory::start_block_memory(&paths.state, &name)
             .map_err(|e| format!("starting block worktree {key:?}'s git memory failed: {e}"))?;
         let pending = match pending {
             Some(p) => p.to_owned(),
@@ -394,13 +394,13 @@ impl WorkspaceState {
         if let Err(e) = made {
             let _ = std::fs::remove_dir_all(&root);
             let _ = std::fs::remove_file(&marker);
-            crate::plan::rerun::forget_block_memory(&paths.state, &name);
+            crate::plan::git_memory::forget_block_memory(&paths.state, &name);
             return Err(format!("block worktree setup failed: {e:#}"));
         }
         let checkpoint = crucible_vcs::vcs::head_sha(&root).map_err(|e| {
             let _ = std::fs::remove_dir_all(&root);
             let _ = std::fs::remove_file(&marker);
-            crate::plan::rerun::forget_block_memory(&paths.state, &name);
+            crate::plan::git_memory::forget_block_memory(&paths.state, &name);
             format!("reading new block worktree {key:?}'s head failed: {e:#}")
         })?;
         let slot = CheckpointSlot {
@@ -460,7 +460,7 @@ impl WorkspaceState {
                                     format!("rendering the tree {name} settled to failed: {e:#}")
                                 })
                                 .and_then(|patch| {
-                                    crate::plan::rerun::append_block_memory(
+                                    crate::plan::git_memory::append_block_memory(
                                         state,
                                         &name,
                                         &TaskCommit {
@@ -471,7 +471,7 @@ impl WorkspaceState {
                                     .map_err(|e| e.to_string())
                                 });
                         if let Err(e) = recorded {
-                            crate::plan::rerun::forget_block_memory(state, &name);
+                            crate::plan::git_memory::forget_block_memory(state, &name);
                             settled = Err(format!(
                                 "keeping the git memory of {key}'s worktree failed: {e}"
                             ));
@@ -495,7 +495,7 @@ impl WorkspaceState {
                     let state = &paths.state;
                     let recorded = &mut self.recorded_tasks;
                     let mut record = |commit: &TaskCommit| {
-                        crate::plan::rerun::append_git_memory(state, recorded, commit)
+                        crate::plan::git_memory::append_git_memory(state, recorded, commit)
                             .map_err(|e| format!("{e:#}"))
                     };
                     slot.settle(
@@ -546,8 +546,8 @@ impl WorkspaceState {
                 tracing::info!(worktree = %path.display(), "pruned settled block worktree");
                 // a departing worktree's clone dies here; keep what it fetched with its
                 // memory, and drop the memory whole when that cannot be read
-                if crate::plan::rerun::capture_block_blobs(&paths.state, &path).is_err() {
-                    crate::plan::rerun::forget_block_memory(&paths.state, &name);
+                if crate::plan::git_memory::capture_block_blobs(&paths.state, &path).is_err() {
+                    crate::plan::git_memory::forget_block_memory(&paths.state, &name);
                 }
                 let _ = std::fs::remove_dir_all(path);
             } else {
@@ -569,7 +569,7 @@ pub fn rebuild_block_worktree(
     state: &Path,
     workspace: &Path,
     name: &str,
-    memory: &crate::plan::rerun::BlockMemory,
+    memory: &crate::plan::git_memory::BlockMemory,
 ) -> Result<(), String> {
     let root = state.join(BLOCK_WORKTREES).join(name);
     if root.join(".git").exists() {
@@ -578,7 +578,7 @@ pub fn rebuild_block_worktree(
     let marker = state
         .join(BLOCK_WORKTREES)
         .join(format!("{name}.checkpoint"));
-    crate::plan::rerun::start_block_memory(state, name)
+    crate::plan::git_memory::start_block_memory(state, name)
         .map_err(|e| format!("starting the rebuilt worktree's git memory failed: {e}"))?;
     let pending = crate::plan::worktree::capture_diff(workspace)
         .map_err(|e| format!("capturing the workspace's uncommitted state failed: {e:#}"))?;
@@ -587,7 +587,7 @@ pub fn rebuild_block_worktree(
     if let Err(e) = made {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(&marker);
-        crate::plan::rerun::forget_block_memory(state, name);
+        crate::plan::git_memory::forget_block_memory(state, name);
         return Err(format!(
             "rebuilding the block worktree {name} failed: {e:#}"
         ));
@@ -598,7 +598,7 @@ pub fn rebuild_block_worktree(
     crucible_vcs::git_memory::replay(&root, &memory.commits)
         .map_err(|e| format!("replaying {name}'s remembered commits failed: {e:#}"))?;
     for commit in &memory.commits {
-        crate::plan::rerun::append_block_memory(state, name, commit)
+        crate::plan::git_memory::append_block_memory(state, name, commit)
             .map_err(|e| format!("re-recording {name}'s remembered commits failed: {e}"))?;
     }
     let checkpoint = crucible_vcs::vcs::head_sha(&root)
@@ -621,10 +621,7 @@ fn block_checkpoint_marker(paths: &Paths, key: &str) -> PathBuf {
         .join(format!("{}.checkpoint", worktree_name(key)))
 }
 
-pub fn worktree_name(key: &str) -> String {
-    let digest = crucible_contract::artifact::content_digest(key.as_bytes());
-    format!("block-{}", digest.trim_start_matches("sha256:"))
-}
+pub use crate::plan::git_memory::worktree_name;
 
 #[cfg(test)]
 mod tests {

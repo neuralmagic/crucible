@@ -14,6 +14,7 @@ use crucible_vcs::git_memory::TaskCommit;
 
 use crate::plan::exec::Prior;
 use crate::plan::files::CapturedFiles;
+use crate::plan::git_memory::{self, GitMemoryError};
 use crate::plan::ir::block::Section;
 use crate::plan::ir::over::Over;
 use crate::plan::ir::scope::{ListId, resolve_path};
@@ -21,14 +22,7 @@ use crate::plan::ir::{Isolation, Stage, Task, TaskKind, TaskName, ValidPlan};
 use crate::plan::resume::{ResumeError, RunStart, settled_row};
 use crucible_contract::session::TaskStatus;
 
-/// Where a playbook run keeps its git memory: one patch per task commit, in commit order.
-pub const GIT_MEMORY_DIR: &str = "git-memory";
-pub(crate) const GIT_MEMORY_INDEX: &str = "tasks.json";
-const FETCHED_BLOBS: &str = "fetched-blobs";
-/// Where a run keeps each block worktree's git memory as the worktree makes it, beside the
-/// worktrees themselves: a settled execution's worktree is deleted, but what its tasks
-/// committed survives here until the run folds it into its git memory.
-pub const BLOCK_MEMORY_DIR: &str = "git-memory-blocks";
+pub use crate::plan::git_memory::{BLOCK_MEMORY_DIR, BlockMemory, GIT_MEMORY_DIR, worktree_name};
 
 /// Where a rerun reads its parent from: a finished run's state directory, or that run's evidence
 /// on the controller (`https://controller/api/evidence/runs/<id>`), fetched into a directory laid out the
@@ -226,6 +220,18 @@ pub enum RerunError {
     },
     #[error("{} lists {id:?}, which is not an object id", .path.display())]
     BadObjectId { path: PathBuf, id: String },
+}
+
+impl From<GitMemoryError> for RerunError {
+    fn from(error: GitMemoryError) -> Self {
+        match error {
+            GitMemoryError::Start(source) => RerunError::Parent(source),
+            GitMemoryError::Missing(what) => RerunError::MissingEvidence(what),
+            GitMemoryError::Read { path, source } => RerunError::Read { path, source },
+            GitMemoryError::BadIndex { path, source } => RerunError::BadIndex { path, source },
+            GitMemoryError::BadObjectId { path, id } => RerunError::BadObjectId { path, id },
+        }
+    }
 }
 
 /// A finished run, read from its session log.
@@ -804,7 +810,7 @@ impl Rerun {
         let memories = read_block_memory(&parent.dir)?;
         let mut blocks = BTreeMap::new();
         for key in &self.worktrees {
-            let name = crate::plan::workspace_state::worktree_name(key.as_str());
+            let name = worktree_name(key.as_str());
             let memory = memories.get(&name).ok_or_else(|| {
                 RerunError::MissingEvidence(format!("git memory of {key}'s worktree"))
             })?;
@@ -1026,175 +1032,24 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
     })
 }
 
-/// One block worktree's git memory: what its tasks committed, and the file contents its
-/// clone fetched.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct BlockMemory {
-    pub commits: Vec<TaskCommit>,
-    pub fetched: Vec<String>,
-}
-
-/// Start worktree `name`'s remembered memory under `state`, replacing any earlier copy: an
-/// empty index, whose presence says the run is keeping this worktree's memory.
-pub(crate) fn start_block_memory(state: &Path, name: &str) -> Result<(), std::io::Error> {
-    let dir = state.join(BLOCK_MEMORY_DIR).join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(GIT_MEMORY_INDEX), "[]")
-}
-
-/// Keep `commit` as worktree `name`'s next remembered commit, beside the worktrees under
-/// `state`. The worktree is deleted once its execution settles; what its tasks committed
-/// survives here until the run folds it into its git memory.
-pub(crate) fn append_block_memory(
-    state: &Path,
-    name: &str,
-    commit: &TaskCommit,
-) -> Result<(), std::io::Error> {
-    let dir = state.join(BLOCK_MEMORY_DIR).join(name);
-    let index = dir.join(GIT_MEMORY_INDEX);
-    let bytes = std::fs::read(&index).unwrap_or_else(|_| b"[]".to_vec());
-    let mut tasks: Vec<String> = serde_json::from_slice(&bytes)
-        .map_err(|source| std::io::Error::new(std::io::ErrorKind::InvalidData, source))?;
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(format!("{:06}.patch", tasks.len())), &commit.patch)?;
-    tasks.push(commit.task.clone());
-    std::fs::write(&index, serde_json::json!(tasks).to_string())
-}
-
-/// Keep what the worktree at `worktree` fetched from its origin, as part of its memory under
-/// `state`. Called as the run deletes the worktree, so its clone's fetched contents outlive it.
-pub(crate) fn capture_block_blobs(state: &Path, worktree: &Path) -> Result<(), std::io::Error> {
-    let Some(name) = worktree.file_name() else {
-        return Ok(());
-    };
-    let blobs = crate::workspace::fetched_blobs(worktree).map_err(|source| {
-        std::io::Error::other(format!("listing the worktree's fetched blobs: {source:#}"))
-    })?;
-    let dir = state.join(BLOCK_MEMORY_DIR).join(name);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(FETCHED_BLOBS), blobs.join("\n"))
-}
-
-/// Drop worktree `name`'s remembered memory under `state`: what it holds can no longer be
-/// trusted, so a rerun must not reuse the execution that ran in it.
-pub(crate) fn forget_block_memory(state: &Path, name: &str) {
-    let _ = std::fs::remove_dir_all(state.join(BLOCK_MEMORY_DIR).join(name));
-}
-
-/// The block worktrees' remembered memory under `state`, by worktree name, as the run folds
-/// it into its git memory.
 pub fn read_block_staging(state: &Path) -> Result<BTreeMap<String, BlockMemory>, RerunError> {
-    let staging = state.join(BLOCK_MEMORY_DIR);
-    let entries = match std::fs::read_dir(&staging) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(source) => {
-            return Err(RerunError::Read {
-                path: staging.clone(),
-                source,
-            });
-        }
-    };
-    let mut out = BTreeMap::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| RerunError::Read {
-            path: staging.clone(),
-            source,
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(memory) = read_memory_dir(&entry.path())? {
-            out.insert(name, memory);
-        }
-    }
-    Ok(out)
+    git_memory::read_block_staging(state).map_err(Into::into)
 }
 
-fn write_memory_dir(
-    dir: &Path,
-    commits: &[TaskCommit],
-    fetched: &[String],
-) -> Result<(), RerunError> {
-    let io = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| RerunError::Read { path, source }
-    };
-    std::fs::create_dir_all(dir).map_err(io(dir))?;
-    for (i, commit) in commits.iter().enumerate() {
-        let path = dir.join(format!("{i:06}.patch"));
-        std::fs::write(&path, &commit.patch).map_err(io(&path))?;
-    }
-    let tasks: Vec<&str> = commits.iter().map(|c| c.task.as_str()).collect();
-    let index = dir.join(GIT_MEMORY_INDEX);
-    std::fs::write(&index, serde_json::json!(tasks).to_string()).map_err(io(&index))?;
-    let blobs = dir.join(FETCHED_BLOBS);
-    std::fs::write(&blobs, fetched.join("\n")).map_err(io(&blobs))
-}
-
-/// One memory dir's commits and fetched blobs; `None` for a dir that keeps no index.
-fn read_memory_dir(dir: &Path) -> Result<Option<BlockMemory>, RerunError> {
-    let index = dir.join(GIT_MEMORY_INDEX);
-    let bytes = match std::fs::read(&index) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(RerunError::Read {
-                path: index.clone(),
-                source,
-            });
-        }
-    };
-    let tasks: Vec<String> =
-        serde_json::from_slice(&bytes).map_err(|source| RerunError::BadIndex {
-            path: index.clone(),
-            source,
-        })?;
-    let mut commits = Vec::new();
-    for (i, task) in tasks.into_iter().enumerate() {
-        let path = dir.join(format!("{i:06}.patch"));
-        let patch = std::fs::read(&path).map_err(|source| RerunError::Read { path, source })?;
-        commits.push(TaskCommit { task, patch });
-    }
-    Ok(Some(BlockMemory {
-        commits,
-        fetched: fetched_in(&dir.join(FETCHED_BLOBS))?,
-    }))
-}
-
-/// Write a run's git memory under `state`, with the record of where the run started and the
-/// blobs its partial clone fetched, replacing any earlier copy whole.
 pub fn write_git_memory(
     state: &Path,
     start: &RunStart,
     commits: &[TaskCommit],
     fetched: &[String],
 ) -> Result<(), RerunError> {
-    let dir = state.join(GIT_MEMORY_DIR);
-    let staging = state.join(format!("{GIT_MEMORY_DIR}.tmp"));
-    let io = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| RerunError::Read { path, source }
-    };
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging).map_err(io(&staging))?;
-    write_memory_dir(&staging, commits, fetched)?;
-    start.write(&staging)?;
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&staging, &dir).map_err(io(&dir))
+    git_memory::write_git_memory(state, start, commits, fetched).map_err(Into::into)
 }
 
-/// Write the block worktrees' remembered memory into a run's git memory, by worktree name,
-/// replacing any earlier copy whole.
 pub fn write_block_memory(
     state: &Path,
     blocks: &BTreeMap<String, BlockMemory>,
 ) -> Result<(), RerunError> {
-    let dir = state.join(GIT_MEMORY_DIR).join("blocks");
-    let _ = std::fs::remove_dir_all(&dir);
-    for (name, memory) in blocks {
-        write_memory_dir(&dir.join(name), &memory.commits, &memory.fetched)?;
-    }
-    Ok(())
+    git_memory::write_block_memory(state, blocks).map_err(Into::into)
 }
 
 pub fn append_git_memory(
@@ -1202,121 +1057,23 @@ pub fn append_git_memory(
     tasks: &mut Vec<String>,
     commit: &TaskCommit,
 ) -> Result<(), RerunError> {
-    let dir = state.join(GIT_MEMORY_DIR);
-    let io = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| RerunError::Read { path, source }
-    };
-    let patch_path = dir.join(format!("{:06}.patch", tasks.len()));
-    std::fs::write(&patch_path, &commit.patch).map_err(io(&patch_path))?;
-    let mut updated = tasks.clone();
-    updated.push(commit.task.clone());
-    let tmp_index = dir.join(format!("{GIT_MEMORY_INDEX}.tmp"));
-    let index = dir.join(GIT_MEMORY_INDEX);
-    std::fs::write(&tmp_index, serde_json::json!(updated).to_string()).map_err(io(&tmp_index))?;
-    std::fs::rename(&tmp_index, &index).map_err(io(&index))?;
-    *tasks = updated;
-    Ok(())
+    git_memory::append_git_memory(state, tasks, commit).map_err(Into::into)
 }
 
 pub fn write_fetched_blobs(state: &Path, fetched: &[String]) -> Result<(), RerunError> {
-    let dir = state.join(GIT_MEMORY_DIR);
-    let io = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| RerunError::Read { path, source }
-    };
-    let tmp = dir.join(format!("{FETCHED_BLOBS}.tmp"));
-    let blobs = dir.join(FETCHED_BLOBS);
-    std::fs::write(&tmp, fetched.join("\n")).map_err(io(&tmp))?;
-    std::fs::rename(&tmp, &blobs).map_err(io(&blobs))
+    git_memory::write_fetched_blobs(state, fetched).map_err(Into::into)
 }
 
-/// Read the git memory a run wrote under `state`.
 pub fn read_git_memory(state: &Path) -> Result<Vec<TaskCommit>, RerunError> {
-    let dir = state.join(GIT_MEMORY_DIR);
-    let index = dir.join(GIT_MEMORY_INDEX);
-    let bytes = std::fs::read(&index).map_err(|source| match source.kind() {
-        std::io::ErrorKind::NotFound => RerunError::MissingEvidence("git memory".to_string()),
-        _ => RerunError::Read {
-            path: index.clone(),
-            source,
-        },
-    })?;
-    let tasks: Vec<String> =
-        serde_json::from_slice(&bytes).map_err(|source| RerunError::BadIndex {
-            path: index.clone(),
-            source,
-        })?;
-    tasks
-        .into_iter()
-        .enumerate()
-        .map(|(i, task)| {
-            let path = dir.join(format!("{i:06}.patch"));
-            let patch = std::fs::read(&path).map_err(|source| RerunError::Read { path, source })?;
-            Ok(TaskCommit { task, patch })
-        })
-        .collect()
+    git_memory::read_git_memory(state).map_err(Into::into)
 }
 
-/// The git memory of the block worktrees a run kept under `state`, by worktree name. A rerun
-/// rebuilds a reused instance's worktree from its entry here.
 pub fn read_block_memory(state: &Path) -> Result<BTreeMap<String, BlockMemory>, RerunError> {
-    let mut out = BTreeMap::new();
-    let dir = state.join(GIT_MEMORY_DIR).join("blocks");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(source) => {
-            return Err(RerunError::Read {
-                path: dir.clone(),
-                source,
-            });
-        }
-    };
-    for entry in entries {
-        let entry = entry.map_err(|source| RerunError::Read {
-            path: dir.clone(),
-            source,
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(memory) = read_memory_dir(&entry.path())? {
-            out.insert(name, memory);
-        }
-    }
-    Ok(out)
+    git_memory::read_block_memory(state).map_err(Into::into)
 }
 
-/// The blobs the partial clone of the run under `state` fetched, by id. None for a full clone,
-/// and for a run that finished before these were recorded.
 pub fn read_fetched_blobs(state: &Path) -> Result<Vec<String>, RerunError> {
-    fetched_in(&state.join(GIT_MEMORY_DIR).join(FETCHED_BLOBS))
-}
-
-fn fetched_in(path: &Path) -> Result<Vec<String>, RerunError> {
-    let listed = match std::fs::read_to_string(path) {
-        Ok(listed) => listed,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(RerunError::Read {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    listed
-        .lines()
-        .map(|id| {
-            let hex = matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit());
-            if hex {
-                Ok(id.to_owned())
-            } else {
-                Err(RerunError::BadObjectId {
-                    path: path.to_path_buf(),
-                    id: id.to_owned(),
-                })
-            }
-        })
-        .collect()
+    git_memory::read_fetched_blobs(state).map_err(Into::into)
 }
 
 #[cfg(test)]
