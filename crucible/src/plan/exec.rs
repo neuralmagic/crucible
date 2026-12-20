@@ -154,6 +154,7 @@ pub fn execute(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod block_rerun_model;
     mod block_resume;
     mod blocks;
     mod ceiling;
