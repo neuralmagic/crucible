@@ -525,7 +525,9 @@ Options:
           is reused, and the tasks --from names run again with everything after them
 
       --from <TASK>
-          A task the rerun dispatches again, with everything downstream of it. Repeatable
+          A task the rerun dispatches again, with everything downstream of it: a main-graph task, a
+          block (which reruns whole), or a task inside a block's body as BLOCK[KEY]/TASK, which
+          resumes that instance at the task. Repeatable
 
       --json
           
@@ -570,7 +572,9 @@ Options:
           Rerun this finished run of the same pack instead of starting afresh: every task it passed
           is reused, and the tasks --from names run again with everything after them
       --from <TASK>
-          A task the rerun dispatches again, with everything downstream of it. Repeatable
+          A task the rerun dispatches again, with everything downstream of it: a main-graph task, a
+          block (which reruns whole), or a task inside a block's body as BLOCK[KEY]/TASK, which
+          resumes that instance at the task. Repeatable
       --json
           
   -h, --help
@@ -3579,7 +3583,9 @@ Options:
           is reused, and the tasks --from names run again with everything after them
 
       --from <TASK>
-          A task the rerun dispatches again, with everything downstream of it. Repeatable
+          A task the rerun dispatches again, with everything downstream of it: a main-graph task, a
+          block (which reruns whole), or a task inside a block's body as BLOCK[KEY]/TASK, which
+          resumes that instance at the task. Repeatable
 
       --json
           
@@ -3627,7 +3633,9 @@ Options:
           Rerun this finished run of the same pack instead of starting afresh: every task it passed
           is reused, and the tasks --from names run again with everything after them
       --from <TASK>
-          A task the rerun dispatches again, with everything downstream of it. Repeatable
+          A task the rerun dispatches again, with everything downstream of it: a main-graph task, a
+          block (which reruns whole), or a task inside a block's body as BLOCK[KEY]/TASK, which
+          resumes that instance at the task. Repeatable
       --json
           
   -h, --help
