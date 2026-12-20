@@ -27,10 +27,10 @@ use crate::plan::starlark::state::{
     replacement, revise_rounds, skill_prompt, take_bool_default, take_bound, take_choice,
     take_decider, take_declared_name, take_dependencies, take_described, take_emitted_files,
     take_labels, take_optional_history, take_optional_number, take_optional_string,
-    take_optional_task_name, take_output_fields, take_pick_source, take_prompt, take_questions,
-    take_repair, take_report_destination, take_revise, take_route_files, take_session, take_string,
-    take_string_default, take_task_name, take_timeout, take_value, task_list, task_name_entry,
-    task_names, wrong_type,
+    take_optional_task_name, take_output_fields, take_param_reads, take_pick_source, take_prompt,
+    take_questions, take_repair, take_report_destination, take_revise, take_route_files,
+    take_session, take_string, take_string_default, take_task_name, take_timeout, take_value,
+    task_list, task_name_entry, task_names, wrong_type,
 };
 use crate::plan::starlark::values::{Bound, DeciderSpec, SessionDecl, TaskDefaults};
 use crate::plan::starlark::when::{self, take_when};
@@ -323,6 +323,7 @@ pub(crate) fn constructor(
             dsl_task(&mut named, state, name, kind, None)?
         }
         "report" => Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -370,6 +371,7 @@ pub(crate) fn constructor(
             let (over, max_fanout) = take_fanout(&mut named)?;
             note_explicit_knobs(&named, state, &name);
             let mut task = Task {
+                params: Default::default(),
                 inputs: Default::default(),
                 bounded_outputs: false,
                 block_worktree: None,
@@ -646,6 +648,7 @@ fn dsl_task(
     session: Option<String>,
 ) -> Result<Task> {
     note_explicit_knobs(named, state, &name);
+    let reads = take_param_reads(named, state, &name)?;
     let inputs = match named.remove("inputs") {
         None => crate::plan::ir::inputs::InputDelivery::Legacy,
         Some(Value::Map(entries)) => {
@@ -690,6 +693,7 @@ fn dsl_task(
             .transpose()?,
     };
     let mut task = Task {
+        params: reads,
         name,
         task: kind,
         inputs,
@@ -717,6 +721,16 @@ fn dsl_task(
     };
     imply_dependencies(&mut task, state);
     check_fanout(&task)?;
+    if task.params.is_some()
+        && !matches!(
+            task.task,
+            TaskKind::Command { .. } | TaskKind::Evaluate { .. }
+        )
+    {
+        return Err(CompileError::ParamReadsOnNonReader {
+            task: task.name.0.clone(),
+        });
+    }
     let others = state.context_mut().others.contains(&task.name.0);
     if task.join == Join::Settled && task.depends_on.is_empty() && !others {
         return Err(CompileError::SettledJoinWithoutDependencies {

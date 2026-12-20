@@ -222,6 +222,7 @@ fn an_undeclared_sandbox_is_a_failed_attempt_not_the_default_one() {
 #[test]
 fn an_agent_task_naming_an_undeclared_sandbox_is_a_measured_failure() {
     let t = crate::plan::ir::Task {
+        params: Default::default(),
         inputs: Default::default(),
         bounded_outputs: false,
         block_worktree: None,
@@ -369,6 +370,7 @@ use crate::plan::ir::{Join, Plan, Stage};
 
 fn emitting(name: &str, files: &[&str]) -> crate::plan::ir::Task {
     crate::plan::ir::Task {
+        params: Default::default(),
         inputs: Default::default(),
         bounded_outputs: false,
         block_worktree: None,
@@ -4247,6 +4249,7 @@ fn an_agents_history_is_marked_as_external_input_and_kept_out_of_its_inputs() {
 
 fn spending_agent(name: &str) -> Task {
     Task {
+        params: Default::default(),
         inputs: Default::default(),
         bounded_outputs: false,
         block_worktree: None,
@@ -4407,7 +4410,9 @@ fn a_lanes_live_spend_is_the_turns_settled_cost() {
 
 /// Each item of a mapped `worktree = True` block works in a clone of its own: a later task sees
 /// what an earlier one committed there under the workspace's identity, the clone fetches from the
-/// workspace's own remote, and neither the edits nor the clone outlive the run.
+/// workspace's own remote, and neither the edits nor the clone outlive the run. What each
+/// execution's tasks committed outlives both, as the run's git memory, which is what a rerun
+/// rebuilds the worktree from.
 #[test]
 fn a_worktree_block_gives_each_item_one_clone_for_all_its_tasks() {
     let dir = playbook_pack(
@@ -4470,5 +4475,38 @@ workflow(type = "playbook", tasks = [items, rel])
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(left, 0, "a settled execution's worktree outlived the run");
+
+    // What each execution's tasks committed survives in the run's git memory, though the
+    // clones are gone: a rerun re-enters the instance by rebuilding its worktree and
+    // replaying these.
+    let state = dir.join("state");
+    let staged = crucible::plan::rerun::read_block_staging(&state).unwrap();
+    assert_eq!(staged.len(), 2, "{staged:?}");
+    crucible::plan::rerun::write_block_memory(&state, &staged).unwrap();
+    let memory = crucible::plan::rerun::read_block_memory(&state).unwrap();
+    assert_eq!(memory.len(), 2);
+    let rebuilt = dir.join("rebuilt");
+    for item in ["a", "b"] {
+        let name = crucible::plan::workspace_state::worktree_name(&format!("rel[{item}]"));
+        let remembered = memory.get(&name).unwrap();
+        assert_eq!(
+            remembered
+                .commits
+                .iter()
+                .map(|c| c.task.as_str())
+                .collect::<Vec<_>>(),
+            [format!("rel[{item}]/write").as_str()]
+        );
+        crucible::plan::workspace_state::rebuild_block_worktree(
+            &rebuilt, &workspace, &name, remembered,
+        )
+        .unwrap();
+        let worktree = rebuilt.join("plan-blocks").join(&name);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("mine.txt")).unwrap(),
+            format!("rel[{item}]/write"),
+            "the rebuilt worktree holds what the instance committed"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

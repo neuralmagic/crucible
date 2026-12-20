@@ -58,9 +58,11 @@ pub struct RerunPreviewDto {
     pub playbook: String,
     /// The draft version the rerun runs: the newest save. Null for a registered playbook.
     pub draft_version: Option<i64>,
-    /// Main-graph tasks reused, in the order the parent settled them.
+    /// Tasks reused, in the order the parent settled them: main-graph tasks, block
+    /// instances, and the tasks inside them.
     pub reused: Vec<ReusedTaskDto>,
-    /// Main-graph tasks dispatched again.
+    /// Tasks dispatched again: main-graph tasks, and the tasks inside a partially rerun
+    /// block, by the names they run under.
     pub rerun: Vec<String>,
     /// What the reused tasks cost the runs that settled them.
     pub reused_usd: f64,

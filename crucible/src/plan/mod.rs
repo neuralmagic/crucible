@@ -13,6 +13,7 @@ pub mod deps;
 pub mod diag;
 pub mod exec;
 pub mod files;
+pub mod git_memory;
 pub mod history;
 pub mod input_delivery;
 pub mod ir;

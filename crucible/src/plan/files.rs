@@ -71,6 +71,7 @@ mod tests {
 
     fn mapped(name: &str) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,

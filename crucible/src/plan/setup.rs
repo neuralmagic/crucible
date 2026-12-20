@@ -252,17 +252,24 @@ struct RerunBaseUnavailable {
 /// its parent started from, or this checkout's `HEAD` when that holds the same tree or the
 /// workspace has no repository of its own, then the reused tasks' commits, then the manifest's
 /// injects. Returns the commit the rerun starts from.
+#[derive(Debug, thiserror::Error)]
+#[error("rebuilding the block worktree {name}: {reason}")]
+struct WorktreeRebuild {
+    name: String,
+    reason: String,
+}
+
 pub fn restore_for_rerun(
     manifest_path: &Path,
     m: &crate::manifest::Manifest,
     parent: &crate::plan::resume::RunStart,
-    commits: &[crucible_vcs::git_memory::TaskCommit],
-    fetched: &[String],
+    evidence: &crate::plan::rerun::Evidence,
+    state: &Path,
 ) -> Result<String> {
     use crucible_vcs::git_memory;
     let manifest_dir = crate::manifest::manifest_dir(manifest_path);
     let workspace = manifest_dir.join(&m.workspace.dir);
-    crate::workspace::fetch_blobs(&workspace, fetched)
+    crate::workspace::fetch_blobs(&workspace, &evidence.fetched)
         .context("fetching the file contents the parent run's workspace held")?;
     let base = if git_memory::tree_of(&workspace, &parent.base)?.is_some() {
         parent.base.clone()
@@ -282,10 +289,21 @@ pub fn restore_for_rerun(
     };
     git_memory::restore(&workspace, &base, &[])
         .with_context(|| format!("restoring the workspace to the parent's base ({base})"))?;
-    git_memory::replay(&workspace, commits)?;
+    git_memory::replay(&workspace, &evidence.commits)?;
     for (src, dst, _frozen) in m.resolved_injects(&manifest_dir, &workspace)? {
         crate::manifest::workspace::apply_inject(&src, &dst)
             .context("applying [workspace].inject to the rerun's workspace")?;
+    }
+    for (name, memory) in &evidence.blocks {
+        crate::plan::workspace_state::rebuild_block_worktree(state, &workspace, name, memory)
+            .map_err(|reason| WorktreeRebuild {
+                name: name.clone(),
+                reason,
+            })?;
+    }
+    for (name, memory) in &evidence.carried_blocks {
+        crate::plan::git_memory::seed_block_memory(state, name, memory)
+            .with_context(|| format!("carrying forward block worktree {name}'s git memory"))?;
     }
     Ok(base)
 }

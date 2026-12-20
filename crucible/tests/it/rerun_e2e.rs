@@ -410,3 +410,152 @@ workflow(type = "playbook", tasks = [warm, check])
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_rerun_rebuilds_a_worktree_block_even_after_an_earlier_task_dispatches() {
+    let dir = pack("worktree-liveness");
+    let log = dir.join("ran.log");
+    let seen = dir.join("seen.log");
+    let flag = dir.join("fail-b");
+    std::fs::write(&flag, "1").unwrap();
+    let workflow = format!(
+        r#"
+discover = command(
+    name = "discover",
+    run = "echo discover >> '{log}' && printf '{{\"targets\":[\"a\",\"b\"]}}\n'",
+    emits = ["targets"],
+)
+side = command(
+    name = "side",
+    run = "echo side >> '{log}' && printf '{{}}\n'",
+    depends_on = [discover],
+)
+rel = block(
+    name = "rel",
+    over = discover.targets,
+    worktree = True,
+    depends_on = [discover],
+    tasks = [
+        command(
+            name = "write",
+            run = "echo \"$CRUCIBLE_TASK\" >> '{log}' && printf '%s' \"$CRUCIBLE_TASK\" > mine.txt && printf '{{}}\n'",
+        ),
+        command(
+            name = "check",
+            run = "echo \"$CRUCIBLE_TASK\" >> '{log}' && if [ \"$CRUCIBLE_TASK\" = 'rel[b]/check' ] && [ -f '{flag}' ]; then exit 1; fi && cat mine.txt >> '{seen}' && printf '\n' >> '{seen}' && printf '{{}}\n'",
+            depends_on = ["write"],
+        ),
+    ],
+)
+finish = command(
+    name = "finish",
+    run = "echo finish >> '{log}' && printf '{{}}\n'",
+    depends_on = [side, rel],
+)
+workflow(type = "playbook", tasks = [discover, side, rel, finish])
+"#,
+        log = log.display(),
+        seen = seen.display(),
+        flag = flag.display(),
+    );
+    std::fs::write(dir.join("workflow.star"), workflow).unwrap();
+
+    let first = run(&dir, "crucible-run-1", &[]);
+    assert!(!first.status.success(), "{}", describe(&first));
+
+    keep_parent(&dir);
+    std::fs::remove_file(&flag).unwrap();
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(&seen, "").unwrap();
+
+    let rerun = run(
+        &dir,
+        "crucible-run-2",
+        &[
+            "--rerun-of",
+            "parent",
+            "--from",
+            "side",
+            "--from",
+            "rel[b]/check",
+        ],
+    );
+    assert!(rerun.status.success(), "{}", describe(&rerun));
+    assert_eq!(ran(&dir), ["side", "rel[b]/check", "finish"]);
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "rel[b]/write\n",
+        "rebuilt rel[b] worktree must survive side's keep_worktrees call and keep rel[b]/write's commit"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_chained_rerun_rebuilds_a_worktree_instance_that_the_middle_run_skipped() {
+    let dir = pack("worktree-chain");
+    let log = dir.join("ran.log");
+    let seen = dir.join("seen.log");
+    let flag = dir.join("fail-b");
+    std::fs::write(&flag, "1").unwrap();
+    let workflow = format!(
+        r#"
+discover = command(
+    name = "discover",
+    run = "echo discover >> '{log}' && printf '{{\"targets\":[\"a\",\"b\"]}}\n'",
+    emits = ["targets"],
+)
+rel = block(
+    name = "rel",
+    over = discover.targets,
+    worktree = True,
+    depends_on = [discover],
+    tasks = [
+        command(
+            name = "write",
+            run = "echo \"$CRUCIBLE_TASK\" >> '{log}' && printf '%s' \"$CRUCIBLE_TASK\" > mine.txt && printf '{{}}\n'",
+        ),
+        command(
+            name = "check",
+            run = "echo \"$CRUCIBLE_TASK\" >> '{log}' && if [ \"$CRUCIBLE_TASK\" = 'rel[b]/check' ] && [ -f '{flag}' ]; then exit 1; fi && cat mine.txt >> '{seen}' && printf '\n' >> '{seen}' && printf '{{}}\n'",
+            depends_on = ["write"],
+        ),
+    ],
+)
+workflow(type = "playbook", tasks = [discover, rel])
+"#,
+        log = log.display(),
+        seen = seen.display(),
+        flag = flag.display(),
+    );
+    std::fs::write(dir.join("workflow.star"), workflow).unwrap();
+
+    let run1 = run(&dir, "crucible-run-1", &[]);
+    assert!(!run1.status.success(), "{}", describe(&run1));
+    std::fs::rename(dir.join("state"), dir.join("run1")).unwrap();
+    std::fs::remove_file(&flag).unwrap();
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(&seen, "").unwrap();
+
+    let run2 = run(&dir, "crucible-run-2", &["--rerun-of", "run1"]);
+    assert!(run2.status.success(), "{}", describe(&run2));
+    assert_eq!(ran(&dir), ["rel[b]/check"]);
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "rel[b]/write\n");
+
+    std::fs::rename(dir.join("state"), dir.join("run2")).unwrap();
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(&seen, "").unwrap();
+
+    let run3 = run(
+        &dir,
+        "crucible-run-3",
+        &["--rerun-of", "run2", "--from", "rel[a]/check"],
+    );
+    assert!(run3.status.success(), "{}", describe(&run3));
+    assert_eq!(ran(&dir), ["rel[a]/check"]);
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "rel[a]/write\n",
+        "rel[a]'s worktree git memory must be carried from run1 through run2 into run3"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

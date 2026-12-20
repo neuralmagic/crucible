@@ -156,6 +156,7 @@ pub struct Prior {
     pub reserved_usd: f64,
     pub calls: BTreeMap<crate::plan::call_run::CallKey, crucible_contract::calls::CallId>,
     pub frames: BTreeMap<TaskName, String>,
+    pub worktrees: BTreeSet<TaskName>,
     pub blocks: Blocks,
     pub dispatches: u64,
 }

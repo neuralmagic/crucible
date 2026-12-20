@@ -684,6 +684,11 @@ fn live_worktrees(
                 live.insert(exec.0);
             }
         }
+        for exec in &prior.worktrees {
+            if !ledger.rows.contains(exec) && !prior.results.contains_key(exec) {
+                live.insert(exec.0.clone());
+            }
+        }
     }
     live
 }

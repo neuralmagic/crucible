@@ -517,6 +517,7 @@ mod tests {
 
     fn agent(name: &str, deps: &[&str]) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1530,6 +1531,7 @@ mod tests {
     #[test]
     fn top_k_without_dependencies_rejected() {
         let t = Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,
@@ -1663,6 +1665,7 @@ mod tests {
 
     fn top_k(name: &str, deps: &[&str]) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,

@@ -794,6 +794,7 @@ mod tests {
 
     fn call(bindings: BTreeMap<String, Binding>, file_params: &[&str], join: Join) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,

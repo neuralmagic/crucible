@@ -180,12 +180,17 @@ pub(crate) fn inputs_for(
         t.task,
         TaskKind::Command { .. } | TaskKind::Evaluate { .. } | TaskKind::Call { .. }
     ) {
-        let params = plan
-            .plan()
-            .params
-            .iter()
-            .map(|(name, value)| (name.clone(), value.json()))
-            .collect();
+        let bound = &plan.plan().params;
+        let params = match &t.params {
+            None => bound
+                .iter()
+                .map(|(name, value)| (name.clone(), value.json()))
+                .collect(),
+            Some(reads) => reads
+                .iter()
+                .filter_map(|name| bound.get(name).map(|value| (name.clone(), value.json())))
+                .collect(),
+        };
         inputs.insert(TaskName::reserved(PARAMS_INPUT), Value::Object(params));
     }
     inputs

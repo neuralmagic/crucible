@@ -548,6 +548,7 @@ mod tests {
 
     fn task(name: &str, kind: TaskKind) -> Task {
         Task {
+            params: Default::default(),
             inputs: Default::default(),
             bounded_outputs: false,
             block_worktree: None,

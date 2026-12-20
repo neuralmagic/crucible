@@ -861,6 +861,7 @@ pub(crate) fn replacement(function: &str, argument: &str) -> Option<(&'static st
 
 pub(crate) fn bare_task(name: &str, task: TaskKind) -> Task {
     Task {
+        params: Default::default(),
         inputs: Default::default(),
         bounded_outputs: false,
         block_worktree: None,
@@ -1693,6 +1694,37 @@ pub(crate) fn wrong_type(name: &str, expected: &'static str) -> CompileError {
         argument: name.to_owned(),
         expected,
     }
+}
+
+/// The plan parameters a task declares it reads at run time, from its `params` argument. The
+/// names must be declared in the workflow's `params` table: a typo would hand the task nothing
+/// at run time and cover nothing in its definition digest.
+pub(crate) fn take_param_reads(
+    named: &mut BTreeMap<String, Value>,
+    state: &CompileState,
+    task: &TaskName,
+) -> Result<Option<BTreeSet<String>>> {
+    let Some(list) = named.remove("params") else {
+        return Ok(None);
+    };
+    let Value::List(items) = list else {
+        return Err(wrong_type("params", "a list of parameter names"));
+    };
+    let declared: BTreeSet<String> = state.context_mut().params.keys().cloned().collect();
+    let mut reads = BTreeSet::new();
+    for item in items {
+        let Value::String(name) = item else {
+            return Err(wrong_type("params", "a list of parameter names"));
+        };
+        if !declared.contains(&name) {
+            return Err(CompileError::UnknownParamRead {
+                task: task.0.clone(),
+                param: name,
+            });
+        }
+        reads.insert(name);
+    }
+    Ok(Some(reads))
 }
 
 pub(crate) fn take_value(named: &mut BTreeMap<String, Value>, name: &str) -> Result<Value> {

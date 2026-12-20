@@ -569,7 +569,9 @@ pub struct DraftLaunch {
         description = "A finished run of the same pack to rerun instead of starting afresh: every task it passed\nis reused, and the tasks `from` names run again with everything after them."
     )]
     pub rerun_of: Option<String>,
-    /// A task the rerun dispatches again, with everything downstream of it. Repeatable.
+    /// A task the rerun dispatches again, with everything downstream of it: a
+    /// main-graph task, a block (which reruns whole), or a task inside a block's
+    /// body as BLOCK[KEY]/TASK, which resumes that instance at the task. Repeatable.
     #[arg(long = "from", value_name = "TASK", requires = "rerun_of")]
     #[serde(default)]
     #[schemars(
