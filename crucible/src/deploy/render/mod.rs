@@ -16,7 +16,7 @@
 
 pub mod dispatch;
 pub mod gateway;
-pub(in crate::deploy) mod kube;
+pub(crate) mod kube;
 pub(in crate::deploy) mod pod;
 
 use anyhow::{Context, Result};

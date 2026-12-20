@@ -152,7 +152,11 @@ mod tests {
     }
 
     fn test_paths() -> Paths {
-        Paths::for_worktree(PathBuf::from("/tmp/crucible-sandbox-test"), None)
+        Paths::for_worktree(
+            PathBuf::from("/tmp/crucible-sandbox-test"),
+            PathBuf::from("/tmp/crucible-sandbox-test/state"),
+            None,
+        )
     }
 
     #[test]

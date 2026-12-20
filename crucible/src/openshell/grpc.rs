@@ -140,15 +140,7 @@ fn record_poll_summary(attempts: u64, started: Instant, outcome: &str) {
 /// --local --name ci` writes `ca.crt`/`tls.crt`/`tls.key` here). Honors `XDG_CONFIG_HOME`,
 /// falling back to `~/.config`, exactly as the CLI resolves it.
 pub(crate) fn mtls_dir() -> Result<PathBuf> {
-    let base = match std::env::var("XDG_CONFIG_HOME") {
-        Ok(x) if !x.is_empty() => PathBuf::from(x),
-        _ => {
-            let home = std::env::var("HOME").context("HOME unset; cannot locate gateway certs")?;
-            PathBuf::from(home).join(".config")
-        }
-    };
-    Ok(base
-        .join("openshell")
+    Ok(crate::openshell::gateway::config_dir()?
         .join("gateways")
         .join(GATEWAY_NAME)
         .join("mtls"))

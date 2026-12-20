@@ -1,0 +1,13 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-ENGINE-GIT"
+title = "Engine git calls"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A git command the engine runs in a workspace repository MUST NOT fetch objects lazily, and MUST treat a missing object as a failure of that step. An engine step that needs objects it lacks MUST fetch them explicitly, from a remote the engine configured.
+
+Under [[RFC-0008:C-ADOPT]] remote URLs come from the agent. A lazy fetch inside an unrelated step would otherwise contact an agent-chosen host with the engine's transport settings."""

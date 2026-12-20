@@ -44,5 +44,7 @@ pub fn write_bounds(bounds: &crate::outputs::RunBounds) -> Result<()> {
         params: bounds.params().clone(),
     };
     let json = serde_json::to_vec(&doc).context("serializing the run's bounds for crucible-git")?;
-    std::fs::write(BOUNDS_FILE, json).with_context(|| format!("writing {BOUNDS_FILE}"))
+    let tmp = std::path::Path::new(SHARED_DIR).join(".bounds.json.tmp");
+    std::fs::write(&tmp, json).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, BOUNDS_FILE).with_context(|| format!("publishing {BOUNDS_FILE}"))
 }

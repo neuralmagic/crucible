@@ -192,6 +192,7 @@ impl Dispatch for Commands {
             task_servers: Vec::new(),
             model_route: None,
             kueue_tunnel_proxy: None,
+            confine: Some(crucible::plan::confine::Confinement::for_paths(paths)),
         };
         if task.in_prepared_worktree() {
             shell.run_in_prepared_worktree(task, job.inputs, job.deadline, job.lane)

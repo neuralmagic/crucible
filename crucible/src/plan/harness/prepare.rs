@@ -191,6 +191,7 @@ pub(crate) fn resolved_agent(
 /// Tokens for `task` to each of `[workflow].servers`, kept fresh until dropped; none when the
 /// pack names no servers.
 pub(crate) fn task_tokens(
+    state: &Path,
     servers: &[crucible_contract::agent_servers::ServerName],
     task: &str,
 ) -> Result<Option<crate::plan::task_tokens::TaskTokens>, crate::plan::task_tokens::TaskTokenError>
@@ -200,5 +201,11 @@ pub(crate) fn task_tokens(
         return Ok(None);
     }
     let wanted = wanted(servers)?;
-    TaskTokens::grant(TokenEndpoint::from_env()?, wanted, task).map(Some)
+    TaskTokens::grant_in(
+        &state.join("task-tokens"),
+        TokenEndpoint::from_env()?,
+        wanted,
+        task,
+    )
+    .map(Some)
 }

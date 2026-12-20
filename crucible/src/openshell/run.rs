@@ -367,7 +367,14 @@ async fn try_turn(
             &inference,
             model_key.as_ref(),
         );
-        upload_env_and_prompt(&name, &turn_env.script(harness.spec()), prompt, &cancel).await?;
+        upload_env_and_prompt(
+            &p.engine_state,
+            &name,
+            &turn_env.script(harness.spec()),
+            prompt,
+            &cancel,
+        )
+        .await?;
 
         let tokens = grant_mcp_tokens(&egress.mcp, &name, &basename, redactor)?;
         let servers = mcp_servers(&egress.mcp, &tokens, &agent_servers);
@@ -379,8 +386,17 @@ async fn try_turn(
             &sandbox_auth.seeded(issued),
             &inference,
         );
-        upload_seeds(&name, &seeds, &cancel).await?;
-        upload_mcp_skills(&name, harness, &servers, &cancel, redactor, sink).await?;
+        upload_seeds(&p.engine_state, &name, &seeds, &cancel).await?;
+        upload_mcp_skills(
+            &p.engine_state,
+            &name,
+            harness,
+            &servers,
+            &cancel,
+            redactor,
+            sink,
+        )
+        .await?;
 
         // The sandbox itself is intentionally per-turn-fresh. A continuing solver gets
         // only its private native transcript restored outside the uploaded workspace; world state
@@ -396,6 +412,7 @@ async fn try_turn(
         let exec = AgentExec {
             turn,
             session,
+            state: &p.engine_state,
             gw: &gw,
             name: &name,
             basename: &basename,

@@ -4904,3 +4904,98 @@ async fn a_turn_row_left_running_is_closed_and_then_swept(pool: sqlx::PgPool) ->
     assert_eq!(deleted.lock().expect("lock").len(), 2);
     Ok(())
 }
+
+#[test]
+fn every_controller_stamped_mount_on_the_loop_pod_is_classified() {
+    use crucible::deploy::render::gateway::CLIENT_TLS_DIR;
+    use crucible::plan::confine::Confinement;
+    use crucible_contract::agent_servers::{
+        AgentServer, ENV_AGENT_SERVERS, GitSite, LocalServer, ServerName, Transport,
+    };
+    use k8s_openapi::api::core::v1 as core;
+
+    let mut pod = core::Pod {
+        metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+            name: Some("crucible-run-test".to_string()),
+            ..Default::default()
+        },
+        spec: Some(core::PodSpec {
+            containers: vec![core::Container {
+                name: "loop".to_string(),
+                image: Some("ghcr.io/example/loop:latest".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let git_server = AgentServer {
+        name: ServerName::parse("git").expect("name"),
+        url: "http://127.0.0.1:9090/mcp".to_string(),
+        scopes: Vec::new(),
+        transport: Transport::Local(LocalServer::Git(Box::new(GitSite {
+            run_issuer: "https://issuer.example=https://issuer.example/jwks".to_string(),
+        }))),
+    };
+    let mut delivery = crate::secrets::deliver::Delivery {
+        data: [
+            ("push".to_string(), "{}".to_string()),
+            ("ca".to_string(), "ca".to_string()),
+        ]
+        .into(),
+        files: vec![
+            ("/etc/registry/auth.json".to_string(), "push".to_string()),
+            (format!("{CLIENT_TLS_DIR}/ca.crt"), "ca".to_string()),
+        ],
+        private_files: vec!["/etc/registry/auth.json".to_string()],
+        plain_env: vec![(
+            ENV_AGENT_SERVERS.to_string(),
+            crucible_contract::agent_servers::encode(&[git_server]).expect("encode"),
+        )],
+        ..Default::default()
+    };
+    delivery.git_token = Some(crate::secrets::deliver::GitToken {
+        key: "gh".to_string(),
+        binding_id: "b".to_string(),
+        secret_id: "s".to_string(),
+        minted: false,
+    });
+    crate::secrets::deliver::stamp(&mut pod, "crucible-run-test-secrets", &delivery);
+    crate::runs::workpod::git_sidecar::add(&mut pod, "crucible-run-test-secrets", &delivery)
+        .expect("git sidecar");
+
+    let loop_container = &pod.spec.as_ref().expect("spec").containers[0];
+    let extra_private: Vec<std::path::PathBuf> = loop_container
+        .env
+        .iter()
+        .flatten()
+        .find(|e| e.name == crucible_contract::ENV_PRIVATE_PATHS)
+        .and_then(|e| e.value.as_deref())
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+    let confinement =
+        Confinement::engine(std::path::Path::new("/opt/crucible/domains/a/state"), None)
+            .deny(extra_private);
+    let public = [std::path::Path::new(crucible_contract::git::CA_DIR)];
+    let mounts: Vec<&str> = loop_container
+        .volume_mounts
+        .iter()
+        .flatten()
+        .map(|m| m.mount_path.as_str())
+        .collect();
+    for expected in [
+        "/etc/registry/auth.json",
+        "/etc/crucible/gateway-tls/ca.crt",
+        crucible_contract::git::SHARED_DIR,
+        crucible_contract::git::CA_DIR,
+    ] {
+        assert!(mounts.contains(&expected), "{expected} missing: {mounts:?}");
+    }
+    for mount in mounts {
+        let path = std::path::Path::new(mount);
+        assert!(
+            confinement.covers(path) || public.iter().any(|p| path.starts_with(p)),
+            "{mount} stamped onto loop pod is neither private to the engine nor listed as public"
+        );
+    }
+}

@@ -65,6 +65,8 @@ pub const ENV_POD_TOKEN: &str = "CRUCIBLE_POD_TOKEN";
 /// segment its pack and transcript upload under.
 pub const ENV_POD_NAME: &str = "CRUCIBLE_POD_NAME";
 
+pub const ENV_PRIVATE_PATHS: &str = "CRUCIBLE_PRIVATE_PATHS";
+
 #[cfg(test)]
 mod tests {
     use crate::markers::{RUN_SESSION_ECHO_MARKER, parse_session_echo};

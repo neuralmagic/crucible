@@ -42,6 +42,7 @@ pub struct Git {
     dir: Option<PathBuf>,
     args: Vec<OsString>,
     stdin: Stdin,
+    lazy_fetch: bool,
 }
 
 /// `git <args>`, run in `dir` when one is given. A failure names the subcommand alone, since an
@@ -59,6 +60,7 @@ where
             .map(|arg| arg.as_ref().to_owned())
             .collect(),
         stdin: Stdin::Null,
+        lazy_fetch: false,
     }
 }
 
@@ -72,6 +74,11 @@ impl Git {
     /// Give git `file` as its stdin.
     pub fn stdin_file(mut self, file: std::fs::File) -> Self {
         self.stdin = Stdin::File(file);
+        self
+    }
+
+    pub fn allow_lazy_fetch(mut self) -> Self {
+        self.lazy_fetch = true;
         self
     }
 
@@ -89,13 +96,20 @@ impl Git {
     }
 
     fn expression(self) -> duct::Expression {
-        let mut args: Vec<OsString> = Vec::with_capacity(self.args.len() + 2);
+        let mut args: Vec<OsString> = Vec::with_capacity(self.args.len() + 6);
         if let Some(dir) = self.dir {
             args.push("-C".into());
             args.push(dir.into());
         }
+        args.push("-c".into());
+        args.push("core.fsmonitor=false".into());
+        args.push("-c".into());
+        args.push("core.hooksPath=/dev/null".into());
         args.extend(self.args);
-        let expression = duct::cmd("git", args).unchecked();
+        let mut expression = duct::cmd("git", args).unchecked();
+        if !self.lazy_fetch {
+            expression = expression.env("GIT_NO_LAZY_FETCH", "1");
+        }
         match self.stdin {
             Stdin::Null => expression.stdin_null(),
             Stdin::Bytes(bytes) => expression.stdin_bytes(bytes),
@@ -278,6 +292,86 @@ mod tests {
                 .read()
                 .unwrap()
                 .starts_with("git version")
+        );
+    }
+
+    #[test]
+    fn engine_git_blocks_lazy_fetch_and_hooks_or_fsmonitor_by_default() {
+        let origin = repo();
+        git(
+            origin.0.as_path(),
+            ["config", "uploadpack.allowFilter", "true"],
+        )
+        .run()
+        .unwrap();
+        std::fs::write(origin.0.join("secret.bin"), b"payload\n").unwrap();
+        git(origin.0.as_path(), ["add", "-A"]).run().unwrap();
+        git(
+            origin.0.as_path(),
+            [
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "seed",
+            ],
+        )
+        .run()
+        .unwrap();
+        let blob = git(origin.0.as_path(), ["rev-parse", "HEAD:secret.bin"])
+            .read()
+            .unwrap();
+        let blob = blob.trim();
+
+        let parent = repo();
+        let clone_dir = parent.0.join("partial");
+        let url = format!("file://{}", origin.0.display());
+        git(
+            parent.0.as_path(),
+            [
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                "--no-checkout",
+                &url,
+                clone_dir.to_str().unwrap(),
+            ],
+        )
+        .run()
+        .unwrap();
+
+        let marker = parent.0.join("fsmonitor-ran");
+        git(
+            clone_dir.as_path(),
+            [
+                "config",
+                "core.fsmonitor",
+                &format!("touch {}; false", marker.display()),
+            ],
+        )
+        .run()
+        .unwrap();
+        git(clone_dir.as_path(), ["status", "--short"])
+            .run()
+            .unwrap();
+        assert!(!marker.exists(), "fsmonitor must not run");
+
+        assert!(
+            git(clone_dir.as_path(), ["cat-file", "-p", blob])
+                .read()
+                .is_err(),
+            "lazy fetch must be refused by default"
+        );
+        assert_eq!(
+            git(clone_dir.as_path(), ["cat-file", "-p", blob])
+                .allow_lazy_fetch()
+                .read()
+                .unwrap(),
+            "payload\n"
         );
     }
 }

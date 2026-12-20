@@ -154,7 +154,7 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
             };
             let tokens = match task.task {
                 TaskKind::Command { .. } | TaskKind::Evaluate { .. } => {
-                    match task_tokens(&args.workflow_servers, &task.name.0) {
+                    match task_tokens(&paths.engine_state, &args.workflow_servers, &task.name.0) {
                         Ok(tokens) => tokens,
                         Err(e) => {
                             return Attempt::transport(TransportCause::Other, e.to_string());
@@ -175,6 +175,7 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
                     .map(|t| t.servers().to_vec())
                     .unwrap_or_default(),
                 model_route: Some(crate::plan::route::model_attempt_from_env),
+                confine: Some(crate::plan::confine::Confinement::for_paths(paths)),
             };
             return if task.in_prepared_worktree() {
                 shell.run_in_prepared_worktree(task, inputs, deadline, lane)

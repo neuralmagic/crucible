@@ -42,35 +42,20 @@ pub const MAX_CAPTURED_BYTES: u64 = 256 * 1024 * 1024;
 /// component and a second name is refused outright, for the same reason the pack's own paths are:
 /// resolving a path cannot see a hard link.
 pub fn confined(workspace: &Path, declared: &str) -> Result<PathBuf, String> {
-    let mut path = workspace.to_path_buf();
-    for component in Path::new(declared).components() {
-        let std::path::Component::Normal(component) = component else {
-            return Err(format!(
-                "declared file {declared:?} is not workspace-relative"
-            ));
-        };
-        path.push(component);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!("declared file {declared:?} traverses a symlink"));
+    crucible_contract::confined::resolve(workspace, Path::new(declared)).map_err(
+        |error| match error {
+            crucible_contract::confined::ConfineError::NotRelative { .. } => {
+                format!("declared file {declared:?} is not workspace-relative")
             }
-            Ok(metadata) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if metadata.is_file() && metadata.nlink() > 1 {
-                        return Err(format!(
-                            "declared file {declared:?} has {} names; a captured file has one",
-                            metadata.nlink()
-                        ));
-                    }
-                }
-                let _ = metadata;
+            crucible_contract::confined::ConfineError::Symlink { .. } => {
+                format!("declared file {declared:?} traverses a symlink")
             }
-            Err(_) => {}
-        }
-    }
-    Ok(path)
+            crucible_contract::confined::ConfineError::HardLink { links, .. } => {
+                format!("declared file {declared:?} has {links} names; a captured file has one")
+            }
+            other => other.to_string(),
+        },
+    )
 }
 
 /// The mode the engine gives a captured file, regardless of what the source carried. A
@@ -515,7 +500,7 @@ fn run_attempt_inner<D: Dispatch>(
         if let Err(e) = materialize_inputs(&paths.state, &worktree, staged, param_files) {
             return Attempt::transport(TransportCause::Workspace, e);
         }
-        let root = Paths::for_worktree(worktree, paths.skills.clone());
+        let root = Paths::for_worktree(worktree, paths.engine_state.clone(), paths.skills.clone());
         let _ = std::fs::create_dir_all(&root.state);
         let before = PriorContents::of(&root.workspace, &task.emits_files);
         let attempt_out = prepare_and_run(dispatch, frozen_injects, &root, task, job);
@@ -582,7 +567,11 @@ fn run_attempt_inner<D: Dispatch>(
     if let Err(e) = materialize_inputs(&paths.state, &worktree, staged, param_files) {
         return Attempt::transport(TransportCause::Workspace, e);
     }
-    let iso = Paths::for_worktree(worktree.clone(), paths.skills.clone());
+    let iso = Paths::for_worktree(
+        worktree.clone(),
+        paths.engine_state.clone(),
+        paths.skills.clone(),
+    );
     let _ = std::fs::create_dir_all(&iso.state);
     let before = PriorContents::of(&iso.workspace, &task.emits_files);
     let attempt_out = prepare_and_run(dispatch, frozen_injects, &iso, task, job);

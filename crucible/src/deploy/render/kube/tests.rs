@@ -3581,3 +3581,104 @@ fn the_playbook_wrapper_stops_resuming_after_its_bound() {
         (MAX_PLAYBOOK_STARTS + 1).to_string()
     );
 }
+
+#[test]
+fn every_credential_the_loop_pod_mounts_is_private_to_the_engine() {
+    let mut profile = k8s_profile(
+        "aws_role_arn = \"arn:aws:iam::1:role/publish\"\n\
+         state_pvc = \"shared-state\"\n\
+         [kueue]\nclusters = [\"hub\"]\nworkload_namespaces = [\"q\"]\ntls = true\n\
+         [buildit]\nnamespace = \"crucible-builds\"\n\
+         image = \"registry.example.com/buildit@sha256:1111111111111111111111111111111111111111111111111111111111111111\"\n\
+         [buildit.cache]\ntoken_secret = \"buildit-cache-token\"\n",
+    );
+    profile.cluster.loop_svid = true;
+    profile.cluster.sandbox_spiffe_socket = Some("/run/spire/agent.sock".into());
+    profile.secrets.push_authfile = Some("quay-push".into());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("crucible.toml"), "edition = 2\n").unwrap();
+    let domain_dir = dir.path().join("alpha");
+    std::fs::create_dir_all(&domain_dir).unwrap();
+    std::fs::write(domain_dir.join("crucible.toml"), "edition = 2\n").unwrap();
+    let manifest = k8s_manifest();
+    let input = RenderInput::from_manifest(&manifest, "alpha").expect("render input");
+    let yaml = render(
+        input,
+        &domain_dir,
+        "crucible.toml",
+        &profile,
+        &RenderOpts {
+            pack: Some(PackDelivery {
+                configmap_name: "alpha-pack".to_string(),
+                run_name: "alpha".to_string(),
+                inputs: BTreeMap::new(),
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("render");
+    let pod: core::Pod = yaml
+        .split("\n---\n")
+        .filter_map(|doc| serde_norway::from_str::<core::Pod>(doc).ok())
+        .find(|p| p.spec.is_some())
+        .expect("loop pod document");
+    let container = &pod.spec.unwrap().containers[0];
+    let env = |name: &str| {
+        container
+            .env
+            .iter()
+            .flatten()
+            .find(|e| e.name == name)
+            .and_then(|e| e.value.clone())
+    };
+    let socket = env(crucible_contract::task_servers::ENV_LOOP_SPIFFE_SOCKET).unwrap();
+    let domain = Path::new("/opt/crucible/domains/alpha");
+    let state = domain.join("state");
+    let confinement = crate::plan::confine::Confinement::engine(&state, Some(Path::new(&socket)));
+    let exact_public = [domain];
+    let public = [
+        Path::new(PACK_SRC_DIR),
+        Path::new(BUILDIT_BIN_DIR),
+        Path::new(crate::deploy::profile::KueueCfg::TLS_CA_MOUNT_DIR),
+    ];
+    let mounts: Vec<&str> = container
+        .volume_mounts
+        .iter()
+        .flatten()
+        .map(|m| m.mount_path.as_str())
+        .collect();
+    for expected in [
+        "/run/spire",
+        "/etc/buildit-cache",
+        "/var/run/secrets/aws",
+        "/etc/quay",
+        "/opt/crucible/domains/alpha",
+        "/opt/crucible/domains/alpha/state",
+        BUILDIT_BIN_DIR,
+    ] {
+        assert!(
+            mounts.contains(&expected),
+            "{expected} not mounted: {mounts:?}"
+        );
+    }
+    for private in [
+        state.as_path(),
+        Path::new(crate::deploy::render::gateway::CLIENT_TLS_DIR),
+        Path::new(crucible_contract::git::SHARED_DIR),
+    ] {
+        assert!(
+            confinement.covers(private),
+            "{} must be private to the engine",
+            private.display()
+        );
+    }
+    for mount in mounts {
+        let path = Path::new(mount);
+        let is_public = exact_public.contains(&path) || public.iter().any(|p| path.starts_with(p));
+        assert!(
+            confinement.covers(path) || is_public,
+            "{mount} is mounted into the loop pod but neither private to the engine nor listed as \
+             public"
+        );
+    }
+}

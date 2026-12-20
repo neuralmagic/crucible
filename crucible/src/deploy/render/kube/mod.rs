@@ -61,16 +61,16 @@ pub enum RenderError {
 /// In-pod paths fixed by the openshell-loop template (the volume mounts the renderer always emits).
 const KUBECONFIG_PATH: &str = "/etc/kube/kubeconfig";
 const PUSH_AUTHFILE_PATH: &str = "/etc/quay/push.json";
-pub(super) const PULL_AUTHFILE_PATH: &str = "/etc/containers/auth.json";
-pub(super) const FORGE_STORAGE_ROOT: &str = "/var/lib/forge";
-const KUBE_API_DIR: &str = "/var/run/kube";
-const KUBECONFIG_DIR: &str = "/etc/kube";
-const PUSH_AUTHFILE_DIR: &str = "/etc/quay";
+pub(crate) const PULL_AUTHFILE_PATH: &str = "/etc/containers/auth.json";
+pub(crate) const FORGE_STORAGE_ROOT: &str = "/var/lib/forge";
+pub(crate) const KUBE_API_DIR: &str = "/var/run/kube";
+pub(crate) const KUBECONFIG_DIR: &str = "/etc/kube";
+pub(crate) const PUSH_AUTHFILE_DIR: &str = "/etc/quay";
 /// The `crucible ps` selector every rendered loop pod carries, so listing needs no per-domain wiring.
 /// The shared `key=value` literal lives in `crucible-contract` (both crates select on it).
 pub use crucible_contract::MANAGED_BY_SELECTOR as MANAGED_BY_LABEL;
 /// Mount + file for the IRSA web-identity token (publish-on-keep, the gateway's sandbox role).
-const AWS_TOKEN_DIR: &str = "/var/run/secrets/aws";
+pub(crate) const AWS_TOKEN_DIR: &str = "/var/run/secrets/aws";
 const AWS_TOKEN_PATH: &str = AWS_WEB_IDENTITY_TOKEN_PATH;
 
 /// Options that vary per render invocation (not per cluster). `Default` is a manual

@@ -79,6 +79,10 @@ impl Allow {
         loaded.as_ref().ok_or(Refused::NoBound)
     }
 
+    pub async fn latch(&self) -> bool {
+        matches!(self.load().await, Ok(_) | Err(Refused::NoBound))
+    }
+
     fn not_yet(&self, reason: String) -> Refused {
         Refused::NotYet {
             path: self.file.display().to_string(),
@@ -144,5 +148,63 @@ impl Allow {
     /// Whether this run opened the pull request with GraphQL node id `id`.
     pub fn opened_node(&self, id: &str) -> bool {
         self.created.lock().is_ok_and(|c| c.nodes.contains(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::allow::Allow;
+    use crucible_contract::git::Bounds;
+    use crucible_contract::outputs::{
+        BoundSource, OUTPUTS_WIRE_VERSION, OutputKind, ResolvedOutput, ResolvedOutputs,
+        ResolvedTarget,
+    };
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn latching_bounds_freezes_them_against_later_file_writes() {
+        let dir = std::env::temp_dir().join(format!("crucible-git-latch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        let file = dir.join("bounds.json");
+        let allow = Allow::new(file.clone());
+        assert!(!allow.latch().await);
+
+        let initial = Bounds {
+            outputs: ResolvedOutputs {
+                version: OUTPUTS_WIRE_VERSION,
+                outputs: vec![ResolvedOutput {
+                    kind: OutputKind::DraftPr,
+                    count: 1,
+                    target: Some(ResolvedTarget::Fixed {
+                        fixed: "org/allowed".to_string(),
+                    }),
+                    source: BoundSource::Manifest,
+                }],
+            },
+            params: BTreeMap::new(),
+        };
+        std::fs::write(&file, serde_json::to_vec(&initial).expect("json")).expect("write");
+        assert!(allow.latch().await);
+
+        let widened = Bounds {
+            outputs: ResolvedOutputs {
+                version: OUTPUTS_WIRE_VERSION,
+                outputs: vec![ResolvedOutput {
+                    kind: OutputKind::DraftPr,
+                    count: 99,
+                    target: Some(ResolvedTarget::Fixed {
+                        fixed: "org/other".to_string(),
+                    }),
+                    source: BoundSource::Manifest,
+                }],
+            },
+            params: BTreeMap::new(),
+        };
+        std::fs::write(&file, serde_json::to_vec(&widened).expect("json")).expect("overwrite");
+
+        assert!(allow.repo("org/allowed").await.is_ok());
+        assert!(allow.repo("org/other").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

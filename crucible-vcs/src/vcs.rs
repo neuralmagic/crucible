@@ -259,6 +259,7 @@ fn commit_patch(
                     &commit,
                 ],
             )
+            .allow_lazy_fetch()
             .read_bytes()
             .context("render patch")
         }

@@ -1,0 +1,21 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-RETURNED-FILES"
+title = "Command task confinement"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A command or evaluate task runs code the agent may have written: a build, a test suite, or a file planted beside a pack's own tools. It MUST therefore not reach what the engine holds and the agent does not.
+
+On Linux the engine MUST start each such task under a Landlock domain that grants everything the engine process could open except:
+
+- the engine's state directory, other than the task's own working directory inside it;
+- the sandbox gateway's client credentials;
+- each credential the controller mounts into the engine container, and each credential gated on a variable unless the task's environment carries that variable.
+
+Directories that lead to a denied path MAY stay listable. The task MUST NOT keep `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`, or `CAP_PERFMON`, and the engine process MUST NOT be dumpable, so the task cannot read the engine's memory or environment. On Linux 6.12 and later the domain MUST also scope signals and abstract unix sockets. A kernel without Landlock MUST be reported in the run log for each task it leaves unconfined.
+
+The engine MUST know these mount paths from the same definitions the controller renders them from, with no configuration passed between the two: the cluster token and kubeconfig gated on `KUBECONFIG`, registry authfiles on the variable that names them, the web-identity token on `AWS_WEB_IDENTITY_TOKEN_FILE`, and the build cache token always denied. The workload identity socket's directory MUST be denied, taken from the socket path the engine already reads. A mount the controller adds MUST be classified as private or public, or the build fails."""

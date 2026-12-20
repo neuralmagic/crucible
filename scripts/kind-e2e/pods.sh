@@ -172,14 +172,21 @@ fired K k-cursor "$SCHEDULE" inputs
 pass "[K] the cursor file rode the inputs key over the pack's default"
 
 schedule k-statecursor state/cursor.json
+STATECURSOR_SCHEDULE="$SCHEDULE"
 fired K-state k-statecursor "$SCHEDULE" inputs
 [ "$(listing "$WORK/inputs-K-state.tar.gz")" = state/cursor.json ] || fail "[K] the inputs key holds $(listing "$WORK/inputs-K-state.tar.gz")"
 pass "[K] an injected cursor under state/ reached the run"
 
 schedule k-runstate state/cursor.json
-RUNSTATE_SCHEDULE="$SCHEDULE"
-fired K-runstate k-runstate "$SCHEDULE" inputs
-pass "[K] a cursor under state/ reached the run's state dir"
+prev=$(newest_launch k-runstate schedule)
+sql -c "UPDATE playbook_schedules SET cursor_value = '{\"n\":7}', next_due_at = '2000-01-01T00:00:00Z' WHERE id = '$SCHEDULE'"
+wait_for 60 "k-runstate's scheduled launch" new_launch k-runstate schedule "$prev"
+KEY=$(newest_launch k-runstate schedule)
+settle K-runstate "$KEY"
+reason=$(jq -r '.launch.parked_reason // empty' "$WORK/run-K-runstate.json")
+[ "$STATUS" = parked ] && grep -q 'Permission denied' <<<"$reason" ||
+    fail "[K-runstate] expected Landlock denial on ../state/cursor.json, got '$STATUS': $reason"
+pass "[K] a command task cannot read ../state/cursor.json directly out of engine state"
 
 log "[K] firing a draft-head schedule"
 api PUT /api/config/overrides '{"allow_draft_head_schedules":true,"justification":"kind e2e"}'
@@ -218,8 +225,95 @@ spec:
 YAML
 CONTROLLER_ENV=()
 start_controller "$WORK/profile-state.toml"
-fired K-pvc k-runstate "$RUNSTATE_SCHEDULE" inputs
+fired K-pvc k-statecursor "$STATECURSOR_SCHEDULE" inputs
 pass "[K] a cursor under state/ reached the run over a run-state claim"
+
+# ---- scenario CF ---------------------------------------------------------------------------
+log "[CF] verifying Landlock confinement inside real loop pods (shared, worktree, and gated env)"
+mkdir -p "$WORK/cf-denied" "$WORK/cf-kube"
+cat >"$WORK/cf-denied/crucible.toml" <<'TOML'
+edition = 2
+
+[workspace]
+setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=e2e@example.com -c user.name=e2e -c commit.gpgsign=false commit -q --allow-empty -m baseline"
+inject = ["probe.sh"]
+
+[agent]
+backend = "command"
+agent_cmd = "true"
+goal = "Prove Landlock confines shared and isolated tasks."
+
+[workflow]
+type = "playbook"
+file = "workflow.star"
+TOML
+cat >"$WORK/cf-denied/workflow.star" <<'STAR'
+shared = command(name = "shared", run = "sh probe.sh shared")
+iso = command(name = "iso", run = "sh probe.sh iso", depends_on = [shared], isolated = True)
+workflow(type = "playbook", tasks = [shared, iso], result = iso)
+STAR
+cat >"$WORK/cf-denied/probe.sh" <<'SH'
+#!/bin/sh
+set -eu
+mode="$1"
+echo ok > "own-${mode}.txt"
+test "$(cat "own-${mode}.txt")" = ok
+if [ "$mode" = "shared" ]; then
+    state_file="../state/session.jsonl"
+else
+    state_file="../../session.jsonl"
+fi
+! cat "$state_file" >/dev/null 2>&1
+! cat /var/run/kube/token >/dev/null 2>&1
+! cat /etc/kube/kubeconfig >/dev/null 2>&1
+! cat "/proc/$PPID/environ" >/dev/null 2>&1
+grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
+! mkdir -p "$HOME/.config/openshell" 2>/dev/null
+! mkdir -p "$HOME/.local/state/openshell" 2>/dev/null
+echo '{"ok":true}'
+SH
+
+cat >"$WORK/cf-kube/crucible.toml" <<'TOML'
+edition = 2
+
+[workspace]
+inject = ["probe.sh"]
+
+[agent]
+backend = "command"
+agent_cmd = "true"
+goal = "Prove KUBECONFIG opens gated kube mounts while engine state stays denied."
+
+[workflow]
+type = "playbook"
+file = "workflow.star"
+env = ["KUBECONFIG"]
+TOML
+cat >"$WORK/cf-kube/workflow.star" <<'STAR'
+check = command(name = "check", run = "sh probe.sh")
+workflow(type = "playbook", tasks = [check], result = check)
+STAR
+cat >"$WORK/cf-kube/probe.sh" <<'SH'
+#!/bin/sh
+set -eu
+cat /etc/kube/kubeconfig >/dev/null
+cat /var/run/kube/token >/dev/null
+! cat ../state/session.jsonl >/dev/null 2>&1
+! cat "/proc/$PPID/environ" >/dev/null 2>&1
+echo '{"ok":true}'
+SH
+
+new_draft "$DRAFT-cf-denied" "$WORK/cf-denied"
+launch CF-denied draft-launch "$DRAFT-cf-denied"
+settle CF-denied "$KEY"
+expect_finished CF-denied
+pass "[CF] shared and isolated worktree tasks are confined from state, kube mounts, gateway dirs, and engine /proc"
+
+new_draft "$DRAFT-cf-kube" "$WORK/cf-kube"
+launch CF-kube draft-launch "$DRAFT-cf-kube"
+settle CF-kube "$KEY"
+expect_finished CF-kube
+pass "[CF] declaring KUBECONFIG opens kube mounts while state and engine /proc remain denied"
 
 # ---- scenario Y ----------------------------------------------------------------------------
 stop_controller
