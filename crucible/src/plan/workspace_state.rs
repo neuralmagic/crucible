@@ -597,10 +597,8 @@ pub fn rebuild_block_worktree(
     })?;
     crucible_vcs::git_memory::replay(&root, &memory.commits)
         .map_err(|e| format!("replaying {name}'s remembered commits failed: {e:#}"))?;
-    for commit in &memory.commits {
-        crate::plan::git_memory::append_block_memory(state, name, commit)
-            .map_err(|e| format!("re-recording {name}'s remembered commits failed: {e}"))?;
-    }
+    crate::plan::git_memory::seed_block_memory(state, name, memory)
+        .map_err(|e| format!("re-recording {name}'s remembered git memory failed: {e}"))?;
     let checkpoint = crucible_vcs::vcs::head_sha(&root)
         .map_err(|e| format!("reading the rebuilt block worktree {name}'s head failed: {e:#}"))?;
     let tmp = marker.with_extension("checkpoint.tmp");

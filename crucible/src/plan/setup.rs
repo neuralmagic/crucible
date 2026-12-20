@@ -301,6 +301,10 @@ pub fn restore_for_rerun(
                 reason,
             })?;
     }
+    for (name, memory) in &evidence.carried_blocks {
+        crate::plan::git_memory::seed_block_memory(state, name, memory)
+            .with_context(|| format!("carrying forward block worktree {name}'s git memory"))?;
+    }
     Ok(base)
 }
 

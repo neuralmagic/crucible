@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crucible_contract::path::{Key, PathError, TaskPath};
+use crucible_contract::path::{Component, Key, PathError, TaskPath};
 use crucible_contract::session::SessionEvent;
 use crucible_vcs::git_memory::TaskCommit;
 
@@ -79,6 +79,16 @@ fn digests(plan: &ValidPlan, with_params: bool) -> BTreeMap<TaskName, String> {
     out
 }
 
+fn block_header(task: &Task) -> Task {
+    let mut header = task.clone();
+    if let TaskKind::Block(ref mut block) = header.task {
+        block.task.clear();
+        block.catch.clear();
+        block.ensure.clear();
+    }
+    header
+}
+
 pub fn nested_digests(plan: &ValidPlan) -> BTreeMap<String, String> {
     let placed = plan.walk();
     let every: BTreeSet<&str> = placed.iter().map(|p| p.path.as_str()).collect();
@@ -86,12 +96,28 @@ pub fn nested_digests(plan: &ValidPlan) -> BTreeMap<String, String> {
         .into_iter()
         .map(|(name, digest)| (name.0, digest))
         .collect();
-    for p in placed.iter().filter(|p| p.parent.is_some()) {
-        let deps = p.task.depends_on.iter().map(|dep| {
-            resolve_path(&every, p.parent.as_deref(), dep).and_then(|path| out.get(&path))
-        });
-        let digest = digest(plan, p.task, true, deps);
-        out.insert(p.path.clone(), digest);
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for p in &placed {
+        let parent_header = p
+            .parent
+            .as_deref()
+            .and_then(|parent| headers.get(parent))
+            .cloned();
+        if p.task.block().is_some() {
+            let header = block_header(p.task);
+            let deps =
+                std::iter::once(parent_header.as_ref()).chain(references(p.task).map(|dep| {
+                    resolve_path(&every, p.parent.as_deref(), dep).and_then(|path| out.get(&path))
+                }));
+            headers.insert(p.path.clone(), digest(plan, &header, true, deps));
+        }
+        if p.parent.is_some() {
+            let deps =
+                std::iter::once(parent_header.as_ref()).chain(references(p.task).map(|dep| {
+                    resolve_path(&every, p.parent.as_deref(), dep).and_then(|path| out.get(&path))
+                }));
+            out.insert(p.path.clone(), digest(plan, p.task, true, deps));
+        }
     }
     out
 }
@@ -186,11 +212,6 @@ pub enum RerunError {
     InstanceNamed { name: String, node: String },
     #[error("--from names {name:?}, inside a block that loops; name {block}, which reruns whole")]
     LoopingBlock { name: String, block: String },
-    #[error(
-        "--from names {name:?}, a task deeper than a block's own body; name {outer}, which \
-         reruns the block it sits in whole"
-    )]
-    NestedTooDeep { name: String, outer: String },
     #[error(
         "--from names {name:?}, an instance of {block} the parent run did not open; it opened \
          {opened}"
@@ -345,115 +366,175 @@ fn references(t: &Task) -> impl Iterator<Item = &TaskName> + '_ {
         )
 }
 
-/// One `--from` name: a main-graph task, or a task inside a block's body.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Selection {
-    Main(TaskName),
-    Inside {
-        block: TaskName,
-        /// The instance's key; `None` names the task in every instance the parent opened.
-        instance: Option<String>,
-        /// The body task; `None` selects the instance whole.
-        task: Option<TaskName>,
-    },
+struct Hop {
+    name: TaskName,
+    instance: Option<String>,
 }
 
-/// Read one `--from` name against the plan and the parent, refusing a name that selects
-/// nothing or selects what a rerun reruns as a unit.
+/// One `--from` name: a main-graph task, or a path into a block's body at any non-looping depth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Selection {
+    hops: Vec<Hop>,
+}
+
+impl Selection {
+    fn main_task(&self) -> Option<&TaskName> {
+        (self.hops.len() == 1 && self.hops[0].instance.is_none()).then_some(&self.hops[0].name)
+    }
+
+    fn root(&self) -> &TaskName {
+        &self.hops[0].name
+    }
+}
+
+fn held(status: Option<&TaskStatus>) -> bool {
+    matches!(status, Some(TaskStatus::Pass | TaskStatus::NotTaken))
+}
+
 fn selection(plan: &ValidPlan, parent: &Parent, name: &TaskName) -> Result<Selection, RerunError> {
     if plan.get(name).is_some() {
-        return Ok(Selection::Main(name.clone()));
+        return Ok(Selection {
+            hops: vec![Hop {
+                name: name.clone(),
+                instance: None,
+            }],
+        });
     }
     let path =
         TaskPath::parse(name.as_str(), is_block(plan)).map_err(|source| RerunError::BadPath {
             name: name.0.clone(),
             source,
         })?;
-    let components: Vec<_> = path.components().collect();
-    let first = &components[0];
-    let Some(task) = plan.get(&TaskName(first.name.clone())) else {
-        return Err(RerunError::UnknownTask(name.0.clone()));
-    };
-    let Some(blockdef) = task.block() else {
-        return Err(RerunError::InstanceNamed {
-            name: name.0.clone(),
-            node: first.name.clone(),
-        });
-    };
-    if blockdef.looping.is_some() {
-        return Err(RerunError::LoopingBlock {
-            name: name.0.clone(),
-            block: first.name.clone(),
-        });
-    }
-    if task.stage != Stage::Iteration {
-        return Err(RerunError::UnknownTask(name.0.clone()));
-    }
-    let instance = match &first.key {
-        None => None,
-        Some(Key::Item(key)) => Some(key.clone()),
-        Some(Key::Round(_)) => {
-            return Err(RerunError::LoopingBlock {
-                name: name.0.clone(),
-                block: first.name.clone(),
-            });
+    let components: Vec<Component> = path.components().cloned().collect();
+    let mut hops = Vec::with_capacity(components.len());
+    let mut template_prefix: Option<String> = None;
+    for (i, c) in components.iter().enumerate() {
+        let is_last = i + 1 == components.len();
+        let template = match &template_prefix {
+            None => c.name.clone(),
+            Some(prefix) => format!("{prefix}/{}", c.name),
+        };
+        let Some(task) = plan.by_template(&template) else {
+            return Err(RerunError::UnknownTask(name.0.clone()));
+        };
+        if i == 0 && task.stage != Stage::Iteration {
+            return Err(RerunError::UnknownTask(name.0.clone()));
         }
-    };
-    if components.len() == 1 {
-        if instance.is_some() && !opened(parent, plan, &first.name, instance.as_deref()) {
-            return Err(unknown_instance(name, &first.name, parent, plan));
+        match task.block() {
+            None => {
+                if !is_last || c.key.is_some() {
+                    return Err(RerunError::InstanceNamed {
+                        name: name.0.clone(),
+                        node: template,
+                    });
+                }
+                hops.push(Hop {
+                    name: TaskName(c.name.clone()),
+                    instance: None,
+                });
+            }
+            Some(blockdef) => {
+                if blockdef.looping.is_some() {
+                    if !is_last || c.key.is_some() {
+                        return Err(RerunError::LoopingBlock {
+                            name: name.0.clone(),
+                            block: template,
+                        });
+                    }
+                    hops.push(Hop {
+                        name: TaskName(c.name.clone()),
+                        instance: None,
+                    });
+                } else {
+                    let instance = match &c.key {
+                        None => None,
+                        Some(Key::Item(key)) => Some(key.clone()),
+                        Some(Key::Round(_)) => {
+                            return Err(RerunError::LoopingBlock {
+                                name: name.0.clone(),
+                                block: template,
+                            });
+                        }
+                    };
+                    hops.push(Hop {
+                        name: TaskName(c.name.clone()),
+                        instance,
+                    });
+                }
+            }
         }
-        return Ok(Selection::Inside {
-            block: TaskName(first.name.clone()),
-            instance,
-            task: None,
-        });
+        template_prefix = Some(template);
     }
-    if components.len() > 2 {
-        return Err(RerunError::NestedTooDeep {
-            name: name.0.clone(),
-            outer: format!("{}/{}", first.name, components[1].name),
-        });
+
+    let check_len = if hops.last().is_some_and(|h| h.instance.is_some()) {
+        hops.len()
+    } else {
+        hops.len().saturating_sub(1)
+    };
+    if check_len > 0 {
+        for depth in 1..=check_len {
+            let prefix_hops = &hops[..depth];
+            let need_opened = depth < hops.len() || prefix_hops[depth - 1].instance.is_some();
+            if need_opened && !opened_path(parent, plan, prefix_hops, depth < hops.len()) {
+                return Err(unknown_instance_at(name, prefix_hops, parent, plan));
+            }
+        }
     }
-    let last = &components[1];
-    let member = format!("{}/{}", first.name, last.name);
-    if last.key.is_some() {
-        return Err(RerunError::InstanceNamed {
-            name: name.0.clone(),
-            node: member,
-        });
-    }
-    if plan.by_template(&member).is_none() {
-        return Err(RerunError::UnknownTask(name.0.clone()));
-    }
-    if !opened(parent, plan, &first.name, instance.as_deref()) {
-        return Err(unknown_instance(name, &first.name, parent, plan));
-    }
-    Ok(Selection::Inside {
-        block: TaskName(first.name.clone()),
-        instance,
-        task: Some(TaskName(last.name.clone())),
-    })
+    Ok(Selection { hops })
 }
 
-/// Whether the parent opened block `block` — the instance `instance`, when named.
-fn opened(parent: &Parent, plan: &ValidPlan, block: &str, instance: Option<&str>) -> bool {
+fn component_matches_hop(comp: &Component, hop: &Hop) -> bool {
+    comp.name == hop.name.0
+        && hop
+            .instance
+            .as_deref()
+            .is_none_or(|key| matches!(&comp.key, Some(Key::Item(opened)) if opened == key))
+}
+
+fn opened_path(parent: &Parent, plan: &ValidPlan, hops: &[Hop], has_child: bool) -> bool {
     parent.rows.iter().any(|event| {
         let SessionEvent::TaskResult { task, .. } = event else {
             return false;
         };
-        TaskPath::parse(task, is_block(plan)).is_ok_and(|path| {
-            path.components().next().is_some_and(|c| {
-                c.name == block
-                    && instance.is_none_or(
-                        |key| matches!(&c.key, Some(Key::Item(opened)) if opened == key),
-                    )
-            })
-        })
+        let Ok(path) = TaskPath::parse(task, is_block(plan)) else {
+            return false;
+        };
+        let comps: Vec<&Component> = path.components().collect();
+        if comps.len() < hops.len() {
+            return false;
+        }
+        if !hops
+            .iter()
+            .enumerate()
+            .all(|(i, hop)| component_matches_hop(comps[i], hop))
+        {
+            return false;
+        }
+        if has_child {
+            comps.len() > hops.len() || comps[hops.len() - 1].key.is_some()
+        } else {
+            true
+        }
     })
 }
 
-fn unknown_instance(name: &TaskName, block: &str, parent: &Parent, plan: &ValidPlan) -> RerunError {
+fn unknown_instance_at(
+    name: &TaskName,
+    hops: &[Hop],
+    parent: &Parent,
+    plan: &ValidPlan,
+) -> RerunError {
+    let depth = hops.len() - 1;
+    let block = hops
+        .iter()
+        .enumerate()
+        .map(|(i, h)| match (&h.instance, i == depth) {
+            (Some(k), false) => format!("{}[{k}]", h.name.0),
+            _ => h.name.0.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("/");
     let mut opened: BTreeSet<String> = BTreeSet::new();
     for event in &parent.rows {
         let SessionEvent::TaskResult { task, .. } = event else {
@@ -462,16 +543,30 @@ fn unknown_instance(name: &TaskName, block: &str, parent: &Parent, plan: &ValidP
         let Ok(path) = TaskPath::parse(task, is_block(plan)) else {
             continue;
         };
-        let Some(first) = path.components().next() else {
+        let comps: Vec<&Component> = path.components().collect();
+        if comps.len() <= depth {
             continue;
-        };
-        if first.name == block && (first.key.is_some() || path.components().count() > 1) {
-            opened.insert(first.to_string());
+        }
+        if !hops[..depth]
+            .iter()
+            .enumerate()
+            .all(|(i, hop)| component_matches_hop(comps[i], hop))
+        {
+            continue;
+        }
+        let here = comps[depth];
+        if here.name == hops[depth].name.0 && (here.key.is_some() || comps.len() > depth + 1) {
+            let label = comps[..=depth]
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            opened.insert(label);
         }
     }
     RerunError::UnknownInstance {
         name: name.0.clone(),
-        block: block.to_owned(),
+        block,
         opened: if opened.is_empty() {
             "no instance of it".to_owned()
         } else {
@@ -480,42 +575,46 @@ fn unknown_instance(name: &TaskName, block: &str, parent: &Parent, plan: &ValidP
     }
 }
 
-/// What reruns inside one block the parent ran, instance by instance. A block that loops, or
-/// one whose own inputs dispatch again, has no partial reuse: its body runs whole.
+/// What reruns inside one non-looping block at any nesting depth, instance by instance.
 struct PartialBlock<'a> {
     plan: &'a ValidPlan,
-    block: TaskName,
-    /// Whether the block's executions run in a worktree of their own, whose memory a rerun
-    /// must rebuild before re-entering the instance.
+    template: String,
+    name: TaskName,
     worktree: bool,
-    /// The block's direct members, all sections, by name.
     body: BTreeMap<TaskName, Section>,
-    instances: BTreeMap<Option<String>, PartialInstance>,
+    instances: BTreeMap<Option<String>, PartialInstance<'a>>,
 }
 
-/// One instance of a block: the prefix its rows sit under, and the members that run again.
-struct PartialInstance {
+/// One instance of a partially reused block: its run prefix, settled statuses, rerunning members,
+/// and any nested partially reused blocks.
+struct PartialInstance<'a> {
     prefix: String,
+    statuses: BTreeMap<TaskName, TaskStatus>,
     rerun: BTreeSet<TaskName>,
+    nested: BTreeMap<TaskName, PartialBlock<'a>>,
+    reuses_own_worktree: bool,
 }
 
 impl<'a> PartialBlock<'a> {
     fn of(
         plan: &'a ValidPlan,
         parent: &Parent,
-        block: &TaskName,
-        rerun_main: &BTreeSet<TaskName>,
-        selections: &[Selection],
+        enclosing_prefix: &str,
+        template: &str,
+        task: &'a Task,
+        outer_rerun: &BTreeSet<String>,
+        selections: &[&[Hop]],
     ) -> Option<PartialBlock<'a>> {
-        let task = plan.get(block)?;
         let blockdef = task.block()?;
         if blockdef.looping.is_some() {
             return None;
         }
         let placed = plan.walk();
         let every: BTreeSet<&str> = placed.iter().map(|p| p.path.as_str()).collect();
+        let enclosing_template = template.rsplit_once('/').map(|(parent, _)| parent);
         let outer = |dep: &TaskName| {
-            resolve_path(&every, None, dep).is_none_or(|path| rerun_main.contains(&TaskName(path)))
+            resolve_path(&every, enclosing_template, dep)
+                .is_none_or(|path| outer_rerun.contains(&path))
         };
         if references(task).any(outer) {
             return None;
@@ -523,38 +622,39 @@ impl<'a> PartialBlock<'a> {
         let mut body: BTreeMap<TaskName, Section> = BTreeMap::new();
         for (section, _) in blockdef.lists() {
             let list = ListId::Block {
-                path: block.0.clone(),
+                path: template.to_owned(),
                 section,
             };
             for t in plan.topo_of(&list) {
                 body.insert(t.name.clone(), section);
             }
         }
-        // A block-isolated member of the body runs in a worktree of its own that the run
-        // keeps no memory of, so its parent results cannot be reused.
-        let unrecorded: BTreeSet<TaskName> = body
-            .keys()
-            .filter(|name| {
-                plan.by_template(&format!("{}/{}", block.0, name.0))
-                    .is_some_and(|t| t.isolation == Some(Isolation::Block))
-            })
-            .cloned()
-            .collect();
         let mut grouped: BTreeMap<Option<String>, Vec<&SessionEvent>> = BTreeMap::new();
         for event in &parent.rows {
-            let SessionEvent::TaskResult { task, .. } = event else {
+            let SessionEvent::TaskResult { task: row_name, .. } = event else {
                 continue;
             };
-            let Ok(path) = TaskPath::parse(task, is_block(plan)) else {
+            let Some(rest) = row_name.strip_prefix(enclosing_prefix) else {
                 continue;
             };
-            let Some(first) = path.components().next() else {
+            let scoped_here = |sub: &str| {
+                let full = match enclosing_template {
+                    Some(parent) => format!("{parent}/{sub}"),
+                    None => sub.to_owned(),
+                };
+                plan.by_template(&full).is_some_and(|t| t.block().is_some())
+            };
+            let Ok(path) = TaskPath::parse(rest, scoped_here) else {
                 continue;
             };
-            if first.name != block.0 {
+            let mut comps = path.components();
+            let Some(first) = comps.next() else {
+                continue;
+            };
+            if first.name != task.name.0 {
                 continue;
             }
-            if first.key.is_none() && path.components().count() == 1 {
+            if first.key.is_none() && comps.next().is_none() {
                 continue;
             }
             let key = match &first.key {
@@ -563,22 +663,28 @@ impl<'a> PartialBlock<'a> {
             };
             grouped.entry(key).or_default().push(event);
         }
-        let scoped = |template: &str| {
-            plan.by_template(&format!("{}/{}", block.0, template))
+        let scoped = |sub: &str| {
+            plan.by_template(&format!("{template}/{sub}"))
                 .is_some_and(|t| t.block().is_some())
         };
         let mut instances = BTreeMap::new();
         for (key, events) in grouped {
-            let prefix = match &key {
-                Some(key) => format!("{block}[{key}]/"),
-                None => format!("{block}/"),
+            let instance_name = match &key {
+                Some(key) => format!("{enclosing_prefix}{}[{key}]", task.name.0),
+                None => format!("{enclosing_prefix}{}", task.name.0),
             };
+            let prefix = format!("{instance_name}/");
             let mut statuses: BTreeMap<TaskName, TaskStatus> = BTreeMap::new();
             for event in &events {
-                let SessionEvent::TaskResult { task, status, .. } = event else {
+                let SessionEvent::TaskResult {
+                    task: row_name,
+                    status,
+                    ..
+                } = event
+                else {
                     continue;
                 };
-                let Some(local) = task.strip_prefix(&prefix) else {
+                let Some(local) = row_name.strip_prefix(&prefix) else {
                     continue;
                 };
                 let Ok(path) = TaskPath::parse(local, scoped) else {
@@ -594,38 +700,49 @@ impl<'a> PartialBlock<'a> {
                 statuses.insert(TaskName(head.name.clone()), *status);
             }
             let mut rerun: BTreeSet<TaskName> = body
-                .keys()
-                .filter(|name| statuses.get(*name) != Some(&TaskStatus::Pass))
-                .cloned()
-                .chain(unrecorded.iter().cloned())
+                .iter()
+                .filter(|(name, section)| {
+                    let member_template = format!("{template}/{}", name.0);
+                    let known = parent.nested.contains_key(&member_template);
+                    match section {
+                        Section::Task | Section::Ensure => !held(statuses.get(*name)) || !known,
+                        Section::Catch => {
+                            statuses.contains_key(*name) && !held(statuses.get(*name))
+                        }
+                    }
+                })
+                .map(|(name, _)| name.clone())
                 .collect();
-            for selection in selections {
-                let Selection::Inside {
-                    block: selected,
-                    instance,
-                    task,
-                } = selection
-                else {
+            let mut forced_members: BTreeSet<TaskName> = BTreeSet::new();
+            let mut deeper_selections: Vec<&[Hop]> = Vec::new();
+            for hops in selections {
+                let Some(first) = hops.first() else {
                     continue;
                 };
-                if selected != block
-                    || instance
+                if first.name != task.name
+                    || first
+                        .instance
                         .as_deref()
                         .is_some_and(|want| Some(want) != key.as_deref())
                 {
                     continue;
                 }
-                match task {
-                    Some(task) => {
-                        rerun.insert(task.clone());
-                    }
-                    None => rerun.extend(body.keys().cloned()),
+                let rest = &hops[1..];
+                if rest.is_empty() {
+                    rerun.extend(body.keys().cloned());
+                    forced_members.extend(body.keys().cloned());
+                } else if rest.len() == 1 && rest[0].instance.is_none() {
+                    rerun.insert(rest[0].name.clone());
+                    forced_members.insert(rest[0].name.clone());
+                } else {
+                    rerun.insert(rest[0].name.clone());
+                    deeper_selections.push(rest);
                 }
             }
-            let member = |name: &TaskName| plan.by_template(&format!("{}/{}", block.0, name.0));
+            let member = |name: &TaskName| plan.by_template(&format!("{template}/{}", name.0));
             let local = |dep: &TaskName| {
-                resolve_path(&every, Some(&block.0), dep).and_then(|path| {
-                    path.strip_prefix(&format!("{}/", block.0))
+                resolve_path(&every, Some(template), dep).and_then(|path| {
+                    path.strip_prefix(&format!("{template}/"))
                         .map(str::to_owned)
                 })
             };
@@ -642,7 +759,7 @@ impl<'a> PartialBlock<'a> {
                 }
                 for section in [Section::Task, Section::Catch, Section::Ensure] {
                     for l in plan.revise_loops_in(&ListId::Block {
-                        path: block.0.clone(),
+                        path: template.to_owned(),
                         section,
                     }) {
                         if l.body.iter().any(|t| rerun.contains(&t.name)) {
@@ -663,43 +780,116 @@ impl<'a> PartialBlock<'a> {
                         .filter(|name| body[name] != Section::Task)
                         .cloned(),
                 );
+            } else if body
+                .iter()
+                .any(|(name, section)| *section == Section::Catch && rerun.contains(name))
+            {
+                rerun.extend(
+                    body.keys()
+                        .filter(|name| body[name] == Section::Ensure)
+                        .cloned(),
+                );
             }
-            instances.insert(key, PartialInstance { prefix, rerun });
+            let mut child_outer_rerun = outer_rerun.clone();
+            for name in &rerun {
+                child_outer_rerun.insert(format!("{template}/{}", name.0));
+            }
+            let mut nested = BTreeMap::new();
+            for name in &rerun {
+                if forced_members.contains(name) {
+                    continue;
+                }
+                let member_template = format!("{template}/{}", name.0);
+                let Some(member_task) = plan.by_template(&member_template) else {
+                    continue;
+                };
+                if member_task.block().is_none() {
+                    continue;
+                }
+                if let Some(child) = PartialBlock::of(
+                    plan,
+                    parent,
+                    &prefix,
+                    &member_template,
+                    member_task,
+                    &child_outer_rerun,
+                    &deeper_selections,
+                ) {
+                    nested.insert(name.clone(), child);
+                }
+            }
+            let reuses_own_worktree = body.keys().any(|name| {
+                let Some(member_task) = member(name) else {
+                    return false;
+                };
+                if member_task.isolation == Some(Isolation::Block) {
+                    return false;
+                }
+                if !rerun.contains(name) {
+                    statuses.contains_key(name)
+                } else {
+                    nested
+                        .get(name)
+                        .is_some_and(PartialBlock::reuses_enclosing_worktree)
+                }
+            });
+            instances.insert(
+                key,
+                PartialInstance {
+                    prefix,
+                    statuses,
+                    rerun,
+                    nested,
+                    reuses_own_worktree,
+                },
+            );
         }
         Some(PartialBlock {
             plan,
-            block: block.clone(),
+            template: template.to_owned(),
+            name: task.name.clone(),
             worktree: task.isolation == Some(Isolation::Block),
             body,
             instances,
         })
     }
 
-    /// The block's members whose parent results the rerun reuses, as template paths.
-    fn reused_templates(&self) -> BTreeSet<String> {
-        let mut reused = BTreeSet::new();
-        for instance in self.instances.values() {
-            reused.extend(
-                self.body
-                    .keys()
-                    .filter(|name| !instance.rerun.contains(*name))
-                    .map(|name| format!("{}/{}", self.block.0, name.0)),
-            );
+    fn reuses_enclosing_worktree(&self) -> bool {
+        if self.worktree {
+            return false;
         }
-        reused
+        self.instances
+            .values()
+            .any(|instance| instance.reuses_own_worktree)
     }
 
-    /// Whether the parent's row `task`, whose root is this block, seeds the rerun. The block's
-    /// own row never seeds: the block dispatches again to open the instance frames, and a
-    /// reused instance's own row seeds so the block skips it without opening a frame.
+    fn collect_reused_templates(&self, reused: &mut BTreeSet<String>) {
+        for instance in self.instances.values() {
+            for name in self.body.keys() {
+                if !instance.rerun.contains(name) && instance.statuses.contains_key(name) {
+                    reused.insert(format!("{}/{}", self.template, name.0));
+                } else if let Some(child) = instance.nested.get(name) {
+                    child.collect_reused_templates(reused);
+                }
+            }
+        }
+    }
+
     fn seeds(&self, task: &str) -> bool {
         let Ok(path) = TaskPath::parse(task, is_block(self.plan)) else {
             return false;
         };
-        let mut components = path.components();
-        let Some(first) = components.next() else {
+        let components: Vec<&Component> = path.components().collect();
+        self.seeds_components(&components)
+    }
+
+    fn seeds_components(&self, components: &[&Component]) -> bool {
+        let Some(first) = components.first() else {
             return false;
         };
+        if first.name != self.name.0 {
+            return false;
+        }
         let key = first.key.as_ref().map(|key| match key {
             Key::Item(key) => key.clone(),
             Key::Round(_) => String::new(),
@@ -707,14 +897,43 @@ impl<'a> PartialBlock<'a> {
         let Some(instance) = self.instances.get(&key) else {
             return false;
         };
-        let Some(head) = components.next() else {
+        let Some(head) = components.get(1) else {
             return first.key.is_some() && instance.rerun.is_empty();
         };
         let head = TaskName(head.name.clone());
         if !self.body.contains_key(&head) {
             return false;
         }
-        instance.rerun.is_empty() || !instance.rerun.contains(&head)
+        if instance.rerun.is_empty() || !instance.rerun.contains(&head) {
+            return true;
+        }
+        instance
+            .nested
+            .get(&head)
+            .is_some_and(|child| child.seeds_components(&components[1..]))
+    }
+
+    fn collect_rerun_and_worktrees(
+        &self,
+        again: &mut BTreeSet<TaskName>,
+        worktrees: &mut BTreeSet<TaskName>,
+    ) {
+        for instance in self.instances.values() {
+            if instance.rerun.is_empty() {
+                continue;
+            }
+            let exec_name = TaskName(instance.prefix.trim_end_matches('/').to_owned());
+            again.insert(exec_name.clone());
+            if self.worktree && instance.reuses_own_worktree {
+                worktrees.insert(exec_name);
+            }
+            for name in &instance.rerun {
+                again.insert(TaskName(format!("{}{}", instance.prefix, name.0)));
+                if let Some(child) = instance.nested.get(name) {
+                    child.collect_rerun_and_worktrees(again, worktrees);
+                }
+            }
+        }
     }
 }
 
@@ -769,7 +988,7 @@ pub struct Rerun {
 }
 
 /// What a rerun rebuilds its workspace from: the parent's reused commits, the blobs its
-/// partial clone fetched, and the memory of the block worktrees it re-enters.
+/// partial clone fetched, and the memory of the block worktrees it re-enters or carries forward.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Evidence {
     /// The reused rows' commits, in the order the parent made them.
@@ -778,6 +997,7 @@ pub struct Evidence {
     pub fetched: Vec<String>,
     /// The block worktrees a rerun re-enters, by worktree name.
     pub blocks: BTreeMap<String, BlockMemory>,
+    pub carried_blocks: BTreeMap<String, BlockMemory>,
 }
 
 impl Rerun {
@@ -798,8 +1018,7 @@ impl Rerun {
         }
         for (row, r) in &self.prior.results {
             let root = root_of(row.as_str());
-            let inside = self.reused.contains(row)
-                && plan.get(&root).is_some_and(|t| t.block().is_some())
+            let inside = plan.get(&root).is_some_and(|t| t.block().is_some())
                 && r.status == TaskStatus::Pass;
             if inside && captures(plan, row) && !parent.captured(row).is_dir() {
                 return Err(RerunError::MissingEvidence(format!(
@@ -820,23 +1039,47 @@ impl Rerun {
                     commits: memory
                         .commits
                         .iter()
-                        .filter(|c| self.reused.contains(&TaskName(c.task.clone())))
+                        .filter(|c| self.prior.results.contains_key(&TaskName(c.task.clone())))
                         .cloned()
                         .collect(),
                     fetched: memory.fetched.clone(),
                 },
             );
         }
+        let worktree_templates: BTreeSet<String> = plan
+            .walk()
+            .into_iter()
+            .filter(|p| p.task.isolation == Some(Isolation::Block))
+            .map(|p| p.path)
+            .collect();
+        let mut carried_blocks = BTreeMap::new();
+        if !worktree_templates.is_empty() && !memories.is_empty() {
+            for row in self.prior.results.keys() {
+                if self.worktrees.contains(row) {
+                    continue;
+                }
+                let Ok(path) = TaskPath::parse(row.as_str(), is_block(plan)) else {
+                    continue;
+                };
+                if worktree_templates.contains(&path.template().to_string()) {
+                    let name = worktree_name(row.as_str());
+                    if let Some(memory) = memories.get(&name) {
+                        carried_blocks.entry(name).or_insert_with(|| memory.clone());
+                    }
+                }
+            }
+        }
         Ok(Evidence {
             commits: read_git_memory(&parent.dir)?
                 .into_iter()
                 .filter(|c| {
-                    self.reused.contains(&TaskName(c.task.clone()))
+                    self.prior.results.contains_key(&TaskName(c.task.clone()))
                         || self.reused.contains(&root_of(&c.task))
                 })
                 .collect(),
             fetched: read_fetched_blobs(&parent.dir)?,
             blocks,
+            carried_blocks,
         })
     }
 
@@ -881,9 +1124,10 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
         .iter()
         .map(|name| selection(plan, parent, name))
         .collect::<Result<Vec<_>, _>>()?;
-    if let Some(unknown) = selections.iter().find_map(|s| match s {
-        Selection::Main(name) if !main.contains(&name) => Some(name.0.clone()),
-        _ => None,
+    if let Some(unknown) = selections.iter().find_map(|s| {
+        s.main_task()
+            .filter(|name| !main.contains(name))
+            .map(|name| name.0.clone())
     }) {
         return Err(RerunError::UnknownTask(unknown));
     }
@@ -893,14 +1137,7 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
             .get(&name.0)
             .is_some_and(|s| *s == TaskStatus::Pass)
     };
-    let mut rerun: BTreeSet<TaskName> = selections
-        .iter()
-        .map(|s| match s {
-            Selection::Main(name) => name.clone(),
-            // a block named inside dispatches again so its frames can re-seed from the parent
-            Selection::Inside { block, .. } => block.clone(),
-        })
-        .collect();
+    let mut rerun: BTreeSet<TaskName> = selections.iter().map(|s| s.root().clone()).collect();
     rerun.extend(
         main.iter()
             .filter(|name| !passed(name) || !parent.definitions.contains_key(*name))
@@ -940,14 +1177,9 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
         .collect();
 
     let mut partial: BTreeMap<TaskName, PartialBlock> = BTreeMap::new();
-    // a block named as itself is selected whole: everything inside it dispatches again
-    let forced: BTreeSet<&TaskName> = selections
-        .iter()
-        .filter_map(|s| match s {
-            Selection::Main(name) => Some(name),
-            _ => None,
-        })
-        .collect();
+    let forced: BTreeSet<&TaskName> = selections.iter().filter_map(Selection::main_task).collect();
+    let outer_rerun: BTreeSet<String> = rerun_main.iter().map(|n| n.0.clone()).collect();
+    let selection_slices: Vec<&[Hop]> = selections.iter().map(|s| s.hops.as_slice()).collect();
     for block in rerun_main
         .iter()
         .filter(|name| plan.get(name).is_some_and(|t| t.block().is_some()))
@@ -955,21 +1187,33 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
         if forced.contains(block) {
             continue;
         }
-        if let Some(built) = PartialBlock::of(plan, parent, block, &rerun_main, &selections) {
+        let Some(task) = plan.get(block) else {
+            continue;
+        };
+        if let Some(built) = PartialBlock::of(
+            plan,
+            parent,
+            "",
+            &block.0,
+            task,
+            &outer_rerun,
+            &selection_slices,
+        ) {
             partial.insert(block.clone(), built);
         }
     }
     if !partial.is_empty() {
         let nested = nested_digests(plan);
+        let mut templates = BTreeSet::new();
         for built in partial.values() {
-            changed.extend(
-                built
-                    .reused_templates()
-                    .into_iter()
-                    .filter(|template| nested.get(template) != parent.nested.get(template))
-                    .map(TaskName),
-            );
+            built.collect_reused_templates(&mut templates);
         }
+        changed.extend(
+            templates
+                .into_iter()
+                .filter(|template| nested.get(template) != parent.nested.get(template))
+                .map(TaskName),
+        );
     }
     if !changed.is_empty() {
         return Err(RerunError::DefinitionsChanged(changed));
@@ -1004,26 +1248,17 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
     }
 
     let mut reused = reused_main.clone();
-    reused.extend(prior.results.keys().cloned());
+    for name in prior.results.keys() {
+        if selection(plan, parent, name).is_ok() {
+            reused.insert(name.clone());
+        }
+    }
     let mut again = rerun_main.clone();
     let mut worktrees = BTreeSet::new();
     for block in partial.values() {
-        for instance in block.instances.values() {
-            if instance.rerun.is_empty() {
-                continue;
-            }
-            again.insert(TaskName(instance.prefix.trim_end_matches('/').to_owned()));
-            again.extend(
-                instance
-                    .rerun
-                    .iter()
-                    .map(|name| TaskName(format!("{}{}", instance.prefix, name.0))),
-            );
-            if block.worktree {
-                worktrees.insert(TaskName(instance.prefix.trim_end_matches('/').to_owned()));
-            }
-        }
+        block.collect_rerun_and_worktrees(&mut again, &mut worktrees);
     }
+    prior.worktrees = worktrees.clone();
     Ok(Rerun {
         prior,
         reused,
@@ -1402,9 +1637,14 @@ mod tests {
         name = "inner"
         kind = "block"
         [[task.task.task]]
+        name = "scan"
+        kind = "command"
+        command = "true"
+        [[task.task.task]]
         name = "deep"
         kind = "command"
         command = "true"
+        depends_on = ["scan"]
     "#;
 
     #[test]
@@ -2297,14 +2537,51 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_deeper_than_a_blocks_own_body_names_the_block_it_sits_in() {
+    fn a_selection_inside_a_nested_block_resumes_at_the_named_task() {
         let graph = compile(NESTED);
-        let dir = parent_dir(&graph, &[], &[]);
-        let parent = read(&dir).parent;
+        let empty = parent_dir(&graph, &[], &[]);
         assert!(matches!(
-            plan(&graph, &parent, &names(&["outer/inner/deep"])),
-            Err(RerunError::NestedTooDeep { outer, .. }) if outer == "outer/inner"
+            plan(&graph, &read(&empty).parent, &names(&["outer/inner/deep"])),
+            Err(RerunError::UnknownInstance { block, .. }) if block == "outer"
         ));
+        let dir = parent_dir(
+            &graph,
+            &[
+                row("outer/inner/scan", "pass", 0.2),
+                row("outer/inner/deep", "pass", 0.3),
+                row("outer/inner", "pass", 0.5),
+                row("outer", "pass", 0.5),
+            ],
+            &[
+                ("outer/inner/scan", "scan.patch"),
+                ("outer/inner/deep", "deep.patch"),
+            ],
+        );
+        let parent = read(&dir);
+        let rerun = plan(&graph, &parent.parent, &names(&["outer/inner/deep"])).unwrap();
+        assert!(
+            rerun
+                .prior
+                .results
+                .contains_key(&TaskName("outer/inner/scan".into()))
+        );
+        assert!(
+            !rerun
+                .prior
+                .results
+                .contains_key(&TaskName("outer/inner/deep".into()))
+        );
+        assert!(rerun.rerun.contains(&TaskName("outer/inner/deep".into())));
+        assert_eq!(
+            rerun
+                .evidence(&graph, &parent)
+                .unwrap()
+                .commits
+                .iter()
+                .map(|c| c.task.as_str())
+                .collect::<Vec<_>>(),
+            ["outer/inner/scan"]
+        );
     }
 
     #[test]

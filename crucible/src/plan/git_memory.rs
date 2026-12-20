@@ -71,6 +71,16 @@ pub(crate) fn append_block_memory(
     std::fs::write(&index, serde_json::json!(tasks).to_string())
 }
 
+pub(crate) fn seed_block_memory(
+    state: &Path,
+    name: &str,
+    memory: &BlockMemory,
+) -> Result<(), GitMemoryError> {
+    let dir = state.join(BLOCK_MEMORY_DIR).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    write_memory_dir(&dir, &memory.commits, &memory.fetched)
+}
+
 pub(crate) fn capture_block_blobs(state: &Path, worktree: &Path) -> Result<(), std::io::Error> {
     let Some(name) = worktree.file_name() else {
         return Ok(());
