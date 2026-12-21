@@ -49,7 +49,8 @@ pub fn setup(workspace: &Path, dest: &Path, pending: &str) -> Result<()> {
 /// to the workspace's own.
 pub const WORKSPACE_REMOTE: &str = "workspace";
 
-/// Give `clone` the commit identity and remotes `workspace` has; a local clone copies neither.
+/// Give `clone` the commit identity, remotes, and remote-tracking refs `workspace` has; a local
+/// clone copies none of them.
 /// The `origin` a local clone points back at the workspace becomes [`WORKSPACE_REMOTE`], keeping
 /// the workspace's branches reachable. A clone of a workspace with no remotes keeps it as `origin`.
 pub fn mirror_workspace(workspace: &Path, clone: &Path) -> Result<()> {
@@ -95,6 +96,21 @@ pub fn mirror_workspace(workspace: &Path, clone: &Path) -> Result<()> {
         {
             dest.remote_set_pushurl(name, Some(push))
                 .with_context(|| format!("setting pushurl of clone remote {name:?}"))?;
+        }
+        let tracking = source
+            .references_glob(&format!("refs/remotes/{name}/*"))
+            .with_context(|| format!("listing workspace remote {name:?}'s tracking refs"))?;
+        for reference in tracking {
+            let reference = reference
+                .with_context(|| format!("reading a tracking ref of workspace remote {name:?}"))?;
+            let refname = reference.name().with_context(|| {
+                format!("a tracking ref of workspace remote {name:?} is not UTF-8")
+            })?;
+            let Some(target) = reference.target() else {
+                continue;
+            };
+            dest.reference(refname, target, true, "mirror the workspace's tracking ref")
+                .with_context(|| format!("copying {refname} into the clone"))?;
         }
     }
     Ok(())

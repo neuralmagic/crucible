@@ -4410,7 +4410,7 @@ fn a_lanes_live_spend_is_the_turns_settled_cost() {
 
 /// Each item of a mapped `worktree = True` block works in a clone of its own: a later task sees
 /// what an earlier one committed there under the workspace's identity, the clone fetches from the
-/// workspace's own remote, and neither the edits nor the clone outlive the run. What each
+/// workspace's own remote and resolves its tracking refs, and neither the edits nor the clone outlive the run. What each
 /// execution's tasks committed outlives both, as the run's git memory, which is what a rerun
 /// rebuilds the worktree from.
 #[test]
@@ -4423,8 +4423,8 @@ write = command(name = "write", run = "printf %s \"$CRUCIBLE_TASK\" > mine.txt &
 check = command(
     name = "check",
     depends_on = [write],
-    run = "printf '{\"mine\": \"%s\", \"origin\": \"%s\", \"head\": \"%s\"}\n' \"$(cat mine.txt)\" \"$(git remote get-url origin)\" \"$(git log -1 --format=%s)\"",
-    emits = ["mine", "origin", "head"],
+    run = "printf '{\"mine\": \"%s\", \"origin\": \"%s\", \"head\": \"%s\", \"tracked\": \"%s\"}\n' \"$(cat mine.txt)\" \"$(git remote get-url origin)\" \"$(git log -1 --format=%s)\" \"$(git rev-parse origin/rhai/1.0)\"",
+    emits = ["mine", "origin", "head", "tracked"],
 )
 rel = block(name = "rel", tasks = [write, check], over = items.items, depends_on = [items], worktree = True)
 workflow(type = "playbook", tasks = [items, rel])
@@ -4436,7 +4436,8 @@ workflow(type = "playbook", tasks = [items, rel])
         dir.join("crucible.toml"),
         manifest.replace(
             "-m baseline\"",
-            "-m baseline && git -C workspace remote add origin https://example.invalid/up.git\"",
+            "-m baseline && git -C workspace remote add origin https://example.invalid/up.git \
+             && git -C workspace update-ref refs/remotes/origin/rhai/1.0 HEAD\"",
         ),
     )
     .unwrap();
@@ -4464,6 +4465,10 @@ workflow(type = "playbook", tasks = [items, rel])
         let output = check.output.as_ref().unwrap();
         assert_eq!(output["mine"], format!("rel[{item}]/write"));
         assert_eq!(output["origin"], "https://example.invalid/up.git");
+        assert_eq!(
+            output["tracked"],
+            git_output(&workspace, &["rev-parse", "refs/remotes/origin/rhai/1.0"]).trim()
+        );
         assert_eq!(
             output["head"],
             crucible_vcs::git_memory::task_label(&format!("rel[{item}]/write"))
