@@ -19,6 +19,7 @@
 //! | `deploy`           | 100   | `$FORGE_DEPLOY_NAMESPACE/$FORGE_DEPLOY_NAME`        |
 //! | `workflow-dispatch`| 20    | the single `[build.*.github].repo`, when unambiguous|
 //! | `gpu-capture`      | 100   | addresses nothing                                   |
+//! | `issue`            | 1     | none: only a declaration opens an issue             |
 
 use crate::plan::param::ParamValue;
 use anyhow::Result;
@@ -474,6 +475,28 @@ mod tests {
         assert_eq!(
             default_targets(Some("fork/repo"), &one).draft_pr,
             Some("fork/repo".to_string())
+        );
+    }
+
+    #[test]
+    fn an_issue_opens_only_on_a_declared_target_never_the_publish_repo() {
+        let defaults = default_targets(Some("fork/repo"), &BTreeMap::new());
+        let undeclared = resolve(&parse("").outputs, &defaults);
+        assert_eq!(
+            undeclared.get(OutputKind::Issue).expect("present").target,
+            None
+        );
+        let err = refusal("[outputs.issue]\ncount = 1\n");
+        assert!(err.contains("must declare one"), "{err}");
+        let m = parse("[outputs.issue]\ncount = 1\ntarget = { fixed = \"o/tracker\" }\n");
+        let issue = resolve(&m.outputs, &defaults);
+        let issue = issue.get(OutputKind::Issue).expect("present");
+        assert_eq!(issue.count, 1);
+        assert_eq!(
+            issue.target,
+            Some(ResolvedTarget::Fixed {
+                fixed: "o/tracker".into()
+            })
         );
     }
 

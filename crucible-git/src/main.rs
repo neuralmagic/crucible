@@ -2,7 +2,7 @@
 //! minted App token, or a token the run binds), which it reads from its file on every request so a
 //! token refreshed in place is used at once. It runs in a container of its own, the only one the
 //! credential is mounted into, and reaches only the repositories the run's `[outputs.draft-pr]`
-//! bound admits.
+//! and `[outputs.issue]` bounds admit.
 //!
 //! ```text
 //!   sandbox ──run token──▶ --bind      ─┐  /git/<owner>/<repo>.git/…  ─▶ github.com

@@ -5,6 +5,7 @@ use crate::allow::Allow;
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
 use base64::Engine;
+use crucible_contract::outputs::OutputKind;
 use serde::Deserialize;
 use std::path::PathBuf;
 use url::Url;
@@ -90,7 +91,7 @@ impl GitHub {
     pub async fn open_pr(&self, pr: &NewPr<'_>, allow: &Allow) -> Result<OpenedPr> {
         let token = self.token().await?;
         let mut opened = self.find_or_create(pr, &token, allow).await?;
-        let ours = allow.opened_number(pr.repo, opened.number);
+        let ours = allow.opened_number(OutputKind::DraftPr, pr.repo, opened.number);
         if ours && !pr.labels.is_empty() {
             let url = self
                 .api
@@ -166,7 +167,7 @@ impl GitHub {
                 reviewers: Vec::new(),
             });
         }
-        allow.open(pr.repo).await?;
+        allow.open(OutputKind::DraftPr, pr.repo).await?;
         let created: Pull = self
             .call(
                 self.http.post(pulls).json(&serde_json::json!({
@@ -180,7 +181,12 @@ impl GitHub {
             )
             .await
             .context("opening the pull request")?;
-        allow.record(pr.repo, Some(created.number), created.node_id.as_deref());
+        allow.record(
+            OutputKind::DraftPr,
+            pr.repo,
+            Some(created.number),
+            created.node_id.as_deref(),
+        );
         Ok(OpenedPr {
             url: created.html_url,
             number: created.number,
@@ -199,6 +205,21 @@ impl GitHub {
     /// `repo`'s GraphQL node id.
     pub async fn node_id(&self, repo: &str) -> Result<String> {
         Ok(self.repo(repo).await?.node_id)
+    }
+
+    /// The repository (`owner/name`) and branch pull request `number` on `repo` merges from.
+    pub async fn pull_head(&self, repo: &str, number: u64) -> Result<(String, String)> {
+        let token = self.token().await?;
+        let url = self
+            .api
+            .join(&format!("repos/{repo}/pulls/{number}"))
+            .context("building the pull request URL")?;
+        let pull: PullHead = self.call(self.http.get(url), &token).await?;
+        let head = pull.head;
+        let from = head
+            .repo
+            .with_context(|| format!("{repo}#{number}'s head repository no longer exists"))?;
+        Ok((from.full_name, head.branch))
     }
 
     async fn repo(&self, repo: &str) -> Result<RepoInfo> {
@@ -269,6 +290,23 @@ struct Pull {
     draft: bool,
     #[serde(default)]
     node_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullHead {
+    head: HeadRef,
+}
+
+#[derive(Deserialize)]
+struct HeadRef {
+    #[serde(rename = "ref")]
+    branch: String,
+    repo: Option<HeadRepo>,
+}
+
+#[derive(Deserialize)]
+struct HeadRepo {
+    full_name: String,
 }
 
 #[derive(Deserialize)]

@@ -19,6 +19,8 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     pub name: String,
+    /// The key its result appears under in the response: its alias, else its name.
+    pub key: String,
     pub args: Map<String, Value>,
     pub nested: Vec<Vec<String>>,
 }
@@ -113,8 +115,13 @@ pub fn operation(body: &[u8]) -> Result<Operation, Unreadable> {
         if let Some(set) = field.selection_set() {
             collect(&set, &fragments, &[], &mut Vec::new(), &mut nested)?;
         }
+        let key = field
+            .alias()
+            .and_then(|a| a.name())
+            .map_or_else(|| name.text().to_string(), |a| a.text().to_string());
         fields.push(Field {
             name: name.text().to_string(),
+            key,
             args,
             nested,
         });

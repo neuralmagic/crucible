@@ -32,7 +32,7 @@ use tracing::Instrument as _;
 /// The largest request body buffered for a decision (a GraphQL document).
 const DECIDED_BODY_LIMIT: usize = 1024 * 1024;
 
-/// The largest response buffered to learn which pull request a request opened.
+/// The largest response buffered to learn what a request opened or advanced.
 const READ_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Request headers never forwarded: hop-by-hop, framing reqwest redoes, and the proxy's own.
@@ -223,7 +223,7 @@ impl Relay {
                     lent = true;
                 }
             }
-            upstream = match (decided_body, body) {
+            upstream = match (decided_body.clone(), body) {
                 (Some(bytes), _) => upstream.body(bytes),
                 (None, _) if parts.method == Method::GET || parts.method == Method::HEAD => {
                     upstream
@@ -297,7 +297,16 @@ impl Relay {
                         }
                     }
                 }
-                policy::record_created(&self.allow, host, &parts.method, &path, &bytes).await;
+                policy::record_written(
+                    &self.allow,
+                    host,
+                    &parts.method,
+                    &path,
+                    decided_body.as_deref(),
+                    status,
+                    &bytes,
+                )
+                .await;
                 return out
                     .body(Body::from(bytes))
                     .unwrap_or_else(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
