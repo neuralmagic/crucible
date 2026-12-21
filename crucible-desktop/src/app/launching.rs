@@ -141,6 +141,7 @@ impl App {
             fields: Vec::new(),
             answers: Vec::new(),
             typing: Default::default(),
+            searches: Default::default(),
             cost: TextEdit::new(""),
             time: TextEdit::new(""),
             queue: TextEdit::new(""),
@@ -413,6 +414,7 @@ impl App {
                 launcher.runs_on = runs_on::RunsOnForm::new(&targets, &providers, before);
                 launcher.digest = digest;
                 launcher.fields = form::fields(&schema);
+                launcher.searches.clear();
                 launcher.answers = launcher
                     .fields
                     .iter()

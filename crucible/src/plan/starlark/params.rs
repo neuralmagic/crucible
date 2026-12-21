@@ -192,7 +192,8 @@ pub struct ParamSpec {
 }
 
 /// A task in the same workflow and the field it emits for a parameter's form: a list of strings,
-/// or with `keyed_by`, an object from another parameter's values to what that value selects.
+/// or with `keyed_by`, an object from another parameter's values to what that value selects. Keyed
+/// by a list, choices and placeholders apply while it holds one entry, and confirmations to each.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChoicesFrom {
     pub task: String,
@@ -208,6 +209,20 @@ impl ParamSpec {
             .iter()
             .chain(&self.placeholder_from)
             .chain(&self.confirm_from)
+    }
+
+    /// Whether this is a list picked from offered choices, each at most once.
+    fn picks_a_subset(&self) -> bool {
+        self.ty == ParamType::StringList
+            && (!self.choices.is_empty() || self.choices_from.is_some())
+    }
+
+    /// The parameters whose value picks this one's choices and placeholder.
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        self.choices_from
+            .iter()
+            .chain(&self.placeholder_from)
+            .filter_map(|from| from.keyed_by.as_deref())
     }
 
     /// The boolean parameter gating this one and the value it must bind for this one to be taken.
@@ -415,7 +430,12 @@ impl Params {
                 let detail = match keyed {
                     None => "that parameter is not declared",
                     Some(_) if key == &spec.name => "a parameter cannot be keyed by itself",
-                    Some(k) if k.ty != ParamType::String => "that parameter is not a string",
+                    Some(k) if k.ty == ParamType::StringList && spec.required => {
+                        "that parameter is a list, which cannot key a required parameter"
+                    }
+                    Some(k) if !matches!(k.ty, ParamType::String | ParamType::StringList) => {
+                        "that parameter is not a string or a list of strings"
+                    }
                     Some(_) => continue,
                 };
                 return Err(CompileError::ParamKeyedByInvalid {
@@ -499,6 +519,20 @@ impl Params {
                     name: spec.name.clone(),
                     gate: gate.to_owned(),
                     admits,
+                });
+            }
+            if supplied.contains_key(&spec.name)
+                && let Some((key, picked)) = spec.keys().find_map(|key| match bound.get(key) {
+                    Some(ParamValue::StringList(items)) if items.len() != 1 => {
+                        Some((key, items.len()))
+                    }
+                    _ => None,
+                })
+            {
+                return Err(CompileError::ParamNeedsOneKey {
+                    name: spec.name.clone(),
+                    key: key.to_owned(),
+                    picked,
                 });
             }
         }
@@ -585,7 +619,6 @@ impl Params {
                     "items".into(),
                     serde_json::json!({"type": "string", "enum": spec.choices}),
                 );
-                property.insert("uniqueItems".into(), serde_json::json!(true));
             } else if !spec.choices.is_empty() {
                 let key = if spec.allow_other {
                     "x-choices"
@@ -593,6 +626,9 @@ impl Params {
                     "enum"
                 };
                 property.insert(key.into(), serde_json::json!(spec.choices));
+            }
+            if spec.picks_a_subset() {
+                property.insert("uniqueItems".into(), serde_json::json!(true));
             }
             if let Some(from) = &spec.choices_from {
                 property.insert("x-choices-from".into(), serde_json::json!(from));
@@ -842,10 +878,17 @@ fn spec(name: &str, expression: &Expr) -> Result<ParamSpec> {
         "a dictionary literal {\"task\": ..., \"field\": ...}, with an optional \"keyed_by\"",
         literal_choices_from,
     )?;
-    if choices_from.is_some() && ty != ParamType::String {
+    let constraint = match (&choices_from, ty) {
+        (None, _) | (_, ParamType::String) => None,
+        (Some(from), ParamType::StringList) => {
+            from.keyed_by.as_ref().map(|_| "choices_from with keyed_by")
+        }
+        (Some(_), _) => Some("choices_from"),
+    };
+    if let Some(constraint) = constraint {
         return Err(CompileError::ParamConstraintMismatch {
             param: name.to_owned(),
-            constraint: "choices_from",
+            constraint,
             ty: ty.as_str(),
         });
     }
@@ -1169,8 +1212,10 @@ fn check(spec: &ParamSpec, value: &ParamValue) -> Result<()> {
                 });
             }
         }
-        ParamValue::StringList(items) if !spec.choices.is_empty() => {
-            if let Some(item) = items.iter().find(|item| !spec.choices.contains(item)) {
+        ParamValue::StringList(items) if spec.picks_a_subset() => {
+            if !spec.choices.is_empty()
+                && let Some(item) = items.iter().find(|item| !spec.choices.contains(item))
+            {
                 return Err(CompileError::ParamConstraintFailed {
                     param: spec.name.clone(),
                     got: item.clone(),

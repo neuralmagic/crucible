@@ -4169,7 +4169,7 @@ workflow(type = "playbook", tasks = [options, branches])
             ),
             (
                 r#""placeholder_from": {"task": "t", "field": "f", "keyed_by": "n"}"#,
-                "that parameter is not a string",
+                "that parameter is not a string or a list of strings",
             ),
         ] {
             assert!(
@@ -4189,6 +4189,86 @@ workflow(type = "playbook", tasks = [options, branches])
         assert!(matches!(
             compile_source_with(&listy, &path, &pack, &BTreeMap::from([("release".to_owned(), "a".to_owned())])),
             Err(CompileError::ParamChoicesFromInvalid { param, .. }) if param == "component"
+        ));
+        let _ = std::fs::remove_dir_all(&pack);
+    }
+
+    /// A list takes its choices from a task as a set to pick from. What it keys applies to one
+    /// entry, so supplying that with any other number is refused, and it cannot be required.
+    #[test]
+    fn a_list_picks_from_a_tasks_choices_and_keys_options_for_one_entry() {
+        let pack = temp_pack("params-list-choices-from");
+        let path = pack.join("workflow.star");
+        let source = r#"
+params = {
+    "releases": {"type": "list<string>", "default": [], "choices_from": {"task": "options", "field": "releases"}},
+    "component": {"type": "string", "default": "", "choices_from": {"task": "options", "field": "components", "keyed_by": "releases"}},
+    "branch": {"type": "string", "default": "", "placeholder_from": {"task": "options", "field": "branches", "keyed_by": "releases"}},
+    "accept": {"type": "bool", "default": False, "confirm_from": {"task": "options", "field": "tentative", "keyed_by": "releases"}},
+}
+options = command(name = "options", run = "./o.sh", emits = {"releases": "list", "components": "object", "branches": "object", "tentative": "object"})
+workflow(type = "playbook", tasks = [options])
+"#;
+        std::fs::write(&path, source).unwrap();
+        let schema = declared_params(source, &path)
+            .unwrap_or_else(|error| panic!("{}", crate::errors::report(&error)));
+        let releases = &schema["properties"]["releases"];
+        assert_eq!(releases["uniqueItems"], true);
+        assert_eq!(
+            releases["x-choices-from"],
+            serde_json::json!({"task": "options", "field": "releases"})
+        );
+        compile_refresh_file(&path, &pack)
+            .unwrap_or_else(|error| panic!("{}", crate::errors::report(&error)));
+
+        let with = |pairs: &[(&str, &str)]| {
+            let supplied = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            compile_source_with(source, &path, &pack, &supplied).map(|_| ())
+        };
+        with(&[("releases", "3.6,3.7"), ("accept", "true")]).unwrap();
+        with(&[("releases", "3.7"), ("component", "tpu"), ("branch", "b")]).unwrap();
+        assert!(matches!(
+            with(&[("releases", "3.7,3.7")]),
+            Err(CompileError::ParamConstraintFailed { .. })
+        ));
+        for (releases, name, count) in [("3.6,3.7", "component", 2), ("[]", "branch", 0)] {
+            assert!(
+                matches!(
+                    with(&[("releases", releases), (name, "x")]),
+                    Err(CompileError::ParamNeedsOneKey { name: n, key, picked })
+                        if n == name && key == "releases" && picked == count
+                ),
+                "{name} with {releases}"
+            );
+        }
+
+        let decl = |declaration: &str| {
+            read_params(
+                &format!("params = {{\"l\": {{\"type\": \"list<string>\", \"default\": []}}, \"p\": {{{declaration}}}}}\n"),
+                &path,
+            )
+            .map(|_| ())
+        };
+        assert!(matches!(
+            decl(
+                r#""type": "string", "required": True, "choices_from": {"task": "t", "field": "f", "keyed_by": "l"}"#
+            ),
+            Err(CompileError::ParamKeyedByInvalid {
+                detail: "that parameter is a list, which cannot key a required parameter",
+                ..
+            })
+        ));
+        assert!(matches!(
+            decl(
+                r#""type": "list<string>", "default": [], "choices_from": {"task": "t", "field": "f", "keyed_by": "l"}"#
+            ),
+            Err(CompileError::ParamConstraintMismatch {
+                constraint: "choices_from with keyed_by",
+                ..
+            })
         ));
         let _ = std::fs::remove_dir_all(&pack);
     }

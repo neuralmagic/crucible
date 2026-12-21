@@ -3,7 +3,10 @@
 //!
 //! [ADR-0074]: ../../../docs/adr/ADR-0074.md
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result};
+use crucible::plan::starlark::params::ParamType;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
@@ -207,56 +210,102 @@ pub async fn attach(
     Ok((served, serde_json::Value::Object(record)))
 }
 
-/// The value a launch binds for the parameter `property`'s `from` source is keyed by: the
-/// supplied one, or that parameter's declared default.
-pub fn key_value<'a>(
-    schema: &'a serde_json::Value,
+/// The values a launch binds for the parameter `property`'s `from` source is keyed by, supplied or
+/// that parameter's declared default: a list's entries, or a string's one value. `None` when the
+/// source is not keyed.
+pub fn key_values(
+    schema: &serde_json::Value,
     property: &serde_json::Value,
     from: &str,
-    params: &'a std::collections::BTreeMap<String, String>,
-) -> Option<&'a str> {
+    params: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
     let key = property.get(from)?.get("keyed_by")?.as_str()?;
-    params
-        .get(key)
-        .map(String::as_str)
-        .or_else(|| schema.get("properties")?.get(key)?.get("default")?.as_str())
+    let declared = schema.get("properties")?.get(key)?;
+    Some(match params.get(key) {
+        Some(raw) => supplied_entries(declared, raw),
+        None => declared.get("default").map(entries).unwrap_or_default(),
+    })
 }
 
-/// What a launch must confirm by setting `property` true: the message `property`'s confirmation
-/// snapshot holds for the value the launch binds to its key parameter. A value with no message,
-/// or an empty one, needs no confirmation.
-pub fn confirmation_needed<'a>(
-    schema: &'a serde_json::Value,
-    property: &'a serde_json::Value,
-    params: &'a std::collections::BTreeMap<String, String>,
-) -> Option<&'a str> {
-    let messages = property.get(CONFIRM_KEY)?.get("value")?;
-    let value = key_value(schema, property, "x-confirm-from", params)?;
-    messages
-        .get(value)?
-        .as_str()
-        .filter(|message| !message.trim().is_empty())
+/// The strings a launcher's text for `property` names.
+fn supplied_entries(property: &serde_json::Value, raw: &str) -> Vec<String> {
+    ParamType::from_schema(property)
+        .read(raw)
+        .map(|read| entries(&read.json()))
+        .unwrap_or_default()
 }
 
-/// The supplied value is outside a closed snapshot. A keyed snapshot offers the list for `key`,
-/// the value of the parameter it is keyed by, and none when there is no list for it. Open choices
-/// (`x-allow-other`) and properties with no snapshot accept any value their type and pattern
-/// accept.
-pub fn outside_snapshot(property: &serde_json::Value, value: &str, key: Option<&str>) -> bool {
-    if property.get("x-allow-other") == Some(&serde_json::Value::Bool(true)) {
-        return false;
+/// The strings a value names: a list's entries, or a string itself.
+fn entries(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(text) => vec![text.clone()],
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
     }
-    let Some(offered) = property.get(SNAPSHOT_KEY).and_then(|s| s.get("value")) else {
-        return false;
-    };
+}
+
+/// The list parameter `property`'s choices or placeholder is keyed by and how many entries the
+/// launch binds to it, when that is not the one entry `property` applies to.
+pub fn needs_one_key<'a>(
+    schema: &serde_json::Value,
+    property: &'a serde_json::Value,
+    params: &BTreeMap<String, String>,
+) -> Option<(&'a str, usize)> {
+    ["x-choices-from", "x-placeholder-from"]
+        .into_iter()
+        .find_map(|from| {
+            let picked = key_values(schema, property, from, params)?.len();
+            let key = property.get(from)?.get("keyed_by")?.as_str()?;
+            (picked != 1).then_some((key, picked))
+        })
+}
+
+/// What a launch must confirm by setting `property` true: the messages `property`'s confirmation
+/// snapshot holds for the values the launch binds to its key parameter, one a line. A value with
+/// no message, or an empty one, needs no confirmation.
+pub fn confirmation_needed(
+    schema: &serde_json::Value,
+    property: &serde_json::Value,
+    params: &BTreeMap<String, String>,
+) -> Option<String> {
+    let messages = property.get(CONFIRM_KEY)?.get("value")?;
+    let needed: Vec<String> = key_values(schema, property, "x-confirm-from", params)?
+        .iter()
+        .filter_map(|value| messages.get(value)?.as_str())
+        .filter(|message| !message.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!needed.is_empty()).then(|| needed.join("\n"))
+}
+
+/// The first entry of the supplied value outside a closed snapshot. A keyed snapshot offers the
+/// list for `keys`, the one value of the parameter it is keyed by, and none when there is no list
+/// for it. Open choices (`x-allow-other`) and properties with no snapshot accept any value their
+/// type and pattern accept.
+pub fn outside_snapshot(
+    property: &serde_json::Value,
+    value: &str,
+    keys: Option<&[String]>,
+) -> Option<String> {
+    if property.get("x-allow-other") == Some(&serde_json::Value::Bool(true)) {
+        return None;
+    }
+    let offered = property.get(SNAPSHOT_KEY)?.get("value")?;
     let list = if property.pointer("/x-choices-from/keyed_by").is_some() {
-        key.and_then(|k| offered.get(k))
+        match keys {
+            Some([key]) => offered.get(key),
+            _ => None,
+        }
     } else {
         Some(offered)
     };
-    !list
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|choices| choices.iter().any(|c| c.as_str() == Some(value)))
+    let choices = list.and_then(serde_json::Value::as_array);
+    supplied_entries(property, value)
+        .into_iter()
+        .find(|entry| !choices.is_some_and(|c| c.iter().any(|c| c.as_str() == Some(entry))))
 }
 
 #[cfg(test)]
@@ -514,14 +563,13 @@ workflow(type = "playbook", tasks = [options, work])
         let closed = serde_json::json!({"x-choices-snapshot": {"value": ["a", "b"]}});
         let open =
             serde_json::json!({"x-allow-other": true, "x-choices-snapshot": {"value": ["a"]}});
-        assert!(outside_snapshot(&closed, "c", None));
-        assert!(!outside_snapshot(&closed, "a", None));
-        assert!(!outside_snapshot(&open, "c", None));
-        assert!(!outside_snapshot(
-            &serde_json::json!({"x-choices-from": {}}),
-            "c",
+        assert_eq!(outside_snapshot(&closed, "c", None).as_deref(), Some("c"));
+        assert_eq!(outside_snapshot(&closed, "a", None), None);
+        assert_eq!(outside_snapshot(&open, "c", None), None);
+        assert_eq!(
+            outside_snapshot(&serde_json::json!({"x-choices-from": {}}), "c", None),
             None
-        ));
+        );
     }
 
     /// A keyed snapshot offers the list for the key's supplied value, and nothing for a key it
@@ -532,25 +580,102 @@ workflow(type = "playbook", tasks = [options, work])
             "x-choices-from": {"task": "o", "field": "c", "keyed_by": "release"},
             "x-choices-snapshot": {"value": {"3.7": ["vllm", "flashinfer"], "3.6": ["vllm"]}},
         });
-        assert!(!outside_snapshot(&keyed, "flashinfer", Some("3.7")));
-        assert!(outside_snapshot(&keyed, "flashinfer", Some("3.6")));
-        assert!(outside_snapshot(&keyed, "vllm", Some("3.9")));
-        assert!(outside_snapshot(&keyed, "vllm", None));
+        let outside = |value: &str, key: Option<&str>| {
+            let keys = key.map(|k| vec![k.to_owned()]);
+            outside_snapshot(&keyed, value, keys.as_deref()).is_some()
+        };
+        assert!(!outside("flashinfer", Some("3.7")));
+        assert!(outside("flashinfer", Some("3.6")));
+        assert!(outside("vllm", Some("3.9")));
+        assert!(outside("vllm", None));
 
         let schema = serde_json::json!({"properties": {
             "release": {"type": "string", "default": "3.6"},
             "component": keyed,
         }});
         let component = &schema["properties"]["component"];
-        let supplied = std::collections::BTreeMap::from([("release".to_owned(), "3.7".to_owned())]);
+        let supplied = BTreeMap::from([("release".to_owned(), "3.7".to_owned())]);
         let from = "x-choices-from";
-        assert_eq!(key_value(&schema, component, from, &supplied), Some("3.7"));
-        let defaulted = std::collections::BTreeMap::new();
-        assert_eq!(key_value(&schema, component, from, &defaulted), Some("3.6"));
         assert_eq!(
-            key_value(&schema, &schema["properties"]["release"], from, &supplied),
+            key_values(&schema, component, from, &supplied),
+            Some(vec!["3.7".to_owned()])
+        );
+        assert_eq!(
+            key_values(&schema, component, from, &BTreeMap::new()),
+            Some(vec!["3.6".to_owned()])
+        );
+        assert_eq!(
+            key_values(&schema, &schema["properties"]["release"], from, &supplied),
             None
         );
+    }
+
+    /// A list's every entry must be offered, each once. What it keys applies to one entry, and a
+    /// confirmation to each entry with a message.
+    #[test]
+    fn a_picked_list_is_checked_per_entry_and_keys_options_for_one() {
+        let schema = serde_json::json!({
+            "type": "object", "additionalProperties": false,
+            "properties": {
+                "releases": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "default": [],
+                    "x-choices-from": {"task": "o", "field": "releases"},
+                    "x-choices-snapshot": {"value": ["3.5", "3.6", "3.7"]}},
+                "component": {"type": "string", "default": "",
+                    "x-choices-from": {"task": "o", "field": "components", "keyed_by": "releases"},
+                    "x-choices-snapshot": {"value": {"3.6": ["tpu"], "3.7": ["tpu", "spyre"]}}},
+                "branch": {"type": "string", "default": "",
+                    "x-placeholder-from": {"task": "o", "field": "branches", "keyed_by": "releases"}},
+                "accept": {"type": "boolean", "default": false,
+                    "x-confirm-from": {"task": "o", "field": "tentative", "keyed_by": "releases"},
+                    "x-confirm-snapshot": {"value": {"3.5": "", "3.6": "3.6 may change.", "3.7": "3.7 may change."}}},
+            },
+        });
+        let refused = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            let params = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            crate::playbooks::registry::validate_params(&schema, &params)
+                .err()
+                .into_iter()
+                .flatten()
+                .map(|e| (e.field, e.message))
+                .collect()
+        };
+        let accept = ("accept", "true");
+        assert_eq!(refused(&[("releases", r#"["3.6","3.7"]"#), accept]), []);
+        assert_eq!(
+            refused(&[
+                ("releases", "3.7"),
+                ("component", "spyre"),
+                ("branch", "b"),
+                accept
+            ]),
+            []
+        );
+
+        let unknown = refused(&[("releases", "3.5,3.9")]);
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].1.contains("\"3.9\""), "{unknown:?}");
+        assert_eq!(refused(&[("releases", "3.5,3.5")])[0].0, "releases");
+
+        for (releases, name) in [("3.6,3.7", "component"), ("[]", "branch")] {
+            let errors = refused(&[("releases", releases), (name, "tpu"), accept]);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].0, name);
+            assert!(errors[0].1.contains("one releases"), "{errors:?}");
+        }
+
+        let unconfirmed = refused(&[("releases", "3.5,3.6,3.7")]);
+        assert_eq!(unconfirmed.len(), 1);
+        assert_eq!(unconfirmed[0].0, "accept");
+        assert!(
+            unconfirmed[0]
+                .1
+                .contains("3.6 may change.\n3.7 may change."),
+            "{unconfirmed:?}"
+        );
+        assert_eq!(refused(&[("releases", "3.5")]), []);
     }
 
     #[test]

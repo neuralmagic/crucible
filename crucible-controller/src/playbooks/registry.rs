@@ -1344,28 +1344,30 @@ pub fn validate_params(
         params
             .iter()
             .map(|(k, v)| {
-                let value = match schema.pointer(&format!("/properties/{}", pointer_token(k))) {
-                    Some(property)
-                        if crate::playbooks::choices::outside_snapshot(
-                            property,
-                            v,
-                            crate::playbooks::choices::key_value(
-                                schema,
-                                property,
-                                "x-choices-from",
-                                params,
-                            ),
-                        ) =>
-                    {
-                        errors.push(FieldError {
-                            field: k.clone(),
-                            message: format!(
-                                "{v:?} is not among the current choices; pick one from the form or \
-                                 refresh its producer task"
-                            ),
-                        });
-                        serde_json::Value::Null
+                let property = schema.pointer(&format!("/properties/{}", pointer_token(k)));
+                let refusal = property.and_then(|property| {
+                    use crate::playbooks::choices;
+                    if let Some((key, picked)) = choices::needs_one_key(schema, property, params) {
+                        return Some(format!(
+                            "{k} applies to one {key}, and this launch names {picked}"
+                        ));
                     }
+                    let keys = choices::key_values(schema, property, "x-choices-from", params);
+                    choices::outside_snapshot(property, v, keys.as_deref()).map(|entry| {
+                        format!(
+                            "{entry:?} is not among the current choices; pick one from the form or \
+                             refresh its producer task"
+                        )
+                    })
+                });
+                if let Some(message) = refusal {
+                    errors.push(FieldError {
+                        field: k.clone(),
+                        message,
+                    });
+                    return (k.clone(), serde_json::Value::Null);
+                }
+                let value = match property {
                     Some(property) => match ParamType::from_schema(property).read(v) {
                         Ok(read) => read.json(),
                         Err(expected) => {

@@ -275,6 +275,7 @@ mod tests {
             required: false,
             description: String::new(),
             default: default.into(),
+            list: false,
             offer: Default::default(),
         }
     }

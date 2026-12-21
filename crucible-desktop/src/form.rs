@@ -76,6 +76,8 @@ pub struct Field {
     pub description: String,
     /// The schema's default, else what its kind starts with.
     pub default: Value,
+    /// It is sent as a list of strings, whether picked or typed.
+    pub list: bool,
     pub offer: Offer,
 }
 
@@ -91,6 +93,9 @@ pub struct Gate {
 pub struct Offer {
     /// The bool field that switches whether this one is sent (`x-enabled-by`, `x-disabled-by`).
     pub gate: Option<Gate>,
+    /// The list fields the choices and placeholder are keyed by; it is sent only while each of
+    /// them names one entry.
+    pub one_of: Vec<String>,
     /// Choices from the latest snapshot of a task output (`x-choices-snapshot`).
     pub snapshot: Option<Lists>,
     /// The choices are suggestions and any value is accepted (`x-allow-other`).
@@ -178,6 +183,7 @@ pub fn fields(schema: &Value) -> Vec<Field> {
             let picks = prop
                 .get("items")
                 .and_then(|items| items.get("enum"))
+                .or_else(|| prop.get("x-choices-snapshot")?.get("value"))
                 .and_then(strings);
             let kind = match (listed, prop.get("type").and_then(Value::as_str)) {
                 _ if param_type(prop) == Some("json") => Kind::Json(
@@ -226,6 +232,7 @@ pub fn fields(schema: &Value) -> Vec<Field> {
                     _ => Value::Null,
                 }),
                 kind,
+                list: is_list(Some(prop)),
                 offer: offer(prop, props),
             })
         })
@@ -282,7 +289,14 @@ fn offer(prop: &Value, props: &Map<String, Value>) -> Offer {
                 }),
             })
         });
+    let mut one_of: Vec<String> = ["x-choices-from", "x-placeholder-from"]
+        .iter()
+        .filter_map(|key| keyed_by(prop.get(*key)?, props)?)
+        .filter(|key| is_list(props.get(key)))
+        .collect();
+    one_of.dedup();
     Offer {
+        one_of,
         from_task: ["x-choices-from", "x-placeholder-from", "x-confirm-from"]
             .iter()
             .any(|key| prop.get(*key).is_some()),
@@ -298,7 +312,7 @@ fn offer(prop: &Value, props: &Map<String, Value>) -> Offer {
 }
 
 /// A task-output source's key field: `Some(None)` when it has none, `None` when the source is
-/// malformed or names a field that is not a declared string.
+/// malformed or names a field that is not a declared string or list.
 fn keyed_by(from: &Value, props: &Map<String, Value>) -> Option<Option<String>> {
     from.get("task")?.as_str()?;
     from.get("field")?.as_str()?;
@@ -307,9 +321,13 @@ fn keyed_by(from: &Value, props: &Map<String, Value>) -> Option<Option<String>> 
         Some(key) => {
             let key = key.as_str()?;
             let typed = props.get(key)?.get("type").and_then(Value::as_str);
-            matches!(typed, None | Some("string")).then(|| Some(key.to_string()))
+            matches!(typed, None | Some("string" | "array")).then(|| Some(key.to_string()))
         }
     }
+}
+
+fn is_list(prop: Option<&Value>) -> bool {
+    prop.and_then(|p| p.get("type")).and_then(Value::as_str) == Some("array")
 }
 
 fn strings(value: &Value) -> Option<Vec<String>> {
@@ -328,14 +346,45 @@ fn entries<T>(value: &Value, read: impl Fn(&Value) -> Option<T>) -> Option<BTree
         .collect()
 }
 
-/// The text a launch binds for the key field `name`: its answer while it is sent, else its default.
-fn key_text(fields: &[Field], answers: &[Answer], name: &str) -> String {
-    match fields.iter().find(|f| f.name == name) {
-        Some(field) if !field.enabled(fields, answers) => field.default_text(),
-        _ => answer_to(fields, answers, name)
-            .map_or("", Answer::text)
-            .to_string(),
+/// The values a launch binds for the key field `name`, from its answer while it is sent, else its
+/// default: a list's entries, or the one text of any other field.
+fn key_texts(fields: &[Field], answers: &[Answer], name: &str) -> Vec<String> {
+    let Some(field) = fields.iter().find(|f| f.name == name) else {
+        return Vec::new();
+    };
+    let held = answer_to(fields, answers, name).filter(|_| field.enabled(fields, answers));
+    match (&field.kind, held) {
+        (Kind::MultiChoice(choices), Some(Answer::MultiChoice(picks))) => picks
+            .iter()
+            .filter_map(|at| choices.get(*at).cloned())
+            .collect(),
+        (_, Some(answer)) if field.list => list_entries(answer.text()),
+        (_, Some(answer)) => vec![answer.text().to_string()],
+        (_, None) if field.list => strings(&field.default).unwrap_or_default(),
+        (_, None) => vec![field.default_text()],
     }
+}
+
+/// The one value a launch binds for the key field `name`, `None` for a list of any other length.
+fn key_text(fields: &[Field], answers: &[Answer], name: &str) -> Option<String> {
+    <[String; 1]>::try_from(key_texts(fields, answers, name))
+        .ok()
+        .map(|[text]| text)
+}
+
+/// The entries a typed list names, as the engine reads them: a JSON array, or comma-separated.
+fn list_entries(text: &str) -> Vec<String> {
+    let entries: Vec<String> = if text.trim_start().starts_with('[') {
+        serde_json::from_str(text).unwrap_or_default()
+    } else {
+        text.split(',')
+            .map(|item| item.trim().to_string())
+            .collect()
+    };
+    entries
+        .into_iter()
+        .filter(|entry| !entry.is_empty())
+        .collect()
 }
 
 /// The answer to the field named `name`.
@@ -347,18 +396,32 @@ fn answer_to<'a>(fields: &[Field], answers: &'a [Answer], name: &str) -> Option<
 }
 
 impl Field {
-    /// Whether this field is sent: it has no gate, or its gate holds the value that admits it.
+    /// Whether this field is sent: its gate, if any, holds the value that admits it, and a list
+    /// its options follow names one entry.
     pub fn enabled(&self, fields: &[Field], answers: &[Answer]) -> bool {
+        self.admitted(fields, answers) && self.needs_one(fields, answers).is_none()
+    }
+
+    /// The list field that must name one entry for this one to be sent, while it does not.
+    pub fn needs_one(&self, fields: &[Field], answers: &[Answer]) -> Option<&str> {
+        self.offer
+            .one_of
+            .iter()
+            .find(|key| key_text(fields, answers, key).is_none())
+            .map(String::as_str)
+    }
+
+    fn admitted(&self, fields: &[Field], answers: &[Answer]) -> bool {
         self.offer.gate.as_ref().is_none_or(|gate| {
             matches!(answer_to(fields, answers, &gate.by), Some(Answer::Flag(on)) if *on == gate.admits)
         })
     }
 
-    /// Whether the form shows this field. One its switch turns on is hidden while that is off; one
-    /// its switch turns off stays, greyed out; a confirmation nothing needs is hidden.
+    /// Whether the form shows this field. One its switch turns on is hidden while that is off, and
+    /// a confirmation nothing needs is hidden; any other field that is not sent stays, greyed out.
     pub fn shown(&self, fields: &[Field], answers: &[Answer]) -> bool {
         let opt_in = self.offer.gate.as_ref().is_some_and(|gate| gate.admits);
-        (!opt_in || self.enabled(fields, answers))
+        (!opt_in || self.admitted(fields, answers))
             && self.confirmation(fields, answers) != Some(Confirmation::Hidden)
     }
 
@@ -366,15 +429,19 @@ impl Field {
     pub fn confirmation(&self, fields: &[Field], answers: &[Answer]) -> Option<Confirmation> {
         Some(match self.offer.confirm.as_ref()? {
             Confirm::Unread => Confirmation::Optional,
-            Confirm::Read(keyed) => match keyed
-                .entries
-                .get(key_text(fields, answers, &keyed.by).as_str())
-                .map(|message| message.trim())
-                .filter(|message| !message.is_empty())
-            {
-                Some(message) => Confirmation::Needed(message.to_string()),
-                None => Confirmation::Hidden,
-            },
+            Confirm::Read(keyed) => {
+                let messages: Vec<&str> = key_texts(fields, answers, &keyed.by)
+                    .iter()
+                    .filter_map(|key| keyed.entries.get(key))
+                    .map(|message| message.trim())
+                    .filter(|message| !message.is_empty())
+                    .collect();
+                if messages.is_empty() {
+                    Confirmation::Hidden
+                } else {
+                    Confirmation::Needed(messages.join("\n"))
+                }
+            }
         })
     }
 
@@ -399,10 +466,8 @@ impl Field {
         match self.offer.snapshot.as_ref()? {
             Lists::One(values) => Some(values.clone()),
             Lists::Keyed(keyed) => Some(
-                keyed
-                    .entries
-                    .get(key_text(fields, answers, &keyed.by).as_str())
-                    .cloned()
+                key_text(fields, answers, &keyed.by)
+                    .and_then(|key| keyed.entries.get(&key).cloned())
                     .unwrap_or_default(),
             ),
         }
@@ -414,11 +479,9 @@ impl Field {
             .placeholder
             .as_ref()
             .and_then(|keyed| {
-                keyed
-                    .entries
-                    .get(key_text(fields, answers, &keyed.by).as_str())
+                let key = key_text(fields, answers, &keyed.by)?;
+                keyed.entries.get(&key).cloned()
             })
-            .cloned()
             .unwrap_or_else(|| self.default_text())
     }
 
@@ -1443,6 +1506,98 @@ mod tests {
             Some(vec!["llm-d".to_string()])
         );
         assert_eq!(f[3].placeholder(&f, &with(false)), "rhoai-3.1");
+    }
+
+    fn picked_releases() -> Vec<Field> {
+        fields(&json!({
+            "properties": {
+                "auto": {"type": "boolean", "default": false},
+                "releases": {"type": "array", "items": {"type": "string"}, "default": [], "x-disabled-by": "auto",
+                    "x-choices-from": {"task": "sheet", "field": "releases"},
+                    "x-choices-snapshot": {"value": ["3.7", "3.6", "3.5"]}},
+                "component": {"type": "string", "default": "",
+                    "x-choices-from": {"task": "sheet", "field": "components", "keyed_by": "releases"},
+                    "x-choices-snapshot": {"value": {"3.7": ["tpu", "spyre"], "3.6": ["tpu"]}}},
+                "override": {"type": "boolean", "default": false},
+                "branch": {"type": "string", "default": "", "x-enabled-by": "override",
+                    "x-placeholder-from": {"task": "sheet", "field": "branches", "keyed_by": "releases"},
+                    "x-placeholder-snapshot": {"value": {"3.7": "rhai/3.7"}}},
+                "accept": {"type": "boolean", "default": false,
+                    "x-confirm-from": {"task": "sheet", "field": "tentative", "keyed_by": "releases"},
+                    "x-confirm-snapshot": {"value": {"3.7": "3.7 may change.", "3.6": "3.6 may change.", "3.5": ""}}}
+            },
+            "x-order": ["auto", "releases", "component", "override", "branch", "accept"]
+        }))
+    }
+
+    #[test]
+    fn what_a_picked_list_keys_is_sent_for_one_entry_and_greyed_out_otherwise() {
+        let f = picked_releases();
+        let with = |releases: Value, auto: bool| {
+            answer(
+                &f,
+                &[
+                    ("auto", json!(auto)),
+                    ("releases", releases),
+                    ("component", json!("spyre")),
+                    ("override", json!(true)),
+                    ("branch", json!("b")),
+                    ("accept", json!(true)),
+                ],
+            )
+        };
+        let one = with(json!(["3.7"]), false);
+        let sent = params(&f, &one).unwrap();
+        assert_eq!(sent["releases"], json!(["3.7"]));
+        assert_eq!(
+            (&sent["component"], &sent["branch"]),
+            (&json!("spyre"), &json!("b"))
+        );
+        assert_eq!(f[4].placeholder(&f, &one), "rhai/3.7");
+
+        for answers in [
+            with(json!(["3.7", "3.6"]), false),
+            with(json!([]), false),
+            with(json!(["3.7"]), true),
+        ] {
+            let sent = params(&f, &answers).unwrap();
+            for at in [2, 4] {
+                assert_eq!(sent.get(&f[at].name), None);
+                assert_eq!(f[at].needs_one(&f, &answers), Some("releases"));
+                assert!(f[at].shown(&f, &answers));
+            }
+        }
+    }
+
+    #[test]
+    fn a_confirmation_asks_about_every_picked_entry_with_a_message() {
+        let f = picked_releases();
+        let ask = |releases: Value| f[5].confirmation(&f, &answer(&f, &[("releases", releases)]));
+        assert_eq!(
+            ask(json!(["3.5", "3.6", "3.7"])),
+            Some(Confirmation::Needed(
+                "3.7 may change.\n3.6 may change.".into()
+            ))
+        );
+        assert_eq!(ask(json!(["3.5"])), Some(Confirmation::Hidden));
+    }
+
+    #[test]
+    fn a_typed_list_keys_options_before_its_choices_are_read() {
+        let f = fields(&json!({
+            "properties": {
+                "releases": {"type": "array", "items": {"type": "string"}, "default": [],
+                    "x-choices-from": {"task": "sheet", "field": "releases"}},
+                "branch": {"type": "string", "default": "",
+                    "x-placeholder-from": {"task": "sheet", "field": "branches", "keyed_by": "releases"}}
+            },
+            "x-order": ["releases", "branch"]
+        }));
+        let enabled = |text: &str| f[1].enabled(&f, &answer(&f, &[("releases", json!(text))]));
+        assert!(enabled("3.7"));
+        assert!(enabled(r#"["3.7"]"#));
+        assert!(!enabled("3.7, 3.6"));
+        assert!(!enabled(""));
     }
 
     #[test]

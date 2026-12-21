@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { Mono } from '../ui';
-import { CheckField, CheckGroupField, FormGrid, SelectField, TextAreaField, TextField } from './formControls';
+import { CheckField, FormGrid, PickSeveralField, SelectField, TextAreaField, TextField } from './formControls';
 import {
   boundValues,
   confirmation,
   isEnabled,
+  needsOneKey,
   listEntries,
   offeredChoices,
   paramBlocks,
@@ -49,11 +50,13 @@ export function PlaybookParamFields({
   };
   const bound = boundValues(specs, values);
   const input = (spec: ParamFieldSpec) => {
+    const oneOf = needsOneKey(spec, bound);
+    const about = oneOf === null ? spec.description : `Applies when ${oneOf} has exactly one pick. ${spec.description ?? ''}`.trim();
     const field = {
       id: `${idPrefix}-param-${spec.name}`,
       label: <Mono size="label">{spec.name}</Mono>,
       required: spec.required,
-      disabled: !isEnabled(spec, values),
+      disabled: !isEnabled(spec, bound),
       mono: true,
       autoFocus: spec.name === first,
       value: values[spec.name] ?? '',
@@ -65,7 +68,7 @@ export function PlaybookParamFields({
       },
       error: errors.get(spec.name) ?? null,
       hint:
-        spec.description ??
+        about ??
         (spec.pattern !== null ? `Must match ${spec.pattern}` : (spellingOf(spec.valueType) ?? undefined)),
     };
     const confirm = confirmation(spec, bound);
@@ -90,20 +93,20 @@ export function PlaybookParamFields({
     const placeholder = placeholderFor(spec, bound) ?? undefined;
     if (offered !== null && spec.valueType === 'list') {
       const text = field.value.trim();
-      const checked = text === '' ? [] : listEntries(text);
+      const picked = text === '' ? [] : listEntries(text);
       return (
-        <CheckGroupField
+        <PickSeveralField
           key={spec.name}
           id={field.id}
           label={field.label}
+          name={spec.name}
           required={field.required}
           disabled={field.disabled}
-          hint={spec.description ?? undefined}
+          hint={about ?? undefined}
           error={field.error}
           options={offered}
-          checked={checked}
-          onToggle={(choice, on) => {
-            const next = on ? [...checked, choice] : checked.filter((entry) => entry !== choice);
+          picked={picked}
+          onChange={(next) => {
             onChange(spec.name, JSON.stringify(offered.filter((entry) => next.includes(entry))));
           }}
         />
