@@ -104,6 +104,7 @@ pub fn builtin_agent_credentials() -> Vec<&'static str> {
     let mut out = crate::openshell::policy::VERTEX_RELAY_KEYS.to_vec();
     out.extend_from_slice(crate::openshell::policy::IDENTITY_RELAY_KEYS);
     out.push(crate::plan::TASK_NAME_ENV);
+    out.push(crate::plan::input_delivery::ENV);
     out
 }
 
@@ -902,6 +903,16 @@ mod tests {
             .into_iter()
             .map(|k| (k.to_string(), "v".to_string()))
             .collect();
+        assert!(refuse_uncovered(&covered(&m), &grants, &[]).is_ok());
+    }
+
+    #[test]
+    fn named_input_delivery_dir_is_standing_disclosed_reach() {
+        let m = manifest(OPENSHELL);
+        let grants = vec![(
+            crate::plan::input_delivery::ENV.to_string(),
+            ".crucible-inputs-1".to_string(),
+        )];
         assert!(refuse_uncovered(&covered(&m), &grants, &[]).is_ok());
     }
 
