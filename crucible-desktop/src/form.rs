@@ -354,9 +354,11 @@ impl Field {
         })
     }
 
-    /// Whether the form shows this field: it is sent, and it is not a confirmation nothing needs.
+    /// Whether the form shows this field. One its switch turns on is hidden while that is off; one
+    /// its switch turns off stays, greyed out; a confirmation nothing needs is hidden.
     pub fn shown(&self, fields: &[Field], answers: &[Answer]) -> bool {
-        self.enabled(fields, answers)
+        let opt_in = self.offer.gate.as_ref().is_some_and(|gate| gate.admits);
+        (!opt_in || self.enabled(fields, answers))
             && self.confirmation(fields, answers) != Some(Confirmation::Hidden)
     }
 
@@ -562,7 +564,10 @@ pub fn params(fields: &[Field], answers: &[Answer]) -> Result<Value, Problems> {
     let mut out = Map::new();
     let mut problems = Vec::new();
     for (i, field) in fields.iter().enumerate() {
-        if !field.shown(fields, answers) || matches!(field.kind, Kind::File(_)) {
+        if !field.enabled(fields, answers)
+            || !field.shown(fields, answers)
+            || matches!(field.kind, Kind::File(_))
+        {
             continue;
         }
         match field.param(fields, answers, answers.get(i)) {
@@ -1404,11 +1409,12 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_by_field_is_sent_only_while_its_switch_is_off() {
+    fn a_disabled_by_field_stays_shown_but_is_sent_only_while_its_switch_is_off() {
         let f = fields(&auto_release());
         let with = |on: bool| answer(&f, &[("auto", json!(on)), ("release", json!("3.1"))]);
-        assert!(!f[1].shown(&f, &with(true)));
-        assert!(f[1].shown(&f, &with(false)));
+        assert!(f[1].shown(&f, &with(true)));
+        assert!(!f[1].enabled(&f, &with(true)));
+        assert!(f[1].enabled(&f, &with(false)));
         assert_eq!(
             params(&f, &with(true))
                 .ok()
