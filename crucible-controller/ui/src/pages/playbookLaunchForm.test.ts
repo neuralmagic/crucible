@@ -4,7 +4,6 @@ import {
   clampCeiling,
   initialValues,
   inEffect,
-  isEnabled,
   launchBody,
   paramBlocks,
   mapServerRejection,
@@ -60,15 +59,14 @@ describe('parseParamsSchema', () => {
         description: 'What the survey covers.',
         multiline: false,
         choices: null,
-        enabledBy: null,
-        disabledBy: null,
+        gate: null,
         choicesFrom: null,
         choicesSnapshot: null,
         allowOther: false,
         placeholderFrom: null,
         placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null,
       },
-      { name: 'depth', valueType: 'string', required: false, defaultValue: 'shallow', pattern: null, description: null, multiline: false, choices: null, enabledBy: null, disabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
+      { name: 'depth', valueType: 'string', required: false, defaultValue: 'shallow', pattern: null, description: null, multiline: false, choices: null, gate: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
       {
         name: 'since',
         valueType: 'string',
@@ -78,15 +76,14 @@ describe('parseParamsSchema', () => {
         description: null,
         multiline: false,
         choices: null,
-        enabledBy: null,
-        disabledBy: null,
+        gate: null,
         choicesFrom: null,
         choicesSnapshot: null,
         allowOther: false,
         placeholderFrom: null,
         placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null,
       },
-      { name: 'note', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, disabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
+      { name: 'note', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, gate: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
     ]);
   });
 
@@ -98,7 +95,7 @@ describe('parseParamsSchema', () => {
       additionalProperties: false,
     });
     expect(specs).toEqual([
-      { name: 'topic', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, disabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
+      { name: 'topic', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, gate: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
     ]);
   });
 
@@ -342,13 +339,13 @@ describe('parseParamsSchema', () => {
       },
     });
     if (!override || !branch) throw new Error('two specs');
-    expect(branch.enabledBy).toEqual({ param: 'override_branch', value: null });
+    expect(branch.gate).toEqual({ condition: { param: 'override_branch', value: null }, enables: true });
     const specs = [override, branch];
     const off = { override_branch: 'false', branch: 'NOT A BRANCH' };
     const on = { override_branch: 'True', branch: 'main' };
-    expect([isEnabled(branch, specs, off), isEnabled(branch, specs, on), isEnabled(override, specs, off)]).toEqual([false, true, true]);
-    expect(validateParam(branch, off.branch, off, specs)).toBeNull();
-    expect(validateParam(branch, 'NOT A BRANCH', { override_branch: 'true' }, specs)).not.toBeNull();
+    expect([inEffect(specs, off).has(branch.name), inEffect(specs, on).has(branch.name), inEffect(specs, off).has(override.name)]).toEqual([false, true, true]);
+    expect(validateParam(branch, off.branch, off, inEffect(specs, off))).toBeNull();
+    expect(validateParam(branch, 'NOT A BRANCH', { override_branch: 'true' }, inEffect(specs, { override_branch: 'true' }))).not.toBeNull();
     expect(trimmedParams([override, branch], off)).toEqual({ override_branch: 'false' });
     expect(trimmedParams([override, branch], on)).toEqual({ override_branch: 'True', branch: 'main' });
   });
@@ -362,13 +359,13 @@ describe('parseParamsSchema', () => {
       },
     });
     if (!auto || !release) throw new Error('two specs');
-    expect([release.enabledBy, release.disabledBy]).toEqual([null, { param: 'auto_release', value: null }]);
+    expect(release.gate).toEqual({ condition: { param: 'auto_release', value: null }, enables: false });
     const specs = [auto, release];
     const on = { auto_release: 'true', target_release: 'NOT A RELEASE' };
     const off = { auto_release: 'False', target_release: '3.4' };
-    expect([isEnabled(release, specs, on), isEnabled(release, specs, off), isEnabled(auto, specs, on)]).toEqual([false, true, true]);
-    expect(validateParam(release, on.target_release, on, specs)).toBeNull();
-    expect(validateParam(release, 'NOT A RELEASE', { auto_release: 'false' }, specs)).not.toBeNull();
+    expect([inEffect(specs, on).has(release.name), inEffect(specs, off).has(release.name), inEffect(specs, on).has(auto.name)]).toEqual([false, true, true]);
+    expect(validateParam(release, on.target_release, on, inEffect(specs, on))).toBeNull();
+    expect(validateParam(release, 'NOT A RELEASE', { auto_release: 'false' }, inEffect(specs, { auto_release: 'false' }))).not.toBeNull();
     expect(trimmedParams([auto, release], on)).toEqual({ auto_release: 'true' });
     expect(trimmedParams([auto, release], off)).toEqual({ auto_release: 'False', target_release: '3.4' });
   });
@@ -398,7 +395,7 @@ describe('parseParamsSchema', () => {
     });
     const [kind, auto, release, component] = specs;
     if (!kind || !auto || !release || !component) throw new Error('four specs');
-    expect(auto.enabledBy).toEqual({ param: 'change_type', value: 'bugfix' });
+    expect(auto.gate).toEqual({ condition: { param: 'change_type', value: 'bugfix' }, enables: true });
     const values = (changeType: string) => ({
       change_type: changeType,
       auto_select_releases: 'true',
@@ -413,6 +410,19 @@ describe('parseParamsSchema', () => {
     expect([...inEffect(specs, bugfix)]).toEqual(['change_type', 'auto_select_releases', 'component']);
     expect(trimmedParams(specs, bugfix)).toEqual({ change_type: 'bugfix', auto_select_releases: 'true' });
     expect(offeredChoices(component, boundValues(specs, bugfix))).toEqual(['vllm']);
+  });
+
+  it('excludes every param on or behind a disabled_by cycle', () => {
+    const specs = specsOf({
+      type: 'object',
+      properties: {
+        a: { type: 'boolean', default: false, 'x-disabled-by': 'b' },
+        b: { type: 'boolean', default: false, 'x-disabled-by': 'a' },
+        behind: { type: 'string', default: '', 'x-disabled-by': 'a' },
+        clean: { type: 'string', default: '' },
+      },
+    });
+    expect([...inEffect(specs, { a: 'false', b: 'false' })]).toEqual(['clean']);
   });
 
   it('takes a value gate only on a declared string', () => {
@@ -586,8 +596,7 @@ describe('validateParam', () => {
       description: null,
       multiline: false,
       choices: null,
-      enabledBy: null,
-      disabledBy: null,
+      gate: null,
       choicesFrom: null,
       choicesSnapshot: null,
       allowOther: false,
@@ -886,8 +895,12 @@ describe('paramBlocks', () => {
   ): ParamFieldSpec => ({
     name, valueType, required: false, defaultValue: null, pattern: null, description: null, multiline: false,
     choices: valueType === 'boolean' ? ['true', 'false'] : null,
-    enabledBy: enabledBy === null ? null : { param: enabledBy, value: null },
-    disabledBy: disabledBy === null ? null : { param: disabledBy, value: null },
+    gate:
+      enabledBy !== null
+        ? { condition: { param: enabledBy, value: null }, enables: true }
+        : disabledBy !== null
+          ? { condition: { param: disabledBy, value: null }, enables: false }
+          : null,
     choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null,
   });
   const shape = (blocks: ParamBlock[]): string[] =>
@@ -912,7 +925,7 @@ describe('paramBlocks', () => {
     const specs = [
       spec('prs', 'list'),
       { ...spec('change_type', 'string'), choices: ['bugfix', 'feature'] },
-      { ...spec('auto', 'boolean'), enabledBy: { param: 'change_type', value: 'bugfix' } },
+      { ...spec('auto', 'boolean'), gate: { condition: { param: 'change_type', value: 'bugfix' }, enables: true } },
       spec('release', 'string', null, 'auto'),
       spec('component', 'string', null, 'auto'),
       spec('dry_run', 'boolean'),

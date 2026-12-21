@@ -30,12 +30,8 @@ export interface ParamFieldSpec {
   multiline: boolean;
   /// Picked from a list rather than typed: a declared choice set, or true and false for a bool.
   choices: string[] | null;
-  /// The condition that must hold, with its param in effect, for this one to be supplied; greyed
-  /// out and omitted otherwise.
-  enabledBy: GateCondition | null;
-  /// The condition that must not hold, unless its param is out of effect, for this one to be
-  /// supplied; greyed out and omitted otherwise.
-  disabledBy: GateCondition | null;
+  /// The gate that decides whether this param is supplied; greyed out and omitted otherwise.
+  gate: Gate | null;
   /// The task output the choices come from, and the latest passing run's value of it.
   choicesFrom: ChoicesSource | null;
   choicesSnapshot: Snapshot<string[] | Record<string, string[]>> | null;
@@ -53,6 +49,11 @@ export interface ParamFieldSpec {
 export interface GateCondition {
   param: string;
   value: string | null;
+}
+
+export interface Gate {
+  condition: GateCondition;
+  enables: boolean;
 }
 
 export interface ChoicesSource {
@@ -308,14 +309,20 @@ export function parseParamsSchema(schema: unknown): ParsedParamsSchema {
     if (enabledBy.value !== null && disabledBy.value !== null) {
       return { kind: 'unrenderable', reason: `param ${name} is both enabled and disabled by a gate` };
     }
-    for (const [verb, condition] of [['enabled', enabledBy.value], ['disabled', disabledBy.value]] as const) {
-      if (condition === null) continue;
-      const gate = properties[condition.param];
-      if (condition.value === null && !(isRecord(gate) && gate.type === 'boolean')) {
-        return { kind: 'unrenderable', reason: `param ${name} is ${verb} by ${condition.param}, which is not a declared bool` };
+    const gate: Gate | null =
+      enabledBy.value !== null
+        ? { condition: enabledBy.value, enables: true }
+        : disabledBy.value !== null
+          ? { condition: disabledBy.value, enables: false }
+          : null;
+    if (gate !== null) {
+      const verb = gate.enables ? 'enabled' : 'disabled';
+      const target = properties[gate.condition.param];
+      if (gate.condition.value === null && !(isRecord(target) && target.type === 'boolean')) {
+        return { kind: 'unrenderable', reason: `param ${name} is ${verb} by ${gate.condition.param}, which is not a declared bool` };
       }
-      if (condition.value !== null && !(isRecord(gate) && valueTypeOf(gate) === 'string')) {
-        return { kind: 'unrenderable', reason: `param ${name} is ${verb} by ${condition.param}, which is not a declared string` };
+      if (gate.condition.value !== null && !(isRecord(target) && valueTypeOf(target) === 'string')) {
+        return { kind: 'unrenderable', reason: `param ${name} is ${verb} by ${gate.condition.param}, which is not a declared string` };
       }
     }
     const choicesSpec = choicesSource(raw['x-choices-from']);
@@ -351,8 +358,7 @@ export function parseParamsSchema(schema: unknown): ParsedParamsSchema {
       description: description.ok ? description.value : null,
       multiline: multiline.value,
       choices,
-      enabledBy: enabledBy.value,
-      disabledBy: disabledBy.value,
+      gate,
       choicesFrom,
       choicesSnapshot:
         choicesFrom === null ? null : snapshot(raw['x-choices-snapshot'], choicesShape(keyedChoices)),
@@ -390,17 +396,6 @@ export type ParamBlock =
   | { kind: 'field'; spec: ParamFieldSpec }
   | { kind: 'gated'; gate: ParamFieldSpec; blocks: ParamBlock[] };
 
-interface Gate {
-  condition: GateCondition;
-  enables: boolean;
-}
-
-function gateOf(spec: ParamFieldSpec): Gate | null {
-  if (spec.enabledBy !== null) return { condition: spec.enabledBy, enables: true };
-  if (spec.disabledBy !== null) return { condition: spec.disabledBy, enables: false };
-  return null;
-}
-
 /// The form's blocks in declaration order. A param another field names in enabled_by or
 /// disabled_by renders once, as the head of a group at its first gated field's position, so the
 /// gate sits with what it switches; a gate that is itself gated heads a group nested in its own
@@ -408,13 +403,13 @@ function gateOf(spec: ParamFieldSpec): Gate | null {
 export function paramBlocks(specs: readonly ParamFieldSpec[]): ParamBlock[] {
   const heads = new Map(
     specs
-      .filter((spec) => specs.some((other) => gateOf(other)?.condition.param === spec.name))
+      .filter((spec) => specs.some((other) => other.gate?.condition.param === spec.name))
       .map((spec) => [spec.name, spec])
   );
   const groups = new Map<string, ParamBlock[]>();
   const blocks: ParamBlock[] = [];
   const place = (block: ParamBlock, spec: ParamFieldSpec, seen: ReadonlySet<string>): void => {
-    const head = heads.get(gateOf(spec)?.condition.param ?? '');
+    const head = heads.get(spec.gate?.condition.param ?? '');
     if (head === undefined || seen.has(head.name)) {
       blocks.push(block);
       return;
@@ -439,28 +434,32 @@ export function paramBlocks(specs: readonly ParamFieldSpec[]): ParamBlock[] {
 
 /// The params a launch takes: one is in effect when it is ungated, or its gate param is in effect
 /// and admits it. A gate param out of effect admits a disabled_by param and excludes an
-/// enabled_by one.
+/// enabled_by one; a parameter on or behind a gate cycle is not in effect.
 export function inEffect(specs: readonly ParamFieldSpec[], values: Readonly<Record<string, string>>): Set<string> {
   const byName = new Map(specs.map((spec) => [spec.name, spec]));
-  const taken = new Map<string, boolean>();
-  const resolve = (name: string, path: ReadonlySet<string>): boolean => {
-    const known = taken.get(name);
-    if (known !== undefined) return known;
-    const spec = byName.get(name);
-    const gate = spec === undefined ? null : gateOf(spec);
+  const states = new Map<string, 'visiting' | 'cyclic' | boolean>();
+  const resolve = (name: string): 'cyclic' | boolean => {
+    const known = states.get(name);
+    if (known !== undefined) return known === 'visiting' ? 'cyclic' : known;
+    const gate = byName.get(name)?.gate ?? null;
     if (gate === null) return true;
-    if (path.has(name)) return false;
+    states.set(name, 'visiting');
     const param = gate.condition.param;
+    const parent = resolve(param);
+    if (parent === 'cyclic') {
+      states.set(name, 'cyclic');
+      return 'cyclic';
+    }
     const holds =
-      resolve(param, new Set([...path, name])) &&
+      parent &&
       (gate.condition.value === null
         ? (values[param] ?? '').trim().toLowerCase() === 'true'
         : (values[param] ?? '').trim() === gate.condition.value);
     const admitted = holds === gate.enables;
-    taken.set(name, admitted);
+    states.set(name, admitted);
     return admitted;
   };
-  return new Set(specs.map((spec) => spec.name).filter((name) => resolve(name, new Set())));
+  return new Set(specs.map((spec) => spec.name).filter((name) => resolve(name) === true));
 }
 
 /// The values the form offers for this param right now: its declared choices, or the latest
@@ -525,22 +524,13 @@ export function refreshable(specs: readonly ParamFieldSpec[]): boolean {
   return specs.some((spec) => spec.choicesFrom !== null || spec.placeholderFrom !== null || spec.confirmFrom !== null);
 }
 
-/// Whether a param is in effect, so its value is taken; see [`inEffect`].
-export function isEnabled(
-  spec: ParamFieldSpec,
-  specs: readonly ParamFieldSpec[],
-  values: Readonly<Record<string, string>>
-): boolean {
-  return inEffect(specs, values).has(spec.name);
-}
-
 /// The values a launch binds, with a param out of effect reading as its default. Keyed options
 /// read their key from these, not from what a greyed-out input still holds.
 export function boundValues(
   specs: readonly ParamFieldSpec[],
-  values: Readonly<Record<string, string>>
+  values: Readonly<Record<string, string>>,
+  taken: ReadonlySet<string> = inEffect(specs, values)
 ): Record<string, string> {
-  const taken = inEffect(specs, values);
   const bound = { ...values };
   for (const spec of specs) {
     if (!taken.has(spec.name)) bound[spec.name] = spec.defaultValue ?? '';
@@ -555,9 +545,9 @@ export function validateParam(
   spec: ParamFieldSpec,
   value: string,
   values?: Readonly<Record<string, string>>,
-  specs?: readonly ParamFieldSpec[]
+  taken?: ReadonlySet<string>
 ): string | null {
-  if (values !== undefined && specs !== undefined && !isEnabled(spec, specs, values)) return null;
+  if (taken !== undefined && !taken.has(spec.name)) return null;
   const confirm = values === undefined ? null : confirmation(spec, values);
   if (confirm?.kind === 'hidden') return null;
   const trimmed = value.trim();
@@ -607,8 +597,8 @@ export function trimmedParams(
   values: Readonly<Record<string, string>>
 ): Record<string, string> {
   const params: Record<string, string> = {};
-  const bound = boundValues(specs, values);
   const taken = inEffect(specs, values);
+  const bound = boundValues(specs, values, taken);
   for (const spec of specs) {
     const value = (values[spec.name] ?? '').trim();
     const hidden = confirmation(spec, bound)?.kind === 'hidden';

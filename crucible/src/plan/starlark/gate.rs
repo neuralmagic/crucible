@@ -53,28 +53,6 @@ impl From<Condition> for Spelled {
 }
 
 impl Condition {
-    /// The condition a params-schema `x-enabled-by` or `x-disabled-by` value spells.
-    pub fn read(value: &Value) -> Option<Self> {
-        match value {
-            Value::String(param) => Some(Condition::Switch(param.clone())),
-            Value::Object(entries) if entries.len() == 1 => {
-                let (param, value) = entries.iter().next()?;
-                Some(Condition::Choice {
-                    param: param.clone(),
-                    value: value.as_str()?.to_owned(),
-                })
-            }
-            _ => None,
-        }
-    }
-
-    pub fn json(&self) -> Value {
-        match self {
-            Condition::Switch(param) => Value::String(param.clone()),
-            Condition::Choice { param, value } => serde_json::json!({ param: value }),
-        }
-    }
-
     /// The parameter whose value decides this condition.
     pub fn param(&self) -> &str {
         match self {
@@ -136,9 +114,10 @@ impl Gate {
     /// The gate a params-schema property declares, if it declares one it can be read as.
     pub fn of_property(property: &Value) -> Option<Self> {
         Sense::ALL.into_iter().find_map(|sense| {
+            let raw = property.get(sense.schema_key())?;
             Some(Gate {
                 sense,
-                condition: Condition::read(property.get(sense.schema_key())?)?,
+                condition: serde_json::from_value(raw.clone()).ok()?,
             })
         })
     }
@@ -165,6 +144,39 @@ impl Gate {
             }
         }
     }
+}
+
+/// Whether one parameter is in effect, walking only its own gate chain.
+pub fn takes<'a>(
+    name: &str,
+    gate_of: impl Fn(&str) -> Option<&'a Gate>,
+    bound: impl Fn(&str) -> Option<Value>,
+) -> bool {
+    let mut chain = Vec::new();
+    let mut current = name;
+    while let Some(gate) = gate_of(current) {
+        if chain.contains(&current) {
+            return false;
+        }
+        chain.push(current);
+        current = gate.condition.param();
+    }
+    let mut in_effect = true;
+    for param_name in chain.into_iter().rev() {
+        let Some(gate) = gate_of(param_name) else {
+            return false;
+        };
+        let value = in_effect.then(|| bound(gate.condition.param())).flatten();
+        in_effect = gate.admits(value.as_ref());
+    }
+    in_effect
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Visiting,
+    Cyclic,
+    Taken(bool),
 }
 
 /// Every gated parameter's gate, by parameter name.
@@ -220,49 +232,52 @@ impl Gates {
     /// Which parameters a launch takes. `bound` is what a parameter binds when it is taken: the
     /// supplied value, else its default. A parameter on or behind a gate cycle is not taken.
     pub fn in_effect(&self, bound: impl Fn(&str) -> Option<Value>) -> InEffect<'_> {
-        let mut taken: BTreeMap<&str, bool> = BTreeMap::new();
-        for start in self.0.keys() {
-            let mut path: Vec<&str> = Vec::new();
-            let mut current = start.as_str();
-            let cyclic = loop {
-                if taken.contains_key(current) {
-                    break false;
-                }
-                let Some(gate) = self.0.get(current) else {
-                    taken.insert(current, true);
-                    break false;
+        fn resolve<'a>(
+            name: &'a str,
+            gates: &'a Gates,
+            bound: &impl Fn(&str) -> Option<Value>,
+            states: &mut BTreeMap<&'a str, State>,
+            values: &mut BTreeMap<String, Value>,
+        ) -> State {
+            if let Some(&state) = states.get(name) {
+                return match state {
+                    State::Visiting => State::Cyclic,
+                    other => other,
                 };
-                if path.contains(&current) {
-                    break true;
-                }
-                path.push(current);
-                current = gate.condition.param();
-            };
-            for name in path.into_iter().rev() {
-                let admitted = !cyclic
-                    && self.0.get(name).is_some_and(|gate| {
-                        let param = gate.condition.param();
-                        let value = taken
-                            .get(param)
-                            .copied()
-                            .unwrap_or(false)
-                            .then(|| bound(param))
-                            .flatten();
-                        gate.admits(value.as_ref())
-                    });
-                taken.insert(name, admitted);
             }
+            let Some(gate) = gates.0.get(name) else {
+                return State::Taken(true);
+            };
+            states.insert(name, State::Visiting);
+            let param = gate.condition.param();
+            let next = match resolve(param, gates, bound, states, values) {
+                State::Cyclic | State::Visiting => State::Cyclic,
+                State::Taken(parent_in_effect) => {
+                    let value = if parent_in_effect {
+                        if !values.contains_key(param)
+                            && let Some(v) = bound(param)
+                        {
+                            values.insert(param.to_owned(), v);
+                        }
+                        values.get(param)
+                    } else {
+                        None
+                    };
+                    State::Taken(gate.admits(value))
+                }
+            };
+            states.insert(name, next);
+            next
         }
-        let values = self
-            .0
-            .values()
-            .map(|gate| gate.condition.param())
-            .filter(|param| taken.get(param).copied().unwrap_or(true))
-            .filter_map(|param| Some((param.to_owned(), bound(param)?)))
-            .collect();
-        let out = taken
+
+        let mut states = BTreeMap::new();
+        let mut values = BTreeMap::new();
+        for name in self.0.keys() {
+            resolve(name, self, &bound, &mut states, &mut values);
+        }
+        let out = states
             .into_iter()
-            .filter(|(_, admitted)| !admitted)
+            .filter(|(_, state)| !matches!(state, State::Taken(true)))
             .map(|(name, _)| name.to_owned())
             .collect();
         InEffect {
@@ -293,9 +308,10 @@ impl InEffect<'_> {
         }
         let first = self.gates.get(name)?;
         let gate = first.condition.param().to_owned();
-        let state = match self.values.get(&gate) {
-            Some(value) if self.takes(&gate) => format!("is {value}"),
-            _ => "is not in effect".to_owned(),
+        let state = match (self.takes(&gate), self.values.get(&gate)) {
+            (true, Some(value)) => format!("is {value}"),
+            (true, None) => "is not set".to_owned(),
+            (false, _) => "is not in effect".to_owned(),
         };
         let mut settings = vec![first.setting()];
         let mut current = gate.as_str();
@@ -395,24 +411,50 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_cycle_is_named_and_excludes_every_param_on_it() {
+    fn a_gate_cycle_is_named_and_excludes_every_param_on_or_behind_it() {
         let switch = |by: &str| Gate {
             sense: Sense::DisabledBy,
             condition: Condition::Switch(by.into()),
         };
         let gates = Gates::new([
+            ("0_before".to_owned(), switch("a")),
             ("a".to_owned(), switch("b")),
             ("b".to_owned(), switch("c")),
             ("c".to_owned(), switch("a")),
             ("d".to_owned(), switch("e")),
+            ("z_after".to_owned(), switch("a")),
         ]);
         assert_eq!(
             gates.cycle(),
             Some(vec!["a".into(), "b".into(), "c".into(), "a".into()])
         );
         let effect = gates.in_effect(|_| Some(Value::Bool(false)));
-        assert!(!effect.takes("a") && !effect.takes("b") && !effect.takes("c"));
+        for name in ["0_before", "a", "b", "c", "z_after"] {
+            assert!(!effect.takes(name), "{name}");
+            assert!(!takes(name, |n| gates.get(n), |_| Some(Value::Bool(false))));
+        }
         assert!(effect.takes("d"));
+        assert!(takes("d", |n| gates.get(n), |_| Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn an_unset_gate_in_effect_reports_not_set() {
+        let gates = Gates::new([(
+            "branch".to_owned(),
+            Gate {
+                sense: Sense::EnabledBy,
+                condition: Condition::Switch("override".into()),
+            },
+        )]);
+        let effect = gates.in_effect(|_| None);
+        assert_eq!(
+            effect.refusal("branch"),
+            Some(Refusal {
+                gate: "override".into(),
+                state: "is not set".into(),
+                admit: "set override to true".into(),
+            })
+        );
     }
 
     #[test]
@@ -422,9 +464,7 @@ mod tests {
             serde_json::json!({"change_type": "bugfix"}),
         ] {
             let condition: Condition = serde_json::from_value(json.clone()).expect("reads");
-            assert_eq!(Condition::read(&json), Some(condition.clone()));
             assert_eq!(serde_json::to_value(&condition).expect("writes"), json);
-            assert_eq!(condition.json(), json);
         }
         assert!(
             serde_json::from_value::<Condition>(serde_json::json!({"a": "x", "b": "y"})).is_err()

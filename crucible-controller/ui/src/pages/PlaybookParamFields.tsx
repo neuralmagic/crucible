@@ -48,8 +48,8 @@ export function PlaybookParamFields({
       return next;
     });
   };
-  const bound = boundValues(specs, values);
   const taken = inEffect(specs, values);
+  const bound = boundValues(specs, values, taken);
   const input = (spec: ParamFieldSpec) => {
     const field = {
       id: `${idPrefix}-param-${spec.name}`,

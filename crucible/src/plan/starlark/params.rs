@@ -212,16 +212,12 @@ impl ParamSpec {
             .chain(&self.confirm_from)
     }
 
-    pub fn gate(&self) -> Option<Gate> {
-        let (sense, condition) = match (&self.enabled_by, &self.disabled_by) {
-            (Some(condition), _) => (Sense::EnabledBy, condition),
-            (None, Some(condition)) => (Sense::DisabledBy, condition),
-            (None, None) => return None,
-        };
-        Some(Gate {
-            sense,
-            condition: condition.clone(),
-        })
+    pub fn gate(&self) -> Option<(Sense, &Condition)> {
+        match (&self.enabled_by, &self.disabled_by) {
+            (Some(condition), _) => Some((Sense::EnabledBy, condition)),
+            (None, Some(condition)) => Some((Sense::DisabledBy, condition)),
+            (None, None) => None,
+        }
     }
 
     /// A value the declaration admits, for a compile that has no launch values. The two probes
@@ -434,13 +430,11 @@ impl Params {
                     param: spec.name.clone(),
                 });
             }
-            let Some(gate) = spec.gate() else {
+            let Some((sense, condition)) = spec.gate() else {
                 continue;
             };
-            let named = specs
-                .iter()
-                .find(|other| other.name == gate.condition.param());
-            let detail = match (named, &gate.condition) {
+            let named = specs.iter().find(|other| other.name == condition.param());
+            let detail = match (named, condition) {
                 (None, _) => Some("names an undeclared parameter"),
                 (Some(other), Condition::Switch(_)) if other.ty != ParamType::Bool => {
                     Some("names a parameter that is not a bool")
@@ -457,17 +451,17 @@ impl Params {
             if let Some(detail) = detail {
                 return Err(CompileError::ParamBadGate {
                     param: spec.name.clone(),
-                    field: gate.sense.field(),
-                    gate: gate.condition,
+                    field: sense.field(),
+                    gate: condition.clone(),
                     detail,
                 });
             }
-            if let (Some(other), Condition::Choice { param, value }) = (named, &gate.condition)
+            if let (Some(other), Condition::Choice { param, value }) = (named, condition)
                 && !other.choices.contains(value)
             {
                 return Err(CompileError::ParamGateNotAChoice {
                     param: spec.name.clone(),
-                    field: gate.sense.field(),
+                    field: sense.field(),
                     gate: param.clone(),
                     value: value.clone(),
                     choices: other.choices.clone(),
@@ -542,11 +536,16 @@ impl Params {
     }
 
     pub fn gates(&self) -> Gates {
-        Gates::new(
-            self.0
-                .iter()
-                .filter_map(|spec| Some((spec.name.clone(), spec.gate()?))),
-        )
+        Gates::new(self.0.iter().filter_map(|spec| {
+            let (sense, condition) = spec.gate()?;
+            Some((
+                spec.name.clone(),
+                Gate {
+                    sense,
+                    condition: condition.clone(),
+                },
+            ))
+        }))
     }
 
     pub(crate) fn read_schemas(
@@ -648,8 +647,8 @@ impl Params {
             if spec.multiline {
                 property.insert("x-multiline".into(), serde_json::json!(true));
             }
-            if let Some(gate) = spec.gate() {
-                property.insert(gate.sense.schema_key().into(), gate.condition.json());
+            if let Some((sense, condition)) = spec.gate() {
+                property.insert(sense.schema_key().into(), serde_json::json!(condition));
             }
             if spec.required {
                 required.push(spec.name.clone());

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crucible::plan::starlark::gate::{Condition, Gate, Gates};
+use crucible::plan::starlark::gate::{self, Condition, Gate};
 use crucible_contract::calls::{MAX_FILE_PARAM_BYTES, MAX_JSON_PARAM_BYTES};
 use crucible_contract::emits::JsonSchema;
 use rune::TextEdit;
@@ -332,13 +332,13 @@ fn key_text(fields: &[Field], answers: &[Answer], name: &str) -> String {
 
 /// The value a launch binds for the field `name` were it sent: its answer, else its default.
 fn bound(fields: &[Field], answers: &[Answer], name: &str) -> Option<Value> {
-    let field = fields.iter().find(|f| f.name == name)?;
-    Some(match answer_to(fields, answers, name) {
+    let index = fields.iter().position(|f| f.name == name)?;
+    Some(match answers.get(index) {
         Some(Answer::Flag(on)) => Value::Bool(*on),
         Some(Answer::Text(edit)) if !edit.text.trim().is_empty() => {
             Value::String(edit.text.trim().to_string())
         }
-        _ => field.default.clone(),
+        _ => fields[index].default.clone(),
     })
 }
 
@@ -353,17 +353,11 @@ fn answer_to<'a>(fields: &[Field], answers: &'a [Answer], name: &str) -> Option<
 impl Field {
     /// Whether this field is sent: it has no gate, or its gate field is sent and admits it.
     pub fn enabled(&self, fields: &[Field], answers: &[Answer]) -> bool {
-        if self.offer.gate.is_none() {
-            return true;
-        }
-        let gates = Gates::new(
-            fields
-                .iter()
-                .filter_map(|f| Some((f.name.clone(), f.offer.gate.clone()?))),
-        );
-        gates
-            .in_effect(|name| bound(fields, answers, name))
-            .takes(&self.name)
+        gate::takes(
+            &self.name,
+            |name| fields.iter().find(|f| f.name == name)?.offer.gate.as_ref(),
+            |name| bound(fields, answers, name),
+        )
     }
 
     /// Whether the form shows this field: it is sent, and it is not a confirmation nothing needs.
