@@ -445,6 +445,9 @@ impl CompileContext {
                     }
                 },
             }),
+            None if self.param_types.contains_key(name) => Err(CompileError::ParamNotInEffect {
+                name: name.to_owned(),
+            }),
             None => Err(CompileError::ParamNotDeclared {
                 name: name.to_owned(),
             }),
@@ -1710,7 +1713,7 @@ pub(crate) fn take_param_reads(
     let Value::List(items) = list else {
         return Err(wrong_type("params", "a list of parameter names"));
     };
-    let declared: BTreeSet<String> = state.context_mut().params.keys().cloned().collect();
+    let declared: BTreeSet<String> = state.context_mut().param_types.keys().cloned().collect();
     let mut reads = BTreeSet::new();
     for item in items {
         let Value::String(name) = item else {

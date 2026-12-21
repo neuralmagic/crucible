@@ -1,15 +1,16 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Mono } from '../ui';
 import { CheckField, CheckGroupField, FormGrid, SelectField, TextAreaField, TextField } from './formControls';
 import {
   boundValues,
   confirmation,
-  isEnabled,
+  inEffect,
   listEntries,
   offeredChoices,
   paramBlocks,
   placeholderFor,
   spellingOf,
+  type ParamBlock,
   type ParamFieldSpec,
 } from './playbookLaunchForm';
 
@@ -27,8 +28,8 @@ export interface PlaybookParamFieldsProps {
 }
 
 /// The pack's declared params, one input each. Page-independent because the schedule form and the
-/// ask forms render the same document. A boolean that gates other fields renders as a checkbox
-/// heading a group of the fields it gates.
+/// ask forms render the same document. A param that gates other fields heads a group of the fields
+/// it gates, a boolean as a checkbox.
 export function PlaybookParamFields({
   idPrefix,
   specs,
@@ -48,12 +49,13 @@ export function PlaybookParamFields({
     });
   };
   const bound = boundValues(specs, values);
+  const taken = inEffect(specs, values);
   const input = (spec: ParamFieldSpec) => {
     const field = {
       id: `${idPrefix}-param-${spec.name}`,
       label: <Mono size="label">{spec.name}</Mono>,
       required: spec.required,
-      disabled: !isEnabled(spec, values),
+      disabled: !taken.has(spec.name),
       mono: true,
       autoFocus: spec.name === first,
       value: values[spec.name] ?? '',
@@ -151,26 +153,27 @@ export function PlaybookParamFields({
       <TextField key={spec.name} {...field} placeholder={placeholder} />
     );
   };
-  return (
-    <FormGrid>
-      {paramBlocks(specs).map((block) =>
-        block.kind === 'field' ? (
-          input(block.spec)
+  const render = (block: ParamBlock): ReactNode =>
+    block.kind === 'field' ? (
+      input(block.spec)
+    ) : (
+      <fieldset key={block.gate.name} className="m-0 grid gap-4 border border-rule-hard p-3">
+        {block.gate.valueType === 'boolean' ? (
+          <CheckField
+            id={`${idPrefix}-param-${block.gate.name}`}
+            label={<Mono size="label">{block.gate.name}</Mono>}
+            checked={(values[block.gate.name] ?? '').trim().toLowerCase() === 'true'}
+            disabled={!taken.has(block.gate.name)}
+            onChange={(checked) => {
+              onChange(block.gate.name, checked ? 'true' : 'false');
+            }}
+            description={block.gate.description ?? undefined}
+          />
         ) : (
-          <fieldset key={block.gate.name} className="m-0 grid gap-4 border border-rule-hard p-3">
-            <CheckField
-              id={`${idPrefix}-param-${block.gate.name}`}
-              label={<Mono size="label">{block.gate.name}</Mono>}
-              checked={(values[block.gate.name] ?? '').trim().toLowerCase() === 'true'}
-              onChange={(checked) => {
-                onChange(block.gate.name, checked ? 'true' : 'false');
-              }}
-              description={block.gate.description ?? undefined}
-            />
-            {block.fields.map(input)}
-          </fieldset>
-        )
-      )}
-    </FormGrid>
-  );
+          input(block.gate)
+        )}
+        {block.blocks.map(render)}
+      </fieldset>
+    );
+  return <FormGrid>{paramBlocks(specs).map(render)}</FormGrid>;
 }

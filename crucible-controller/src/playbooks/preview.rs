@@ -10,6 +10,8 @@
 use crate::playbooks::plan_graph::{WorkflowGraphDto, graph_from_compiled, graph_from_sketch};
 use crate::playbooks::registry::RegisterError;
 use anyhow::Context;
+use crucible::plan::starlark::gate::Gates;
+use crucible::plan::starlark::params::ParamType;
 use crucible::plan::starlark::{CompileRoot, check_file_in, declared_params};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -60,18 +62,20 @@ pub(crate) fn effective(
     let properties = schema
         .and_then(|s| s.get("properties"))
         .and_then(|p| p.as_object());
-    let gate_on = |gate: &str| match params.get(gate) {
-        Some(raw) => matches!(raw.as_str(), "true" | "True"),
-        None => properties
-            .and_then(|p| p.get(gate))
-            .and_then(|g| g.get("default"))
-            .is_some_and(|d| d == true),
-    };
+    let gates = schema.map(Gates::of_schema).unwrap_or_default();
+    let effect = gates.in_effect(|name| {
+        let property = properties?.get(name)?;
+        match params.get(name) {
+            Some(raw) => ParamType::from_schema(property)
+                .read(raw)
+                .ok()
+                .map(|value| value.json()),
+            None => property.get("default").cloned(),
+        }
+    });
     if let Some(properties) = properties {
         for (name, property) in properties {
-            if crate::playbooks::registry::param_gate(property)
-                .is_some_and(|(gate, admits)| gate_on(gate) != admits)
-            {
+            if !effect.takes(name) {
                 continue;
             }
             if let Some(default) = property.get("default").and_then(|d| d.as_str()) {
@@ -513,6 +517,32 @@ mod tests {
             BTreeMap::from([
                 ("auto_release".to_string(), "false".to_string()),
                 ("target_release".to_string(), String::new()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_default_behind_a_gate_out_of_effect_is_not_supplied() {
+        let schema: serde_json::Value = serde_json::from_str(
+            r#"{"properties":{"change_type":{"type":"string","default":"bugfix","enum":["bugfix","feature"]},
+                "auto":{"type":"boolean","default":true,"x-enabled-by":{"change_type":"bugfix"}},
+                "release":{"type":"string","default":"","x-disabled-by":"auto"},
+                "note":{"type":"string","default":"","x-enabled-by":"auto"}}}"#,
+        )
+        .expect("fixture");
+        assert_eq!(
+            effective(Some(&schema), &BTreeMap::new(), Unvalued::Refuse),
+            BTreeMap::from([
+                ("change_type".to_string(), "bugfix".to_string()),
+                ("note".to_string(), String::new()),
+            ])
+        );
+        let feature = BTreeMap::from([("change_type".to_string(), "feature".to_string())]);
+        assert_eq!(
+            effective(Some(&schema), &feature, Unvalued::Refuse),
+            BTreeMap::from([
+                ("change_type".to_string(), "feature".to_string()),
+                ("release".to_string(), String::new()),
             ])
         );
     }

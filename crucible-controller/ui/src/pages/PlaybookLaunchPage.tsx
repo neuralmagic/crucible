@@ -201,7 +201,7 @@ export function PlaybookLaunchPage() {
   const checkField = (name: string) => {
     const spec = specs.find((s) => s.name === name);
     if (spec === undefined) return;
-    const message = validateParam(spec, values[name] ?? '', boundValues(specs, values));
+    const message = validateParam(spec, values[name] ?? '', boundValues(specs, values), specs);
     setFieldErrors((previous) => {
       const next = new Map(previous);
       if (message === null) next.delete(name);
@@ -228,7 +228,7 @@ export function PlaybookLaunchPage() {
     const clientErrors = new Map<string, string>();
     const bound = boundValues(specs, values);
     for (const spec of specs) {
-      const message = validateParam(spec, values[spec.name] ?? '', bound);
+      const message = validateParam(spec, values[spec.name] ?? '', bound, specs);
       if (message !== null) clientErrors.set(spec.name, message);
     }
     setFieldErrors(clientErrors);
