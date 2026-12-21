@@ -12,6 +12,7 @@ mod ctor;
 mod editions;
 pub mod error;
 mod fanout;
+pub mod gate;
 pub(crate) mod globals;
 pub mod idents;
 mod loader;
@@ -3949,7 +3950,7 @@ params = {
         ] {
             let error = params.bind(&off).unwrap_err();
             assert!(
-                matches!(&error, CompileError::ParamNotEnabled { name, gate, admits: true } if name == "branch" && gate == "override_branch"),
+                matches!(&error, CompileError::ParamNotEnabled { name, gate, admit, .. } if name == "branch" && gate == "override_branch" && admit == "set override_branch to true"),
                 "{}",
                 crate::errors::report(&error)
             );
@@ -3998,7 +3999,7 @@ params = {
         ] {
             let error = params.bind(&on).unwrap_err();
             assert!(
-                matches!(&error, CompileError::ParamNotEnabled { name, gate, admits: false } if name == "target_release" && gate == "auto_release"),
+                matches!(&error, CompileError::ParamNotEnabled { name, gate, .. } if name == "target_release" && gate == "auto_release"),
                 "{}",
                 crate::errors::report(&error)
             );
@@ -4012,24 +4013,14 @@ params = {
     }
 
     #[test]
-    fn a_gate_must_name_an_ungated_bool_and_gate_an_optional_param() {
+    fn a_gate_must_name_a_declared_bool_and_gate_an_optional_param() {
         for field in ["enabled_by", "disabled_by"] {
             for (gate_decl, gated_extra, detail) in [
-                ("", "", "is not declared"),
+                ("", "", "names an undeclared parameter"),
                 (
                     r#""switch": {"type": "string", "default": ""},"#,
                     "",
-                    "is not a bool",
-                ),
-                (
-                    r#""other": {"type": "bool", "default": False}, "switch": {"type": "bool", "default": False, "enabled_by": "other"},"#,
-                    "",
-                    "is itself gated by another parameter",
-                ),
-                (
-                    r#""other": {"type": "bool", "default": False}, "switch": {"type": "bool", "default": False, "disabled_by": "other"},"#,
-                    "",
-                    "is itself gated by another parameter",
+                    "names a parameter that is not a bool",
                 ),
                 (
                     r#""switch": {"type": "bool", "default": False},"#,
@@ -4053,6 +4044,203 @@ params = {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_value_gate_must_name_one_static_choice_of_a_string_param() {
+        for field in ["enabled_by", "disabled_by"] {
+            for (kind_decl, detail) in [
+                (
+                    r#"{"type": "bool", "default": False}"#,
+                    "names a parameter that is not a string",
+                ),
+                (
+                    r#"{"type": "list<string>", "default": [], "choices": ["bugfix"]}"#,
+                    "names a parameter that is not a string",
+                ),
+                (
+                    r#"{"type": "string", "default": "bugfix"}"#,
+                    "names a parameter without static choices",
+                ),
+                (
+                    r#"{"type": "string", "default": "", "choices_from": {"task": "t", "field": "f"}}"#,
+                    "names a parameter without static choices",
+                ),
+            ] {
+                let source = format!(
+                    r#"params = {{"kind": {kind_decl}, "gated": {{"type": "bool", "default": True, "{field}": {{"kind": "bugfix"}}}}}}
+"#
+                );
+                let error = read_params(&source, Path::new("workflow.star")).unwrap_err();
+                assert!(
+                    matches!(&error, CompileError::ParamBadGate { field: f, detail: d, .. } if *f == field && *d == detail),
+                    "{field} {kind_decl}: {}",
+                    crate::errors::report(&error)
+                );
+            }
+            let source = format!(
+                r#"params = {{"kind": {{"type": "string", "default": "bugfix", "choices": ["bugfix", "feature"]}}, "gated": {{"type": "bool", "default": True, "{field}": {{"kind": "hotfix"}}}}}}
+"#
+            );
+            let error = read_params(&source, Path::new("workflow.star")).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    r#"parameter "gated" is {field} "kind" = "hotfix", which is not one of kind's choices: bugfix, feature"#
+                )
+            );
+            for shape in [
+                r#"{"kind": "bugfix", "other": "x"}"#,
+                r#"{"kind": True}"#,
+                "{}",
+            ] {
+                let source = format!(
+                    r#"params = {{"kind": {{"type": "string", "default": "bugfix", "choices": ["bugfix"]}}, "gated": {{"type": "bool", "default": True, "{field}": {shape}}}}}
+"#
+                );
+                let error = read_params(&source, Path::new("workflow.star")).unwrap_err();
+                assert!(
+                    matches!(&error, CompileError::ParamFieldWrongShape { field: f, .. } if *f == field),
+                    "{shape}: {}",
+                    crate::errors::report(&error)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gates_that_gate_each_other_in_a_cycle_are_refused_naming_the_cycle() {
+        let source = r#"
+params = {
+    "a": {"type": "bool", "default": False, "enabled_by": "c"},
+    "b": {"type": "bool", "default": False, "disabled_by": "a"},
+    "c": {"type": "bool", "default": False, "enabled_by": "b"},
+}
+"#;
+        let error = read_params(source, Path::new("workflow.star")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parameters gate each other in a cycle: a -> c -> b -> a; break it"
+        );
+    }
+
+    /// The backport playbook's chain: a feature has no release fan-out, so the release switch is
+    /// out of effect, and the manual release pick it would disable is open.
+    #[test]
+    fn a_value_gate_chains_through_a_gated_switch() {
+        let source = r#"
+params = {
+    "change_type": {"type": "string", "default": "bugfix", "choices": ["bugfix", "feature"]},
+    "auto_select_releases": {"type": "bool", "default": True, "enabled_by": {"change_type": "bugfix"}},
+    "target_release": {"type": "string", "default": "", "disabled_by": "auto_select_releases"},
+}
+"#;
+        let params = read_params(source, Path::new("workflow.star"))
+            .unwrap_or_else(|error| panic!("{}", crate::errors::report(&error)));
+        let schema = params.json_schema();
+        assert_eq!(
+            schema["properties"]["auto_select_releases"]["x-enabled-by"],
+            serde_json::json!({"change_type": "bugfix"})
+        );
+        assert_eq!(
+            schema["properties"]["target_release"]["x-disabled-by"],
+            "auto_select_releases"
+        );
+        let supplied = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let bound = params.bind(&supplied(&[])).expect("defaults bind");
+        assert_eq!(
+            bound.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["auto_select_releases", "change_type"]
+        );
+        let feature = params
+            .bind(&supplied(&[
+                ("change_type", "feature"),
+                ("target_release", "3.4"),
+            ]))
+            .unwrap_or_else(|error| panic!("{}", crate::errors::report(&error)));
+        assert_eq!(
+            feature,
+            BTreeMap::from([
+                (
+                    "change_type".to_owned(),
+                    ParamValue::String("feature".into())
+                ),
+                (
+                    "target_release".to_owned(),
+                    ParamValue::String("3.4".into())
+                ),
+            ])
+        );
+        let refused = [
+            (
+                supplied(&[("change_type", "bugfix"), ("target_release", "3.4")]),
+                "target_release",
+                r#"parameter "target_release" was supplied while "auto_select_releases" is true; set auto_select_releases to false to use it"#,
+            ),
+            (
+                supplied(&[
+                    ("change_type", "feature"),
+                    ("auto_select_releases", "false"),
+                ]),
+                "auto_select_releases",
+                r#"parameter "auto_select_releases" was supplied while "change_type" is "feature"; set change_type to "bugfix" to use it"#,
+            ),
+        ];
+        for (launch, refused_name, message) in refused {
+            let error = params.bind(&launch).unwrap_err();
+            assert!(
+                matches!(&error, CompileError::ParamNotEnabled { name, .. } if name == refused_name),
+                "{}",
+                crate::errors::report(&error)
+            );
+            assert_eq!(error.to_string(), message);
+        }
+        assert!(
+            params
+                .bind(&supplied(&[
+                    ("auto_select_releases", "false"),
+                    ("target_release", "3.4")
+                ]))
+                .is_ok()
+        );
+    }
+
+    /// A param out of effect binds nothing, so the source reads it only where its gate admits it,
+    /// and a task may still name it among the params it reads.
+    #[test]
+    fn a_param_out_of_effect_is_unbound_but_still_declared() {
+        let pack = temp_pack("params-out-of-effect");
+        let path = pack.join("workflow.star");
+        let source = |read: &str| {
+            format!(
+                r#"
+params = {{
+    "change_type": {{"type": "string", "default": "bugfix", "choices": ["bugfix", "feature"]}},
+    "auto": {{"type": "bool", "default": True, "enabled_by": {{"change_type": "bugfix"}}}},
+}}
+work = command(name = "work", run = "true", params = ["auto"], emits = ["done"])
+{read}
+workflow(type = "playbook", tasks = [work])
+"#
+            )
+        };
+        let feature = BTreeMap::from([("change_type".to_owned(), "feature".to_owned())]);
+        let compiled = compile_source_with(&source(""), &path, &pack, &feature)
+            .unwrap_or_else(|error| panic!("{}", crate::errors::report(&error)));
+        assert!(!compiled.workflow.params.contains_key("auto"));
+        let error = compile_source_with(&source(r#"x = param("auto")"#), &path, &pack, &feature)
+            .unwrap_err();
+        let report = crate::errors::report(&error);
+        assert!(
+            report.contains(r#"param("auto") is not in effect"#),
+            "{report}"
+        );
+        let _ = std::fs::remove_dir_all(&pack);
     }
 
     #[test]

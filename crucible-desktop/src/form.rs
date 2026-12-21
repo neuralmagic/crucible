@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crucible::plan::starlark::gate::{self, Condition, Gate};
 use crucible_contract::calls::{MAX_FILE_PARAM_BYTES, MAX_JSON_PARAM_BYTES};
 use crucible_contract::emits::JsonSchema;
 use rune::TextEdit;
@@ -79,17 +80,11 @@ pub struct Field {
     pub offer: Offer,
 }
 
-/// A bool field, and the value it must hold for the field it gates to be sent.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Gate {
-    pub by: String,
-    pub admits: bool,
-}
-
 /// What a field offers beyond its kind, from the schema's `x-` keys.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Offer {
-    /// The bool field that switches whether this one is sent (`x-enabled-by`, `x-disabled-by`).
+    /// The field and condition that switch whether this one is sent (`x-enabled-by`,
+    /// `x-disabled-by`).
     pub gate: Option<Gate>,
     /// Choices from the latest snapshot of a task output (`x-choices-snapshot`).
     pub snapshot: Option<Lists>,
@@ -237,20 +232,17 @@ fn param_type(prop: &Value) -> Option<&str> {
 }
 
 fn offer(prop: &Value, props: &Map<String, Value>) -> Offer {
-    let gate = [("x-enabled-by", true), ("x-disabled-by", false)]
-        .into_iter()
-        .find_map(|(key, admits)| Some((prop.get(key)?.as_str()?, admits)))
-        .filter(|(by, _)| {
-            props
-                .get(*by)
-                .and_then(|g| g.get("type"))
-                .and_then(Value::as_str)
-                == Some("boolean")
-        })
-        .map(|(by, admits)| Gate {
-            by: by.to_string(),
-            admits,
-        });
+    let gate = Gate::of_property(prop).filter(|gate| {
+        let typed = props
+            .get(gate.condition.param())
+            .and_then(|g| g.get("type"))
+            .and_then(Value::as_str);
+        typed
+            == Some(match gate.condition {
+                Condition::Switch(_) => "boolean",
+                Condition::Choice { .. } => "string",
+            })
+    });
     let snapshot = prop.get("x-choices-from").and_then(|from| {
         let value = prop.get("x-choices-snapshot")?.get("value")?;
         match keyed_by(from, props)? {
@@ -338,6 +330,18 @@ fn key_text(fields: &[Field], answers: &[Answer], name: &str) -> String {
     }
 }
 
+/// The value a launch binds for the field `name` were it sent: its answer, else its default.
+fn bound(fields: &[Field], answers: &[Answer], name: &str) -> Option<Value> {
+    let index = fields.iter().position(|f| f.name == name)?;
+    Some(match answers.get(index) {
+        Some(Answer::Flag(on)) => Value::Bool(*on),
+        Some(Answer::Text(edit)) if !edit.text.trim().is_empty() => {
+            Value::String(edit.text.trim().to_string())
+        }
+        _ => fields[index].default.clone(),
+    })
+}
+
 /// The answer to the field named `name`.
 fn answer_to<'a>(fields: &[Field], answers: &'a [Answer], name: &str) -> Option<&'a Answer> {
     fields
@@ -347,11 +351,13 @@ fn answer_to<'a>(fields: &[Field], answers: &'a [Answer], name: &str) -> Option<
 }
 
 impl Field {
-    /// Whether this field is sent: it has no gate, or its gate holds the value that admits it.
+    /// Whether this field is sent: it has no gate, or its gate field is sent and admits it.
     pub fn enabled(&self, fields: &[Field], answers: &[Answer]) -> bool {
-        self.offer.gate.as_ref().is_none_or(|gate| {
-            matches!(answer_to(fields, answers, &gate.by), Some(Answer::Flag(on)) if *on == gate.admits)
-        })
+        gate::takes(
+            &self.name,
+            |name| fields.iter().find(|f| f.name == name)?.offer.gate.as_ref(),
+            |name| bound(fields, answers, name),
+        )
     }
 
     /// Whether the form shows this field: it is sent, and it is not a confirmation nothing needs.
@@ -1437,6 +1443,52 @@ mod tests {
             Some(vec!["llm-d".to_string()])
         );
         assert_eq!(f[3].placeholder(&f, &with(false)), "rhoai-3.1");
+    }
+
+    fn backport() -> serde_json::Value {
+        json!({
+            "properties": {
+                "change_type": {"type": "string", "default": "bugfix", "enum": ["bugfix", "feature"]},
+                "auto": {"type": "boolean", "default": true, "x-enabled-by": {"change_type": "bugfix"}},
+                "release": {"type": "string", "default": "3.0", "x-disabled-by": "auto"},
+                "component": {
+                    "type": "string",
+                    "x-choices-from": {"task": "sheet", "field": "components", "keyed_by": "release"},
+                    "x-choices-snapshot": {"value": {"3.0": ["vllm"], "3.1": ["llm-d"]}}
+                }
+            },
+            "x-order": ["change_type", "auto", "release", "component"]
+        })
+    }
+
+    #[test]
+    fn a_feature_greys_the_release_switch_and_opens_the_release_it_disables() {
+        let f = fields(&backport());
+        let with = |kind: &str| {
+            answer(
+                &f,
+                &[
+                    ("change_type", json!(kind)),
+                    ("auto", json!(true)),
+                    ("release", json!("3.1")),
+                ],
+            )
+        };
+        let feature = with("feature");
+        assert!(!f[1].shown(&f, &feature));
+        assert!(f[2].shown(&f, &feature));
+        let sent = params(&f, &feature).unwrap();
+        assert_eq!(sent.get("auto"), None);
+        assert_eq!(sent["release"], json!("3.1"));
+        assert_eq!(f[3].offered(&f, &feature), Some(vec!["llm-d".to_string()]));
+
+        let bugfix = with("bugfix");
+        assert!(f[1].shown(&f, &bugfix));
+        assert!(!f[2].shown(&f, &bugfix));
+        let sent = params(&f, &bugfix).unwrap();
+        assert_eq!(sent["auto"], json!(true));
+        assert_eq!(sent.get("release"), None);
+        assert_eq!(f[3].offered(&f, &bugfix), Some(vec!["vllm".to_string()]));
     }
 
     #[test]

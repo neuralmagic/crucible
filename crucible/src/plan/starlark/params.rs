@@ -20,6 +20,7 @@ use crate::plan::param::ParamValue;
 use crate::plan::starlark::error::{
     CompileError, MAX_NESTING_DEPTH, MAX_SOURCE_BYTES, SourceAnchor,
 };
+use crate::plan::starlark::gate::{Condition, Gate, Gates, Sense};
 use crucible_contract::calls::{FileRef, MAX_FILE_PARAM_BYTES};
 use crucible_contract::emits::JsonSchema;
 
@@ -175,12 +176,13 @@ pub struct ParamSpec {
     /// a launcher must confirm by setting this boolean true.
     #[serde(default)]
     pub confirm_from: Option<ChoicesFrom>,
-    /// The boolean parameter that must be true for this one to be supplied.
+    /// The condition that must hold, with its gate in effect, for this one to be taken.
     #[serde(default)]
-    pub enabled_by: Option<String>,
-    /// The boolean parameter that must be false for this one to be supplied.
+    pub enabled_by: Option<Condition>,
+    /// The condition that must not hold, unless its gate is out of effect, for this one to be
+    /// taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disabled_by: Option<String>,
+    pub disabled_by: Option<Condition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,11 +212,10 @@ impl ParamSpec {
             .chain(&self.confirm_from)
     }
 
-    /// The boolean parameter gating this one and the value it must bind for this one to be taken.
-    pub fn gate(&self) -> Option<(&str, bool)> {
+    pub fn gate(&self) -> Option<(Sense, &Condition)> {
         match (&self.enabled_by, &self.disabled_by) {
-            (Some(gate), _) => Some((gate, true)),
-            (None, Some(gate)) => Some((gate, false)),
+            (Some(condition), _) => Some((Sense::EnabledBy, condition)),
+            (None, Some(condition)) => Some((Sense::DisabledBy, condition)),
             (None, None) => None,
         }
     }
@@ -429,31 +430,53 @@ impl Params {
                     param: spec.name.clone(),
                 });
             }
-            let Some((gate, admits)) = spec.gate() else {
+            let Some((sense, condition)) = spec.gate() else {
                 continue;
             };
-            let detail = match specs.iter().find(|other| other.name == gate) {
-                None => Some("is not declared"),
-                Some(other) if other.ty != ParamType::Bool => Some("is not a bool"),
-                Some(other) if other.gate().is_some() => {
-                    Some("is itself gated by another parameter")
+            let named = specs.iter().find(|other| other.name == condition.param());
+            let detail = match (named, condition) {
+                (None, _) => Some("names an undeclared parameter"),
+                (Some(other), Condition::Switch(_)) if other.ty != ParamType::Bool => {
+                    Some("names a parameter that is not a bool")
                 }
-                Some(_) if spec.required => Some("cannot gate a required parameter"),
-                Some(_) => None,
+                (Some(other), Condition::Choice { .. }) if other.ty != ParamType::String => {
+                    Some("names a parameter that is not a string")
+                }
+                (Some(other), Condition::Choice { .. }) if other.choices.is_empty() => {
+                    Some("names a parameter without static choices")
+                }
+                _ if spec.required => Some("cannot gate a required parameter"),
+                _ => None,
             };
             if let Some(detail) = detail {
                 return Err(CompileError::ParamBadGate {
                     param: spec.name.clone(),
-                    field: if admits { "enabled_by" } else { "disabled_by" },
-                    gate: gate.to_owned(),
+                    field: sense.field(),
+                    gate: condition.clone(),
                     detail,
                 });
             }
+            if let (Some(other), Condition::Choice { param, value }) = (named, condition)
+                && !other.choices.contains(value)
+            {
+                return Err(CompileError::ParamGateNotAChoice {
+                    param: spec.name.clone(),
+                    field: sense.field(),
+                    gate: param.clone(),
+                    value: value.clone(),
+                    choices: other.choices.clone(),
+                });
+            }
         }
-        Ok(Params(specs))
+        let params = Params(specs);
+        if let Some(cycle) = params.gates().cycle() {
+            return Err(CompileError::ParamGateCycle { cycle });
+        }
+        Ok(params)
     }
 
-    /// Bind supplied values, filling defaults and refusing what the declaration forbids.
+    /// Bind supplied values, filling defaults and refusing what the declaration forbids. A
+    /// parameter its gate does not admit binds nothing, and supplying it is refused.
     ///
     /// Everything a launcher supplies arrives as text, because a command line and a JSON form
     /// and an ask all hand over text. Parsing is the declaration's job, which is what keeps
@@ -490,24 +513,39 @@ impl Params {
             check(spec, &value)?;
             bound.insert(spec.name.clone(), value);
         }
-        for spec in &self.0 {
-            if let Some((gate, admits)) = spec.gate()
-                && supplied.contains_key(&spec.name)
-                && bound.get(gate) != Some(&ParamValue::Bool(admits))
-            {
-                return Err(CompileError::ParamNotEnabled {
-                    name: spec.name.clone(),
-                    gate: gate.to_owned(),
-                    admits,
-                });
-            }
+        let gates = self.gates();
+        let effect = gates.in_effect(|name| bound.get(name).map(ParamValue::json));
+        if let Some((name, refusal)) = supplied
+            .keys()
+            .find_map(|name| Some((name, effect.refusal(name)?)))
+        {
+            return Err(CompileError::ParamNotEnabled {
+                name: name.clone(),
+                gate: refusal.gate,
+                state: refusal.state,
+                admit: refusal.admit,
+            });
         }
+        bound.retain(|name, _| effect.takes(name));
         Ok(bound)
     }
 
     /// The declarations, in the order the source wrote them.
     pub fn specs(&self) -> &[ParamSpec] {
         &self.0
+    }
+
+    pub fn gates(&self) -> Gates {
+        Gates::new(self.0.iter().filter_map(|spec| {
+            let (sense, condition) = spec.gate()?;
+            Some((
+                spec.name.clone(),
+                Gate {
+                    sense,
+                    condition: condition.clone(),
+                },
+            ))
+        }))
     }
 
     pub(crate) fn read_schemas(
@@ -609,11 +647,8 @@ impl Params {
             if spec.multiline {
                 property.insert("x-multiline".into(), serde_json::json!(true));
             }
-            if let Some(gate) = &spec.enabled_by {
-                property.insert("x-enabled-by".into(), serde_json::json!(gate));
-            }
-            if let Some(gate) = &spec.disabled_by {
-                property.insert("x-disabled-by".into(), serde_json::json!(gate));
+            if let Some((sense, condition)) = spec.gate() {
+                property.insert(sense.schema_key().into(), serde_json::json!(condition));
             }
             if spec.required {
                 required.push(spec.name.clone());
@@ -999,19 +1034,13 @@ fn spec(name: &str, expression: &Expr) -> Result<ParamSpec> {
         allow_other,
         placeholder_from,
         confirm_from,
-        enabled_by: field(
-            &declared,
-            name,
-            "enabled_by",
-            "a string literal",
-            literal_string,
-        )?,
+        enabled_by: field(&declared, name, "enabled_by", GATE_SHAPE, literal_condition)?,
         disabled_by: field(
             &declared,
             name,
             "disabled_by",
-            "a string literal",
-            literal_string,
+            GATE_SHAPE,
+            literal_condition,
         )?,
         schema,
         schema_document: None,
@@ -1046,6 +1075,25 @@ fn field<T>(
 fn literal_string(expression: &Expr) -> Option<String> {
     match expression {
         Expr::Literal(AstLiteral::String(s)) => Some(s.node.clone()),
+        _ => None,
+    }
+}
+
+const GATE_SHAPE: &str =
+    "a bool parameter's name, or a one-entry table from a string parameter to one of its choices";
+
+fn literal_condition(expression: &Expr) -> Option<Condition> {
+    if let Some(param) = literal_string(expression) {
+        return Some(Condition::Switch(param));
+    }
+    let Expr::Dict(entries) = expression else {
+        return None;
+    };
+    match entries.as_slice() {
+        [(param, value)] => Some(Condition::Choice {
+            param: literal_string(&param.node)?,
+            value: literal_string(&value.node)?,
+        }),
         _ => None,
     }
 }

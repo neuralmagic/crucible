@@ -498,6 +498,7 @@ export interface CheckFieldProps {
   onChange: (checked: boolean) => void;
   description?: ReactNode;
   required?: boolean;
+  disabled?: boolean;
   error?: string | null;
 }
 
@@ -506,28 +507,33 @@ interface CheckProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label?: string;
+  disabled?: boolean;
 }
 
-export function Check({ id, checked, onChange, label }: CheckProps) {
+export function Check({ id, checked, onChange, label, disabled = false }: CheckProps) {
   return (
     <Checkbox.Root
       id={id}
       aria-label={label}
       checked={checked}
+      disabled={disabled}
       onCheckedChange={onChange}
-      className="flex size-3.5 shrink-0 cursor-pointer items-center justify-center border border-rule-hard bg-surface"
+      className={cn(
+        'flex size-3.5 shrink-0 cursor-pointer items-center justify-center border border-rule-hard bg-surface',
+        disabled && 'cursor-not-allowed opacity-50'
+      )}
     >
       <Checkbox.Indicator className="size-2 bg-ink" />
     </Checkbox.Root>
   );
 }
 
-export function CheckField({ id, label, checked, onChange, description, required = false, error }: CheckFieldProps) {
+export function CheckField({ id, label, checked, onChange, description, required = false, disabled = false, error }: CheckFieldProps) {
   return (
     <div className="grid gap-1.5">
       <div className="flex items-center gap-2">
-        <Check id={id} checked={checked} onChange={onChange} />
-        <label htmlFor={id} className="cursor-pointer text-ink">
+        <Check id={id} checked={checked} onChange={onChange} disabled={disabled} />
+        <label htmlFor={id} className={cn('cursor-pointer text-ink', disabled && 'cursor-not-allowed opacity-50')}>
           {label}
           {required && <span className="ml-1 text-red">*</span>}
         </label>

@@ -21,6 +21,7 @@ use anyhow::{Context, Result};
 use crucible::manifest::launch::{CHOICES_REFRESH, is_refresh};
 use crucible::manifest::variant::VariantName;
 use crucible::plan::starlark::declared_params;
+use crucible::plan::starlark::gate::Gates;
 use crucible::plan::starlark::params::ParamType;
 use crucible_contract::content_digest;
 use crucible_contract::pack_tree::{PackTree, ReadPack, TreeDigest};
@@ -1391,20 +1392,21 @@ pub fn validate_params(
     let properties = schema
         .get("properties")
         .and_then(serde_json::Value::as_object);
+    let gates = Gates::of_schema(schema);
+    let effect = gates.in_effect(|gate| {
+        typed.get(gate).cloned().or_else(|| {
+            properties
+                .and_then(|p| p.get(gate))
+                .and_then(|g| g.get("default"))
+                .cloned()
+        })
+    });
     for name in params.keys() {
-        let gate = properties.and_then(|p| p.get(name)).and_then(param_gate);
-        if let Some((gate, admits)) = gate {
-            let value = typed.get(gate).or_else(|| {
-                properties
-                    .and_then(|p| p.get(gate))
-                    .and_then(|g| g.get("default"))
+        if let Some(refusal) = effect.refusal(name) {
+            errors.push(FieldError {
+                field: name.clone(),
+                message: format!("{} to supply {name}", refusal.admit),
             });
-            if value != Some(&serde_json::Value::Bool(admits)) {
-                errors.push(FieldError {
-                    field: name.clone(),
-                    message: format!("set {gate} to {admits} to supply {name}"),
-                });
-            }
         }
     }
     for (name, property) in properties.into_iter().flatten() {
@@ -1484,14 +1486,6 @@ fn refreshable(schema: &serde_json::Value) -> bool {
                     .any(|from| v.get(from).is_some())
             })
         })
-}
-
-/// The bool param a params-schema property is gated by, and the value that param must bind for the
-/// property to be supplied.
-pub(crate) fn param_gate(property: &serde_json::Value) -> Option<(&str, bool)> {
-    [("x-enabled-by", true), ("x-disabled-by", false)]
-        .into_iter()
-        .find_map(|(key, admits)| Some((property.get(key)?.as_str()?, admits)))
 }
 
 /// A param name as one JSON Pointer reference token.
@@ -1740,6 +1734,53 @@ mod tests {
                     "target_release",
                     "set auto_release to false to supply target_release"
                 )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_gated_switch_out_of_effect_opens_the_param_it_disables() {
+        let schema = declared_params(
+            "params = {\"change_type\": {\"type\": \"string\", \"default\": \"bugfix\", \"choices\": [\"bugfix\", \"feature\"]}, \
+             \"auto_select_releases\": {\"type\": \"bool\", \"default\": True, \"enabled_by\": {\"change_type\": \"bugfix\"}}, \
+             \"target_release\": {\"type\": \"string\", \"default\": \"\", \"disabled_by\": \"auto_select_releases\"}}\n\
+             workflow(type = \"playbook\", tasks = [])\n",
+            Path::new("workflow.star"),
+        )
+        .expect("schema");
+        assert!(
+            validate_params(
+                &schema,
+                &params(&[("change_type", "feature"), ("target_release", "3.4")])
+            )
+            .is_ok()
+        );
+        for (launch, refused) in [
+            (
+                params(&[("target_release", "3.4")]),
+                (
+                    "target_release",
+                    "set auto_select_releases to false to supply target_release",
+                ),
+            ),
+            (
+                params(&[
+                    ("change_type", "feature"),
+                    ("auto_select_releases", "false"),
+                ]),
+                (
+                    "auto_select_releases",
+                    "set change_type to \"bugfix\" to supply auto_select_releases",
+                ),
+            ),
+        ] {
+            let errors = validate_params(&schema, &launch).expect_err("refused");
+            assert_eq!(
+                errors
+                    .iter()
+                    .map(|e| (e.field.as_str(), e.message.as_str()))
+                    .collect::<Vec<_>>(),
+                [refused]
             );
         }
     }

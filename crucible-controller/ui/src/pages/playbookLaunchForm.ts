@@ -30,10 +30,8 @@ export interface ParamFieldSpec {
   multiline: boolean;
   /// Picked from a list rather than typed: a declared choice set, or true and false for a bool.
   choices: string[] | null;
-  /// The bool param that must be true for this one to be supplied; greyed out and omitted otherwise.
-  enabledBy: string | null;
-  /// The bool param that must be false for this one to be supplied; greyed out and omitted otherwise.
-  disabledBy: string | null;
+  /// The gate that decides whether this param is supplied; greyed out and omitted otherwise.
+  gate: Gate | null;
   /// The task output the choices come from, and the latest passing run's value of it.
   choicesFrom: ChoicesSource | null;
   choicesSnapshot: Snapshot<string[] | Record<string, string[]>> | null;
@@ -45,6 +43,17 @@ export interface ParamFieldSpec {
   /// The task output whose message for the key param's value this bool must confirm.
   confirmFrom: ChoicesSource | null;
   confirmSnapshot: Snapshot<Record<string, string>> | null;
+}
+
+/// A bool param being true (`value` null), or a string param holding `value`.
+export interface GateCondition {
+  param: string;
+  value: string | null;
+}
+
+export interface Gate {
+  condition: GateCondition;
+  enables: boolean;
 }
 
 export interface ChoicesSource {
@@ -81,6 +90,21 @@ function stringField(
   if (raw === undefined || raw === null) return { ok: true, value: null };
   if (typeof raw !== 'string') return { ok: false };
   return { ok: true, value: raw };
+}
+
+/// An `x-enabled-by` / `x-disabled-by`: a bool param's name, or `{"<string param>": "<choice>"}`.
+function gateField(
+  property: Record<string, unknown>,
+  key: string
+): { ok: true; value: GateCondition | null } | { ok: false } {
+  const raw = property[key];
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw === 'string') return { ok: true, value: { param: raw, value: null } };
+  if (!isRecord(raw)) return { ok: false };
+  const entries = Object.entries(raw);
+  const [entry] = entries;
+  if (entries.length !== 1 || entry === undefined || typeof entry[1] !== 'string') return { ok: false };
+  return { ok: true, value: { param: entry[0], value: entry[1] } };
 }
 
 function valueTypeOf(property: Record<string, unknown>): ParamValueType | null {
@@ -277,18 +301,28 @@ export function parseParamsSchema(schema: unknown): ParsedParamsSchema {
       }
       choices = spelled.map((item) => (item.ok ? (item.value ?? '') : ''));
     }
-    const enabledBy = stringField(raw, 'x-enabled-by');
-    const disabledBy = stringField(raw, 'x-disabled-by');
+    const enabledBy = gateField(raw, 'x-enabled-by');
+    const disabledBy = gateField(raw, 'x-disabled-by');
     if (!enabledBy.ok || !disabledBy.ok) {
-      return { kind: 'unrenderable', reason: `param ${name} has a non-string x-enabled-by or x-disabled-by` };
+      return { kind: 'unrenderable', reason: `param ${name} has an x-enabled-by or x-disabled-by this form does not read` };
     }
     if (enabledBy.value !== null && disabledBy.value !== null) {
       return { kind: 'unrenderable', reason: `param ${name} is both enabled and disabled by a gate` };
     }
-    for (const [verb, gateName] of [['enabled', enabledBy.value], ['disabled', disabledBy.value]] as const) {
-      const gate = gateName === null ? undefined : properties[gateName];
-      if (gateName !== null && !(isRecord(gate) && gate.type === 'boolean')) {
-        return { kind: 'unrenderable', reason: `param ${name} is ${verb} by ${gateName}, which is not a declared bool` };
+    const gate: Gate | null =
+      enabledBy.value !== null
+        ? { condition: enabledBy.value, enables: true }
+        : disabledBy.value !== null
+          ? { condition: disabledBy.value, enables: false }
+          : null;
+    if (gate !== null) {
+      const verb = gate.enables ? 'enabled' : 'disabled';
+      const target = properties[gate.condition.param];
+      if (gate.condition.value === null && !(isRecord(target) && target.type === 'boolean')) {
+        return { kind: 'unrenderable', reason: `param ${name} is ${verb} by ${gate.condition.param}, which is not a declared bool` };
+      }
+      if (gate.condition.value !== null && !(isRecord(target) && valueTypeOf(target) === 'string')) {
+        return { kind: 'unrenderable', reason: `param ${name} is ${verb} by ${gate.condition.param}, which is not a declared string` };
       }
     }
     const choicesSpec = choicesSource(raw['x-choices-from']);
@@ -324,8 +358,7 @@ export function parseParamsSchema(schema: unknown): ParsedParamsSchema {
       description: description.ok ? description.value : null,
       multiline: multiline.value,
       choices,
-      enabledBy: enabledBy.value,
-      disabledBy: disabledBy.value,
+      gate,
       choicesFrom,
       choicesSnapshot:
         choicesFrom === null ? null : snapshot(raw['x-choices-snapshot'], choicesShape(keyedChoices)),
@@ -358,47 +391,75 @@ export function initialValues(
   return values;
 }
 
-/// One block of the rendered form: a lone field, or a boolean gate with the fields it enables.
+/// One block of the rendered form: a lone field, or a gate with the blocks it gates.
 export type ParamBlock =
   | { kind: 'field'; spec: ParamFieldSpec }
-  | { kind: 'gated'; gate: ParamFieldSpec; fields: ParamFieldSpec[] };
+  | { kind: 'gated'; gate: ParamFieldSpec; blocks: ParamBlock[] };
 
-/// The bool param gating this one and the value it must hold for this one to be supplied.
-function gateOf(spec: ParamFieldSpec): { name: string; admits: boolean } | null {
-  if (spec.enabledBy !== null) return { name: spec.enabledBy, admits: true };
-  if (spec.disabledBy !== null) return { name: spec.disabledBy, admits: false };
-  return null;
-}
-
-/// The form's blocks in declaration order. A boolean another field names in enabled_by or
+/// The form's blocks in declaration order. A param another field names in enabled_by or
 /// disabled_by renders once, as the head of a group at its first gated field's position, so the
-/// gate sits with what it switches.
+/// gate sits with what it switches; a gate that is itself gated heads a group nested in its own
+/// gate's group.
 export function paramBlocks(specs: readonly ParamFieldSpec[]): ParamBlock[] {
-  const gates = new Map(
+  const heads = new Map(
     specs
-      .filter((spec) => specs.some((other) => gateOf(other)?.name === spec.name))
+      .filter((spec) => specs.some((other) => other.gate?.condition.param === spec.name))
       .map((spec) => [spec.name, spec])
   );
+  const groups = new Map<string, ParamBlock[]>();
   const blocks: ParamBlock[] = [];
-  const groups = new Map<string, ParamFieldSpec[]>();
+  const place = (block: ParamBlock, spec: ParamFieldSpec, seen: ReadonlySet<string>): void => {
+    const head = heads.get(spec.gate?.condition.param ?? '');
+    if (head === undefined || seen.has(head.name)) {
+      blocks.push(block);
+      return;
+    }
+    const group = groups.get(head.name);
+    if (group !== undefined) {
+      group.push(block);
+      return;
+    }
+    const opened: ParamBlock[] = [block];
+    groups.set(head.name, opened);
+    place({ kind: 'gated', gate: head, blocks: opened }, head, new Set([...seen, head.name]));
+  };
   for (const spec of specs) {
-    if (gates.has(spec.name)) continue;
-    const gateName = gateOf(spec)?.name;
-    const gate = gateName === undefined ? undefined : gates.get(gateName);
-    if (gate === undefined) {
-      blocks.push({ kind: 'field', spec });
-      continue;
-    }
-    const fields = groups.get(gate.name);
-    if (fields === undefined) {
-      const group: ParamFieldSpec[] = [spec];
-      groups.set(gate.name, group);
-      blocks.push({ kind: 'gated', gate, fields: group });
-    } else {
-      fields.push(spec);
-    }
+    if (!heads.has(spec.name)) place({ kind: 'field', spec }, spec, new Set([spec.name]));
+  }
+  for (const head of heads.values()) {
+    if (!groups.has(head.name)) place({ kind: 'field', spec: head }, head, new Set([head.name]));
   }
   return blocks;
+}
+
+/// The params a launch takes: one is in effect when it is ungated, or its gate param is in effect
+/// and admits it. A gate param out of effect admits a disabled_by param and excludes an
+/// enabled_by one; a parameter on or behind a gate cycle is not in effect.
+export function inEffect(specs: readonly ParamFieldSpec[], values: Readonly<Record<string, string>>): Set<string> {
+  const byName = new Map(specs.map((spec) => [spec.name, spec]));
+  const states = new Map<string, 'visiting' | 'cyclic' | boolean>();
+  const resolve = (name: string): 'cyclic' | boolean => {
+    const known = states.get(name);
+    if (known !== undefined) return known === 'visiting' ? 'cyclic' : known;
+    const gate = byName.get(name)?.gate ?? null;
+    if (gate === null) return true;
+    states.set(name, 'visiting');
+    const param = gate.condition.param;
+    const parent = resolve(param);
+    if (parent === 'cyclic') {
+      states.set(name, 'cyclic');
+      return 'cyclic';
+    }
+    const holds =
+      parent &&
+      (gate.condition.value === null
+        ? (values[param] ?? '').trim().toLowerCase() === 'true'
+        : (values[param] ?? '').trim() === gate.condition.value);
+    const admitted = holds === gate.enables;
+    states.set(name, admitted);
+    return admitted;
+  };
+  return new Set(specs.map((spec) => spec.name).filter((name) => resolve(name) === true));
 }
 
 /// The values the form offers for this param right now: its declared choices, or the latest
@@ -463,22 +524,16 @@ export function refreshable(specs: readonly ParamFieldSpec[]): boolean {
   return specs.some((spec) => spec.choicesFrom !== null || spec.placeholderFrom !== null || spec.confirmFrom !== null);
 }
 
-/// Whether a gated param's switch is where it admits the param, so its value is taken; an ungated
-/// param always is.
-export function isEnabled(spec: ParamFieldSpec, values: Readonly<Record<string, string>>): boolean {
-  const gate = gateOf(spec);
-  return gate === null || ((values[gate.name] ?? '').trim().toLowerCase() === 'true') === gate.admits;
-}
-
-/// The values a launch binds: a param its gate excludes is not sent, so it binds its default. Keyed
-/// options read their key from these, not from what a greyed-out input still holds.
+/// The values a launch binds, with a param out of effect reading as its default. Keyed options
+/// read their key from these, not from what a greyed-out input still holds.
 export function boundValues(
   specs: readonly ParamFieldSpec[],
-  values: Readonly<Record<string, string>>
+  values: Readonly<Record<string, string>>,
+  taken: ReadonlySet<string> = inEffect(specs, values)
 ): Record<string, string> {
   const bound = { ...values };
   for (const spec of specs) {
-    if (!isEnabled(spec, values)) bound[spec.name] = spec.defaultValue ?? '';
+    if (!taken.has(spec.name)) bound[spec.name] = spec.defaultValue ?? '';
   }
   return bound;
 }
@@ -489,9 +544,10 @@ export function boundValues(
 export function validateParam(
   spec: ParamFieldSpec,
   value: string,
-  values?: Readonly<Record<string, string>>
+  values?: Readonly<Record<string, string>>,
+  taken?: ReadonlySet<string>
 ): string | null {
-  if (values !== undefined && !isEnabled(spec, values)) return null;
+  if (taken !== undefined && !taken.has(spec.name)) return null;
   const confirm = values === undefined ? null : confirmation(spec, values);
   if (confirm?.kind === 'hidden') return null;
   const trimmed = value.trim();
@@ -541,11 +597,12 @@ export function trimmedParams(
   values: Readonly<Record<string, string>>
 ): Record<string, string> {
   const params: Record<string, string> = {};
-  const bound = boundValues(specs, values);
+  const taken = inEffect(specs, values);
+  const bound = boundValues(specs, values, taken);
   for (const spec of specs) {
     const value = (values[spec.name] ?? '').trim();
     const hidden = confirmation(spec, bound)?.kind === 'hidden';
-    if (!isEnabled(spec, values) || hidden || (value.length === 0 && !spec.required)) continue;
+    if (!taken.has(spec.name) || hidden || (value.length === 0 && !spec.required)) continue;
     params[spec.name] = value;
   }
   return params;

@@ -64,6 +64,7 @@ changed = [
     "C-PLAYBOOK-PARAMS: an optional bool may declare confirm_from, a keyed object of messages; a launch whose key value has a message is refused unless the bool is true",
     "C-PLAYBOOK-PARAMS: an optional parameter may be enabled_by a declared boolean; supplying it while the boolean is false is rejected before compilation, and a launch form disables it",
     "C-PLAYBOOK-PARAMS: an optional parameter may instead be disabled_by a declared boolean; supplying it while the boolean is true is rejected before compilation, and a launch form disables it",
+    "C-PLAYBOOK-PARAMS: enabled_by and disabled_by may name a string parameter and one of its choices; a gate may itself be gated, a gate cycle is rejected, and a parameter not in effect binds nothing, not even its default",
     "C-SETTLED-JOIN: a failing task's own note, from a self-declared failure or a command's nonzero exit, is the note the engine records",
     "C-SETTLED-JOIN: an all-join task gets no entry for an optional dependency that settled not taken (RFC-0001:C-ROUTE)",
     "C-PLAYBOOK-RESUME: a resume reads the manifest variant the interrupted run read",

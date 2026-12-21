@@ -533,8 +533,7 @@ params = {
 ```
 
 `"disabled_by": "<bool param>"` is the inverse: the parameter is only taken while that boolean is
-false, so a default-on switch can hide a manual pick. Several parameters may name the same switch,
-and a parameter sets at most one of `enabled_by` and `disabled_by`:
+false, so a default-on switch can hide a manual pick:
 
 ```python
 params = {
@@ -542,6 +541,37 @@ params = {
     "target_release": {"type": "string", "default": "", "disabled_by": "auto_release"},
 }
 ```
+
+A gate may also be a string parameter and one of its `choices`, written as a one-entry table:
+`"enabled_by": {"change_type": "bugfix"}` takes the parameter only while `change_type` is
+`"bugfix"`, and `disabled_by` takes it only while it is anything else. The value must be one of
+the string parameter's own `choices`; a `choices_from` parameter cannot gate, because its values
+are not known when the pack compiles.
+
+A gate may itself be gated. A parameter is in effect when it has no gate, or when its gate is in
+effect and admits it. A gate that is not in effect counts as not holding: it excludes what it
+enables and admits what it disables. Here a feature has no release fan-out, so
+`auto_select_releases` greys out and `target_release` opens:
+
+```python
+params = {
+    "change_type": {"type": "string", "default": "bugfix", "choices": ["bugfix", "feature"]},
+    "auto_select_releases": {"type": "bool", "default": True, "enabled_by": {"change_type": "bugfix"}},
+    "target_release": {"type": "string", "default": "", "disabled_by": "auto_select_releases"},
+}
+```
+
+A parameter that is not in effect binds nothing, not even its default: `param()` refuses it, and
+the `params` entry of the inputs JSON leaves it out, so read it only where its gate admits it.
+Supplying it is refused before anything compiles, with the setting that would admit it:
+
+```text
+parameter "target_release" was supplied while "auto_select_releases" is true; set auto_select_releases to false to use it
+```
+
+Several parameters may name the same gate, a parameter sets at most one of `enabled_by` and
+`disabled_by`, a required parameter cannot be gated, and gates that gate each other in a cycle
+are refused.
 
 Parameters go into prompts and skill arguments. They do not go into a command line. If you
 put a parameter into `run`, the compiler rejects the pack:

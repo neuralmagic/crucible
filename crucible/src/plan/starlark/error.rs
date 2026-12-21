@@ -4,6 +4,7 @@ use crate::errors::FileError;
 use crate::plan::deps::DepName;
 use crate::plan::diag;
 use crate::plan::ir::{MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
+use crate::plan::starlark::gate::Condition;
 use crate::plan::workflow::WorkflowError;
 use starlark_syntax::codemap::FileSpan;
 
@@ -411,23 +412,35 @@ pub enum CompileError {
          confirm_from, and this source has none"
     )]
     RefreshWithoutProducers,
-    #[error("parameter {param:?} is {field} {gate:?}, which {detail}")]
+    #[error("parameter {param:?} is {field} {gate}, which {detail}")]
     ParamBadGate {
         param: String,
         field: &'static str,
-        gate: String,
+        gate: Condition,
         detail: &'static str,
     },
+    #[error(
+        "parameter {param:?} is {field} {gate:?} = {value:?}, which is not one of {gate}'s \
+         choices: {}",
+        choices.join(", ")
+    )]
+    ParamGateNotAChoice {
+        param: String,
+        field: &'static str,
+        gate: String,
+        value: String,
+        choices: Vec<String>,
+    },
+    #[error("parameters gate each other in a cycle: {}; break it", cycle.join(" -> "))]
+    ParamGateCycle { cycle: Vec<String> },
     #[error("parameter {param:?} sets both enabled_by and disabled_by; keep one")]
     ParamGatedTwice { param: String },
-    #[error(
-        "parameter {name:?} was supplied while {gate:?} is {}; set {gate} to {admits} to use it",
-        !admits
-    )]
+    #[error("parameter {name:?} was supplied while {gate:?} {state}; {admit} to use it")]
     ParamNotEnabled {
         name: String,
         gate: String,
-        admits: bool,
+        state: String,
+        admit: String,
     },
     #[error(
         "no value for required parameter {name:?}{}",
@@ -456,6 +469,11 @@ pub enum CompileError {
     },
     #[error("param({name:?}) names no declared parameter")]
     ParamNotDeclared { name: String },
+    #[error(
+        "param({name:?}) is not in effect for this launch, because its enabled_by or \
+         disabled_by does not admit it; read it only where its gate admits it"
+    )]
+    ParamNotInEffect { name: String },
     #[error("call {task:?} cannot target {target:?}: {detail}")]
     CallTarget {
         task: String,
