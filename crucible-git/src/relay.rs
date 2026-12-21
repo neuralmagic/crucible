@@ -223,7 +223,7 @@ impl Relay {
                     lent = true;
                 }
             }
-            upstream = match (decided_body, body) {
+            upstream = match (decided_body.clone(), body) {
                 (Some(bytes), _) => upstream.body(bytes),
                 (None, _) if parts.method == Method::GET || parts.method == Method::HEAD => {
                     upstream
@@ -297,7 +297,15 @@ impl Relay {
                         }
                     }
                 }
-                policy::record_created(&self.allow, host, &parts.method, &path, &bytes).await;
+                policy::record_created(
+                    &self.allow,
+                    host,
+                    &parts.method,
+                    &path,
+                    decided_body.as_deref(),
+                    &bytes,
+                )
+                .await;
                 return out
                     .body(Body::from(bytes))
                     .unwrap_or_else(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));

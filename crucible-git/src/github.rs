@@ -5,6 +5,7 @@ use crate::allow::Allow;
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
 use base64::Engine;
+use crucible_contract::outputs::OutputKind;
 use serde::Deserialize;
 use std::path::PathBuf;
 use url::Url;
@@ -90,7 +91,7 @@ impl GitHub {
     pub async fn open_pr(&self, pr: &NewPr<'_>, allow: &Allow) -> Result<OpenedPr> {
         let token = self.token().await?;
         let mut opened = self.find_or_create(pr, &token, allow).await?;
-        let ours = allow.opened_number(pr.repo, opened.number);
+        let ours = allow.opened_number(OutputKind::DraftPr, pr.repo, opened.number);
         if ours && !pr.labels.is_empty() {
             let url = self
                 .api
@@ -166,7 +167,7 @@ impl GitHub {
                 reviewers: Vec::new(),
             });
         }
-        allow.open(pr.repo).await?;
+        allow.open(OutputKind::DraftPr, pr.repo).await?;
         let created: Pull = self
             .call(
                 self.http.post(pulls).json(&serde_json::json!({
@@ -180,7 +181,12 @@ impl GitHub {
             )
             .await
             .context("opening the pull request")?;
-        allow.record(pr.repo, Some(created.number), created.node_id.as_deref());
+        allow.record(
+            OutputKind::DraftPr,
+            pr.repo,
+            Some(created.number),
+            created.node_id.as_deref(),
+        );
         Ok(OpenedPr {
             url: created.html_url,
             number: created.number,

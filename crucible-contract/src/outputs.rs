@@ -37,6 +37,8 @@ pub enum OutputKind {
     WorkflowDispatch,
     /// A GPU job submitted to capture a measurement, evaluation, or trace.
     GpuCapture,
+    /// An issue opened on a forge repository.
+    Issue,
 }
 
 impl OutputKind {
@@ -49,6 +51,7 @@ impl OutputKind {
         OutputKind::Deploy,
         OutputKind::WorkflowDispatch,
         OutputKind::GpuCapture,
+        OutputKind::Issue,
     ];
 
     /// The stable wire token.
@@ -61,6 +64,7 @@ impl OutputKind {
             OutputKind::Deploy => "deploy",
             OutputKind::WorkflowDispatch => "workflow-dispatch",
             OutputKind::GpuCapture => "gpu-capture",
+            OutputKind::Issue => "issue",
         }
     }
 
@@ -150,12 +154,13 @@ pub fn default_count(kind: OutputKind) -> u32 {
         OutputKind::Deploy => 100,
         OutputKind::WorkflowDispatch => 20,
         OutputKind::GpuCapture => 100,
+        OutputKind::Issue => 1,
     }
 }
 
 /// The default target for each addressing kind, resolved from the run's own environment plus what
 /// the caller already knows. A `None` field means no default target resolved, which refuses every
-/// write of that kind.
+/// write of that kind; `issue` has none, so only a declaration opens one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DefaultTargets {
     pub draft_pr: Option<String>,
@@ -208,7 +213,7 @@ impl DefaultTargets {
             OutputKind::ImagePush => self.registry.clone(),
             OutputKind::Deploy => self.deployment.clone(),
             OutputKind::WorkflowDispatch => self.dispatch_repo.clone(),
-            OutputKind::GpuCapture => None,
+            OutputKind::GpuCapture | OutputKind::Issue => None,
         }
     }
 

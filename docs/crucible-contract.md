@@ -340,6 +340,7 @@ posture. A default whose target does not resolve refuses every write of that kin
 | `deploy` | 100 | `$FORGE_DEPLOY_NAMESPACE/$FORGE_DEPLOY_NAME` |
 | `workflow-dispatch` | 20 | the single `[build.*.github].repo`, when unambiguous |
 | `gpu-capture` | 100 | addresses nothing |
+| `issue` | 1 | none: only a declaration opens an issue |
 
 Bounds are enforced in the broker, at one chokepoint every mutating tool routes through. They are
 projected there from the frozen manifest as `BROKER_OUTPUTS` (with `BROKER_OUTPUT_PARAMS` and

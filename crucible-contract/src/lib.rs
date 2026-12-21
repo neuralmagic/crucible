@@ -46,7 +46,7 @@ pub mod task_servers;
 /// `crucible --contract-version` and the runtime image carries it as the
 /// `io.crucible.contract-version` OCI label, so a deployed image can be matched against the
 /// controller it talks to without a probe.
-pub const CONTRACT_VERSION: &str = "1.27.0";
+pub const CONTRACT_VERSION: &str = "1.28.0";
 
 pub use artifact::{ArtifactKind, ArtifactRef, EvidenceRefused, EvidenceStored, content_digest};
 pub use ask::{Ask, AskKey, AskKeyError};

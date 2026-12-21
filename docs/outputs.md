@@ -42,7 +42,7 @@ uncountable reach (credentials, egress, relays)
 **Declaration.** In `[outputs]`, a pack can declare a count for each run and a target for
 each output kind. The vocabulary is closed, and the engine version defines it: `draft-pr`,
 `tracker-comment`, `chat-message`, `image-push`, `deploy`, `workflow-dispatch`,
-`gpu-capture`. These are manifest errors: a kind outside the vocabulary, a declaration
+`gpu-capture`, `issue`. These are manifest errors: a kind outside the vocabulary, a declaration
 without a count, an unlimited target (`*` or `**`, fixed or open), and a scope for any
 target. An open target names a scope and can bind to a workflow parameter. In that case, the
 target of the write must be equal to the run value of that parameter. A count can also bind
@@ -52,14 +52,16 @@ run's count is then the value of that parameter for the run, which must be from 
 their values from a documented default table in the engine. Every default has a count, and
 no default has an open target.
 
-**Enforcement.** The bounds load from the frozen manifest. Two mediation points that the
+**Enforcement.** The bounds load from the frozen manifest. Mediation points that the
 agent cannot reach enforce them:
 
 - the broker, for the kinds that tools write (`tracker-comment`, `chat-message`,
   `image-push`, `deploy`, `gpu-capture`, and the `draft-pr` that a `request_trace` approval
   opens), through one admission check that every mutating tool uses;
 - the engine, for `draft-pr` (publish-on-keep) and `workflow-dispatch` (`run_github`),
-  through a tally for the run.
+  through a tally for the run;
+- `crucible-git`, for the `draft-pr` and `issue` writes that `gh` and `git` make with the run's
+  GitHub credential, through a tally it keeps for the run.
 
 Each mediation point enforces the count separately. The broker and the engine each keep a
 tally against the declared count, so the bound limits each path, not their sum. A pack with

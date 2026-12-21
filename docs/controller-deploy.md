@@ -577,8 +577,10 @@ token included, however much more its owner could reach: reads of a bound or
 public repository; pushes, git data writes (blobs, trees, commits and branch refs, which GitHub
 signs when the token is a GitHub App's), and opening a pull request (spending the bound's count),
 on a bound one;
-labels, reviewers and edits on pull requests the run opened. GraphQL is parsed and scoped field by
-field the same way. A task's request carrying a credential of its own, such as the engine's own
+labels, reviewers and edits on pull requests the run opened. Its `[outputs.issue]` bound adds
+reads of that repository, opening an issue on it (spending that bound's count), and edits, comments
+and labels on issues the run opened; with no declaration a run opens none. GraphQL is parsed and
+scoped field by field the same way. A task's request carrying a credential of its own, such as the engine's own
 clone or publish push, is relayed with it untouched, and one carrying none that the bound does not
 lend the token to goes out anonymously, so public downloads work as they would without
 `crucible-git`. The pod needs the safe sysctl
