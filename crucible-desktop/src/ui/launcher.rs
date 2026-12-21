@@ -388,6 +388,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         if !field.shown(&launcher.fields, answers) {
             continue;
         }
+        let enabled = field.enabled(&launcher.fields, answers);
         let held = answers.get(i);
         let answer = held.map_or("", Answer::text);
         let buffer = match held {
@@ -397,7 +398,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         let issue = launcher
             .problems
             .iter()
-            .find(|(at, _)| *at == i)
+            .find(|(at, _)| *at == i && enabled)
             .map(|(_, why)| why.clone());
         let gated = field.offer.gate.is_some();
         let width = if gated { INNER - INDENT } else { INNER };
@@ -543,6 +544,9 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .gap(6.0)
             .child(label(&field.name, &about, field.required, p))
             .child(Field::new().control(control).error_opt(issue).build(p.k));
+        if !enabled {
+            block = p.k.disabled_dim(block, true).inert();
+        }
         if gated {
             block = row()
                 .key(format!("gated-{}", field.name))
