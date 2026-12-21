@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use rune::{El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, DescriptionList,
-    Dialog, Field, Loader, SegmentedControl, Select, Switch, TextArea, TextInput,
+    Button, ButtonVariant, Combobox, ComboboxEvent, ComboboxOption, ComboboxState, ControlSize,
+    DescriptionList, Dialog, Field, Loader, SegmentedControl, Select, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -671,6 +671,14 @@ fn dropdown(
     .on_choose(move |app: &mut App, id: &str, _: &mut Tx| {
         if let Ok(n) = id.parse() {
             toggle(app, i, n);
+        }
+        // A choice closes the list; picking several needs it open.
+        if let Some(launcher) = app.remote.launcher.as_mut() {
+            launcher
+                .searches
+                .entry(i)
+                .or_default()
+                .step(ComboboxEvent::Toggle { current: Some(id) });
         }
     })
     .build(p.k, layer);
