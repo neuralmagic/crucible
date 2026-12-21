@@ -256,6 +256,57 @@ test.describe('playbook launch form', () => {
     await expect.poll(() => sent).toMatchObject({ params: { 'choices.refresh': 'true' } });
   });
 
+  test('picks several task-computed options and frees what they key for one', async ({ page }) => {
+    await stubApi(page);
+    const from = (field: string, keyed = true) => ({ task: 'release_options', field, ...(keyed && { keyed_by: 'releases' }) });
+    const snapshot = (value: unknown) => ({ value, run_id: 'r1', digest: 'd', captured_at: null });
+    await page.route('**/api/playbooks/survey/schema', (route: Route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          type: 'object',
+          properties: {
+            releases: {
+              type: 'array',
+              items: { type: 'string' },
+              uniqueItems: true,
+              default: [],
+              'x-choices-from': from('releases', false),
+              'x-choices-snapshot': snapshot(['3.6.0 GA', '3.7 Fast-1']),
+            },
+            component: {
+              type: 'string',
+              default: '',
+              'x-choices-from': from('components'),
+              'x-choices-snapshot': snapshot({ '3.7 Fast-1': ['vllm', 'flashinfer'] }),
+            },
+          },
+          'x-order': ['releases', 'component'],
+        }),
+      }),
+    );
+    let sent: unknown = null;
+    await page.route('**/api/playbooks/survey/launch', (route: Route) => {
+      sent = JSON.parse(route.request().postData() ?? '{}');
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ key: 'RUN-0001' }) });
+    });
+    await ready(page, LAUNCH);
+
+    const component = page.locator('#launch-param-component');
+    await expect(component).toBeDisabled();
+    await page.getByRole('checkbox', { name: '3.7 Fast-1' }).click();
+    await expect(component).toBeEnabled();
+    await component.selectOption('flashinfer');
+    await page.getByRole('checkbox', { name: '3.6.0 GA' }).click();
+    await expect(component).toBeDisabled();
+    await expect(page.getByText('Applies when releases has exactly one pick.')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Launch', exact: true }).click();
+    await expect.poll(() => sent).toMatchObject({ params: { releases: '["3.6.0 GA","3.7 Fast-1"]' } });
+    expect((sent as { params: object }).params).not.toHaveProperty('component');
+  });
+
   test('asks for a confirmation only when the picked value is flagged', async ({ page }) => {
     await stubApi(page);
     await page.route('**/api/playbooks/survey/schema', (route: Route) =>

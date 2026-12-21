@@ -537,7 +537,7 @@ export function CheckField({ id, label, checked, onChange, description, required
           {error}
         </p>
       ) : null}
-      {description !== undefined && <p className={cn('m-0 pl-5.5', HINT)}>{description}</p>}
+      {description !== undefined && <p className={cn('m-0 whitespace-pre-line pl-5.5', HINT)}>{description}</p>}
     </div>
   );
 }

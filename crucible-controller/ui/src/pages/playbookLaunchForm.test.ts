@@ -4,6 +4,7 @@ import {
   clampCeiling,
   initialValues,
   isEnabled,
+  needsOneKey,
   launchBody,
   paramBlocks,
   mapServerRejection,
@@ -264,6 +265,88 @@ describe('parseParamsSchema', () => {
       },
     });
     expect(keyedByBool.kind).toBe('unrenderable');
+  });
+
+  describe('options keyed by a picked list', () => {
+    const specs = specsOf({
+      type: 'object',
+      properties: {
+        auto: { type: 'boolean', default: false },
+        releases: {
+          type: 'array',
+          items: { type: 'string' },
+          default: [],
+          'x-disabled-by': 'auto',
+          'x-choices-from': { task: 'options', field: 'releases' },
+          'x-choices-snapshot': { value: ['3.7', '3.6', '3.5'] },
+        },
+        component: {
+          type: 'string',
+          default: '',
+          'x-choices-from': { task: 'options', field: 'components', keyed_by: 'releases' },
+          'x-choices-snapshot': { value: { '3.7': ['tpu', 'spyre'], '3.6': ['tpu'] } },
+        },
+        branch: {
+          type: 'string',
+          default: '',
+          'x-placeholder-from': { task: 'options', field: 'branches', keyed_by: 'releases' },
+          'x-placeholder-snapshot': { value: { '3.7': 'rhai/3.7' } },
+        },
+        accept: {
+          type: 'boolean',
+          default: false,
+          'x-confirm-from': { task: 'options', field: 'tentative', keyed_by: 'releases' },
+          'x-confirm-snapshot': { value: { '3.7': '3.7 may change.', '3.6': '3.6 may change.', '3.5': '' } },
+        },
+      },
+      'x-order': ['auto', 'releases', 'component', 'branch', 'accept'],
+    });
+    const [, releases, component, branch, accept] = specs;
+    if (!releases || !component || !branch || !accept) throw new Error('five specs');
+    const held = (picked: string[], auto = 'false') => ({
+      auto,
+      releases: JSON.stringify(picked),
+      component: 'spyre',
+      branch: 'b',
+      accept: 'true',
+    });
+
+    it('offers the list to pick from', () => {
+      expect(offeredChoices(releases, {})).toEqual(['3.7', '3.6', '3.5']);
+      expect(validateParam(releases, '["3.7","3.9"]', {})).toContain('must be among');
+    });
+
+    it('sends what one entry keys', () => {
+      const values = held(['3.7']);
+      const bound = boundValues(specs, values);
+      expect(offeredChoices(component, bound)).toEqual(['tpu', 'spyre']);
+      expect(placeholderFor(branch, bound)).toBe('rhai/3.7');
+      expect(trimmedParams(specs, values)).toMatchObject({ component: 'spyre', branch: 'b' });
+    });
+
+    it.each([
+      ['several entries', held(['3.7', '3.6'])],
+      ['no entry', held([])],
+      ['a list its gate excludes', held(['3.7'], 'true')],
+    ])('disables and leaves out what the list keys for %s', (_, values) => {
+      const bound = boundValues(specs, values);
+      for (const spec of [component, branch]) {
+        expect(isEnabled(spec, bound)).toBe(false);
+        expect(needsOneKey(spec, bound)).toBe('releases');
+        expect(validateParam(spec, 'spyre', bound)).toBeNull();
+      }
+      const sent = trimmedParams(specs, values);
+      expect(sent).not.toHaveProperty('component');
+      expect(sent).not.toHaveProperty('branch');
+    });
+
+    it('confirms every picked entry with a message', () => {
+      expect(confirmation(accept, held(['3.5', '3.6', '3.7']))).toEqual({
+        kind: 'needed',
+        message: '3.6 may change.\n3.7 may change.',
+      });
+      expect(confirmation(accept, held(['3.5']))).toEqual({ kind: 'hidden' });
+    });
   });
 
   it('lists each options task once with its snapshot time', () => {

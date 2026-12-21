@@ -50,8 +50,11 @@ export interface ParamFieldSpec {
 export interface ChoicesSource {
   task: string;
   field: string;
-  /// The string param whose value selects the entry of a keyed output.
+  /// The param whose value selects the entry of a keyed output.
   keyedBy: string | null;
+  /// The key param is a list: choices and placeholders apply while it holds one entry, and a
+  /// confirmation to each entry.
+  keyedByList: boolean;
 }
 
 export interface Snapshot<T> {
@@ -107,7 +110,7 @@ function choicesSource(raw: unknown): { ok: true; value: ChoicesSource | null } 
   if (raw === undefined || raw === null) return { ok: true, value: null };
   if (!isRecord(raw) || typeof raw.task !== 'string' || typeof raw.field !== 'string') return { ok: false };
   if (raw.keyed_by !== undefined && typeof raw.keyed_by !== 'string') return { ok: false };
-  return { ok: true, value: { task: raw.task, field: raw.field, keyedBy: raw.keyed_by ?? null } };
+  return { ok: true, value: { task: raw.task, field: raw.field, keyedBy: raw.keyed_by ?? null, keyedByList: false } };
 }
 
 const isStringList = (value: unknown): value is string[] =>
@@ -304,10 +307,16 @@ export function parseParamsSchema(schema: unknown): ParsedParamsSchema {
       return { kind: 'unrenderable', reason: `param ${name} confirms a task output but is not a keyed bool` };
     }
     for (const source of [choicesFrom, placeholderFrom, confirmFrom]) {
-      const key = source?.keyedBy;
-      if (key !== undefined && key !== null && !(isRecord(properties[key]) && valueTypeOf(properties[key]) === 'string')) {
-        return { kind: 'unrenderable', reason: `param ${name} is keyed by ${key}, which is not a declared string` };
+      if (source === null || source.keyedBy === null) continue;
+      const key = properties[source.keyedBy];
+      const keyType = isRecord(key) ? valueTypeOf(key) : null;
+      if (keyType !== 'string' && keyType !== 'list') {
+        return {
+          kind: 'unrenderable',
+          reason: `param ${name} is keyed by ${source.keyedBy}, which is not a declared string or list of strings`,
+        };
       }
+      source.keyedByList = keyType === 'list';
     }
     const allowOther = boolField(raw, 'x-allow-other');
     if (!allowOther.ok) {
@@ -401,6 +410,23 @@ export function paramBlocks(specs: readonly ParamFieldSpec[]): ParamBlock[] {
   return blocks;
 }
 
+/// The values the launch binds to the param this source is keyed by: a list's entries, or a
+/// string's one value.
+function keyValues(from: ChoicesSource | null, values: Readonly<Record<string, string>>): string[] {
+  if (from === null || from.keyedBy === null) return [];
+  const text = (values[from.keyedBy] ?? '').trim();
+  return from.keyedByList ? listEntries(text).filter((entry) => entry !== '') : [text];
+}
+
+/// The list param whose one entry this param's options follow, when it does not hold exactly one,
+/// so the param does not apply.
+export function needsOneKey(spec: ParamFieldSpec, bound: Readonly<Record<string, string>>): string | null {
+  for (const from of [spec.choicesFrom, spec.placeholderFrom]) {
+    if (from?.keyedByList === true && keyValues(from, bound).length !== 1) return from.keyedBy;
+  }
+  return null;
+}
+
 /// The values the form offers for this param right now: its declared choices, or the latest
 /// snapshot of the task output it reads, narrowed to the key param's value when it is keyed. Null
 /// when there is no list to offer, so the param is typed.
@@ -412,27 +438,30 @@ export function offeredChoices(
   const snap = spec.choicesSnapshot;
   if (snap === null) return null;
   if (Array.isArray(snap.value)) return snap.value;
-  const key = spec.choicesFrom?.keyedBy;
-  return key === undefined || key === null ? null : (snap.value[(values[key] ?? '').trim()] ?? []);
+  const keys = keyValues(spec.choicesFrom, values);
+  return keys.length === 1 ? (snap.value[keys[0] ?? ''] ?? []) : [];
 }
 
 /// What the empty input shows greyed out: the pack's own pick for the key param's value.
 export function placeholderFor(spec: ParamFieldSpec, values: Readonly<Record<string, string>>): string | null {
-  const key = spec.placeholderFrom?.keyedBy;
-  if (spec.placeholderSnapshot === null || key === undefined || key === null) return null;
-  return spec.placeholderSnapshot.value[(values[key] ?? '').trim()] ?? null;
+  const keys = keyValues(spec.placeholderFrom, values);
+  if (spec.placeholderSnapshot === null || keys.length !== 1) return null;
+  return spec.placeholderSnapshot.value[keys[0] ?? ''] ?? null;
 }
 
 export type Confirmation = { kind: 'needed'; message: string } | { kind: 'hidden' } | { kind: 'optional' };
 
-/// Whether a confirming bool is asked for: `needed`, with the message to confirm, when the snapshot
-/// holds one for the key param's value; `hidden` when it does not; `optional` before the task has
+/// Whether a confirming bool is asked for: `needed`, with the messages to confirm, when the snapshot
+/// holds one for a value of the key param; `hidden` when it does not; `optional` before the task has
 /// passed. Null for any other param.
 export function confirmation(spec: ParamFieldSpec, values: Readonly<Record<string, string>>): Confirmation | null {
-  const key = spec.confirmFrom?.keyedBy;
-  if (key === undefined || key === null) return null;
+  if (spec.confirmFrom === null || spec.confirmFrom.keyedBy === null) return null;
   if (spec.confirmSnapshot === null) return { kind: 'optional' };
-  const message = (spec.confirmSnapshot.value[(values[key] ?? '').trim()] ?? '').trim();
+  const messages = spec.confirmSnapshot.value;
+  const message = keyValues(spec.confirmFrom, values)
+    .map((key) => (messages[key] ?? '').trim())
+    .filter((text) => text !== '')
+    .join('\n');
   return message === '' ? { kind: 'hidden' } : { kind: 'needed', message };
 }
 
@@ -463,14 +492,19 @@ export function refreshable(specs: readonly ParamFieldSpec[]): boolean {
   return specs.some((spec) => spec.choicesFrom !== null || spec.placeholderFrom !== null || spec.confirmFrom !== null);
 }
 
-/// Whether a gated param's switch is where it admits the param, so its value is taken; an ungated
-/// param always is.
-export function isEnabled(spec: ParamFieldSpec, values: Readonly<Record<string, string>>): boolean {
+/// Whether a gated param's switch is where it admits the param; an ungated param's always is.
+function gateAdmits(spec: ParamFieldSpec, values: Readonly<Record<string, string>>): boolean {
   const gate = gateOf(spec);
   return gate === null || ((values[gate.name] ?? '').trim().toLowerCase() === 'true') === gate.admits;
 }
 
-/// The values a launch binds: a param its gate excludes is not sent, so it binds its default. Keyed
+/// Whether the param's value is taken, given the values the launch binds: its gate admits it, and
+/// a list its options follow holds the one entry it applies to.
+export function isEnabled(spec: ParamFieldSpec, bound: Readonly<Record<string, string>>): boolean {
+  return gateAdmits(spec, bound) && needsOneKey(spec, bound) === null;
+}
+
+/// The values a launch binds: a param that is not taken is not sent, so it binds its default. Keyed
 /// options read their key from these, not from what a greyed-out input still holds.
 export function boundValues(
   specs: readonly ParamFieldSpec[],
@@ -478,7 +512,10 @@ export function boundValues(
 ): Record<string, string> {
   const bound = { ...values };
   for (const spec of specs) {
-    if (!isEnabled(spec, values)) bound[spec.name] = spec.defaultValue ?? '';
+    if (!gateAdmits(spec, values)) bound[spec.name] = spec.defaultValue ?? '';
+  }
+  for (const spec of specs) {
+    if (needsOneKey(spec, bound) !== null) bound[spec.name] = spec.defaultValue ?? '';
   }
   return bound;
 }
@@ -545,7 +582,7 @@ export function trimmedParams(
   for (const spec of specs) {
     const value = (values[spec.name] ?? '').trim();
     const hidden = confirmation(spec, bound)?.kind === 'hidden';
-    if (!isEnabled(spec, values) || hidden || (value.length === 0 && !spec.required)) continue;
+    if (!isEnabled(spec, bound) || hidden || (value.length === 0 && !spec.required)) continue;
     params[spec.name] = value;
   }
   return params;

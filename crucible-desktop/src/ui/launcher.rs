@@ -536,7 +536,13 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         };
         let about = match field.confirmation(&launcher.fields, answers) {
             Some(Confirmation::Needed(message)) => message,
-            _ => field.description.clone(),
+            _ => match field.needs_one(&launcher.fields, answers) {
+                Some(key) => format!(
+                    "Applies when {key} has exactly one pick. {}",
+                    field.description
+                ),
+                None => field.description.clone(),
+            },
         };
         let mut block = col()
             .key(format!("field-{}", field.name))

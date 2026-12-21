@@ -5,6 +5,7 @@ import {
   boundValues,
   confirmation,
   isEnabled,
+  needsOneKey,
   listEntries,
   offeredChoices,
   paramBlocks,
@@ -49,11 +50,13 @@ export function PlaybookParamFields({
   };
   const bound = boundValues(specs, values);
   const input = (spec: ParamFieldSpec) => {
+    const oneOf = needsOneKey(spec, bound);
+    const about = oneOf === null ? spec.description : `Applies when ${oneOf} has exactly one pick. ${spec.description ?? ''}`.trim();
     const field = {
       id: `${idPrefix}-param-${spec.name}`,
       label: <Mono size="label">{spec.name}</Mono>,
       required: spec.required,
-      disabled: !isEnabled(spec, values),
+      disabled: !isEnabled(spec, bound),
       mono: true,
       autoFocus: spec.name === first,
       value: values[spec.name] ?? '',
@@ -65,7 +68,7 @@ export function PlaybookParamFields({
       },
       error: errors.get(spec.name) ?? null,
       hint:
-        spec.description ??
+        about ??
         (spec.pattern !== null ? `Must match ${spec.pattern}` : (spellingOf(spec.valueType) ?? undefined)),
     };
     const confirm = confirmation(spec, bound);
@@ -98,7 +101,7 @@ export function PlaybookParamFields({
           label={field.label}
           required={field.required}
           disabled={field.disabled}
-          hint={spec.description ?? undefined}
+          hint={about ?? undefined}
           error={field.error}
           options={offered}
           checked={checked}

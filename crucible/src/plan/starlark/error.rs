@@ -430,6 +430,15 @@ pub enum CompileError {
         admits: bool,
     },
     #[error(
+        "parameter {name:?} was supplied, but it applies to one {key} and this launch names \
+         {picked}"
+    )]
+    ParamNeedsOneKey {
+        name: String,
+        key: String,
+        picked: usize,
+    },
+    #[error(
         "no value for required parameter {name:?}{}",
         if doc.is_empty() { String::new() } else { format!(" ({doc})") }
     )]
