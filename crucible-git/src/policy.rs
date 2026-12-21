@@ -6,7 +6,9 @@
 //! | raw / codeload            | GET a bound or public repo's files                                |
 //! | api.github.com            | GET a bound or public repo; a few account-free GETs              |
 //! |                           | POST pulls on a bound repo (spends the draft-pr count); labels,   |
-//! |                           | reviewers and PATCH on pull requests the run opened               |
+//! |                           | reviewers and PATCH on pull requests the run opened, and those    |
+//! |                           | plus comments on one whose head branch on a bound repo the run    |
+//! |                           | advanced through a REST ref write GitHub accepted                 |
 //! |                           | git data writes (blobs, trees, commits, branch refs) on a bound   |
 //! |                           | repo: what a push may do, as commits GitHub signs for the App     |
 //! |                           | POST issues on the issue bound's repo (spends the issue count);   |
@@ -158,10 +160,28 @@ fn crosses(path: &[String]) -> Option<String> {
     None
 }
 
-/// Whether the decision reads the response: a GraphQL request, or a REST pull request or issue
-/// create, whose result names what the run now owns.
+/// Whether the decision reads the response: a GraphQL request, a REST pull request or issue
+/// create, or a branch ref write, whose result names what the run now owns or advanced.
 pub fn reads_response(host: &str, method: &Method, path: &str) -> bool {
-    needs_body(host, method, path) || create_target(host, method, path).is_some()
+    needs_body(host, method, path)
+        || create_target(host, method, path).is_some()
+        || ref_write(host, method, path).is_some()
+}
+
+/// The repository a REST ref write moves a ref on.
+fn ref_write(host: &str, method: &Method, path: &str) -> Option<String> {
+    if host != "api.github.com" {
+        return None;
+    }
+    let rest = path.split('?').next()?.strip_prefix("/repos/")?;
+    let (repo, tail) = repo_of(rest)?;
+    let tail: Vec<&str> = tail.iter().map(String::as_str).collect();
+    match (method.clone(), tail.as_slice()) {
+        (Method::POST, ["git", "refs"]) | (Method::PATCH, ["git", "refs", "heads", _, ..]) => {
+            Some(repo)
+        }
+        _ => None,
+    }
 }
 
 /// Whether the decision reads the request body: only a GraphQL document.
@@ -281,42 +301,62 @@ async fn api(
         return readable(state, gh, allow, &repo).await;
     }
     let tail: Vec<&str> = tail.iter().map(String::as_str).collect();
-    let follow_up = |kinds: &[OutputKind], n: &str| {
-        let opened = n.parse::<u64>().ok().and_then(|n| {
-            kinds
-                .iter()
-                .copied()
-                .find(|kind| allow.opened_number(*kind, &repo, n))
-        });
-        opened.ok_or_else(|| {
-            deny(format!(
-                "{method} {bare} may only touch {} this run opened",
-                opened_nouns(kinds)
-            ))
-        })
-    };
-    match (method.clone(), tail.as_slice()) {
-        (Method::POST, ["pulls"]) => spend(allow, OutputKind::DraftPr, &repo).await,
-        (Method::POST, ["issues"]) => spend(allow, OutputKind::Issue, &repo).await,
+    let (n, kinds, by_head) = match (method.clone(), tail.as_slice()) {
+        (Method::POST, ["pulls"]) => return spend(allow, OutputKind::DraftPr, &repo).await,
+        (Method::POST, ["issues"]) => return spend(allow, OutputKind::Issue, &repo).await,
         (Method::POST | Method::DELETE, ["issues", n, "labels"])
-        | (Method::DELETE, ["issues", n, "labels", _]) => match follow_up(EITHER, n) {
-            Ok(kind) => reachable(allow, kind, &repo).await,
-            Err(refused) => refused,
-        },
-        (Method::PATCH, ["issues", n]) | (Method::POST, ["issues", n, "comments"]) => {
-            match follow_up(ISSUE, n) {
-                Ok(kind) => reachable(allow, kind, &repo).await,
-                Err(refused) => refused,
-            }
-        }
+        | (Method::DELETE, ["issues", n, "labels", _]) => (*n, EITHER, true),
+        (Method::PATCH, ["issues", n]) => (*n, ISSUE, false),
+        (Method::POST, ["issues", n, "comments"]) => (*n, ISSUE, true),
         (Method::POST | Method::DELETE, ["pulls", n, "requested_reviewers"])
-        | (Method::PATCH, ["pulls", n]) => match follow_up(PR, n) {
-            Ok(kind) => reachable(allow, kind, &repo).await,
-            Err(refused) => refused,
-        },
+        | (Method::PATCH, ["pulls", n]) => (*n, PR, true),
         (Method::POST, ["git", "blobs" | "trees" | "commits" | "refs"])
-        | (Method::PATCH, ["git", "refs", "heads", ..]) => writable(allow, &repo).await,
-        _ => deny(format!("crucible-git does not forward {method} {bare}")),
+        | (Method::PATCH, ["git", "refs", "heads", ..]) => return writable(allow, &repo).await,
+        _ => return deny(format!("crucible-git does not forward {method} {bare}")),
+    };
+    match follow_up(gh, allow, &repo, n, kinds, by_head).await {
+        Ok(kind) => reachable(allow, kind, &repo).await,
+        Err(why) => deny(format!("{method} {bare} {why}")),
+    }
+}
+
+/// The kind of `n` on `repo` the run may touch: one of `kinds` it opened or, when `by_head`, a
+/// pull request whose head branch this run advanced on a repository it may push to.
+async fn follow_up(
+    gh: &GitHub,
+    allow: &Allow,
+    repo: &str,
+    n: &str,
+    kinds: &[OutputKind],
+    by_head: bool,
+) -> Result<OutputKind, String> {
+    let refused = || match by_head {
+        true => format!(
+            "may only touch {} this run opened, or a pull request whose head branch it advanced",
+            opened_nouns(kinds)
+        ),
+        false => format!("may only touch {} this run opened", opened_nouns(kinds)),
+    };
+    let Ok(n) = n.parse::<u64>() else {
+        return Err(refused());
+    };
+    if let Some(kind) = kinds
+        .iter()
+        .copied()
+        .find(|kind| allow.opened_number(*kind, repo, n))
+    {
+        return Ok(kind);
+    }
+    if !by_head || allow.repo(repo).await.is_err() {
+        return Err(refused());
+    }
+    let (head_repo, branch) = gh
+        .pull_head(repo, n)
+        .await
+        .map_err(|e| format!("{}; looking up {repo}#{n}'s head: {e:#}", refused()))?;
+    match allow.advanced(&head_repo, &branch) && allow.repo(&head_repo).await.is_ok() {
+        true => Ok(OutputKind::DraftPr),
+        false => Err(refused()),
     }
 }
 
@@ -527,19 +567,34 @@ async fn mutation(state: &State, gh: &GitHub, allow: &Allow, fields: &[Field]) -
     }
 }
 
-/// Remember the pull request or issue a lent request opened, from GitHub's response: a REST
-/// create on `path`, or the GraphQL create mutation `request` ran on its kind's bound repository.
-pub async fn record_created(
+/// Remember what a lent request that GitHub accepted opened or advanced, from its response: a
+/// REST create on `path`, the GraphQL create mutation `request` ran on its kind's bound
+/// repository, or the branch a REST ref write moved.
+pub async fn record_written(
     allow: &Allow,
     host: &str,
     method: &Method,
     path: &str,
     request: Option<&[u8]>,
+    status: StatusCode,
     response: &[u8],
 ) {
+    if !status.is_success() {
+        return;
+    }
     let Ok(doc) = serde_json::from_slice::<serde_json::Value>(response) else {
         return;
     };
+    if let Some(repo) = ref_write(host, method, path) {
+        if let Some(branch) = doc
+            .get("ref")
+            .and_then(|r| r.as_str())
+            .and_then(|r| r.strip_prefix("refs/heads/"))
+        {
+            allow.record_advanced(&repo, branch);
+        }
+        return;
+    }
     if let Some((kind, repo)) = create_target(host, method, path) {
         allow.record(
             kind,
@@ -684,15 +739,64 @@ mod tests {
         }
 
         async fn created(&self, path: &str, request: Option<&str>, response: serde_json::Value) {
-            record_created(
+            self.written(Method::POST, path, request, StatusCode::CREATED, response)
+                .await;
+        }
+
+        async fn written(
+            &self,
+            method: Method,
+            path: &str,
+            request: Option<&str>,
+            status: StatusCode,
+            response: serde_json::Value,
+        ) {
+            record_written(
                 &self.allow,
                 "api.github.com",
-                &Method::POST,
+                &method,
                 path,
                 request.map(str::as_bytes),
+                status,
                 response.to_string().as_bytes(),
             )
             .await;
+        }
+
+        /// Point the run's GitHub at a stand-in API that answers `pulls/{n}` from `heads`.
+        async fn with_pulls(
+            mut self,
+            name: &str,
+            heads: Vec<(&'static str, u64, &'static str, &'static str)>,
+        ) -> Self {
+            let heads = std::sync::Arc::new(heads);
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                let heads = heads.clone();
+                async move {
+                    heads
+                        .iter()
+                        .find(|(repo, n, ..)| uri.path() == format!("/repos/{repo}/pulls/{n}"))
+                        .map(|(_, _, head_repo, branch)| {
+                            axum::Json(serde_json::json!({
+                                "head": { "ref": branch, "repo": { "full_name": head_repo } }
+                            }))
+                        })
+                        .ok_or(StatusCode::NOT_FOUND)
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let token = std::env::temp_dir()
+                .join(format!("crucible-git-policy-{}", std::process::id()))
+                .join(format!("{name}.token"));
+            std::fs::write(&token, "t").unwrap();
+            self.gh = GitHub::new(
+                Some(token),
+                url::Url::parse(&format!("http://{addr}/")).unwrap(),
+            )
+            .unwrap();
+            self
         }
     }
 
@@ -892,5 +996,140 @@ mod tests {
         .await;
         assert_eq!(run.allow.opened_node("I_5"), None);
         assert!(!run.allow.opened_number(OutputKind::Issue, "o/issues", 5));
+    }
+
+    const BRANCH: &str = "recipe-port/x";
+
+    /// Pull requests on `o/bound`: #3 from `o/bound:recipe-port/x`, #4 from `o/bound:other`, #5
+    /// from `o/other:recipe-port/x`.
+    async fn with_open_prs(name: &str) -> Run {
+        Run::declaring_both(name)
+            .with_pulls(
+                name,
+                vec![
+                    ("o/bound", 3, "o/bound", BRANCH),
+                    ("o/bound", 4, "o/bound", "other"),
+                    ("o/bound", 5, "o/other", BRANCH),
+                ],
+            )
+            .await
+    }
+
+    const PR_FOLLOW_UPS: [(Method, &str); 5] = [
+        (Method::PATCH, "/repos/o/bound/pulls/3"),
+        (Method::POST, "/repos/o/bound/issues/3/comments"),
+        (Method::POST, "/repos/o/bound/issues/3/labels"),
+        (Method::POST, "/repos/o/bound/pulls/3/requested_reviewers"),
+        (Method::DELETE, "/repos/o/bound/issues/3/labels/bug"),
+    ];
+
+    #[tokio::test]
+    async fn a_pull_request_whose_head_branch_the_run_advanced_takes_follow_ups() {
+        let run = with_open_prs("advanced-head").await;
+        for (method, path) in PR_FOLLOW_UPS {
+            assert!(
+                run.call(method.clone(), path).await.is_err(),
+                "{method} {path} before"
+            );
+        }
+        let path = format!("/repos/o/bound/git/refs/heads/{BRANCH}");
+        run.call(Method::PATCH, &path).await.unwrap();
+        run.written(
+            Method::PATCH,
+            &path,
+            None,
+            StatusCode::OK,
+            serde_json::json!({ "ref": format!("refs/heads/{BRANCH}") }),
+        )
+        .await;
+        for (method, path) in PR_FOLLOW_UPS {
+            run.call(method.clone(), path)
+                .await
+                .unwrap_or_else(|why| panic!("{method} {path}: {why}"));
+        }
+        assert!(
+            run.call(Method::PATCH, "/repos/o/bound/issues/3")
+                .await
+                .is_err(),
+            "an advanced head opens no issue edit"
+        );
+        assert!(
+            run.call(Method::PATCH, "/repos/o/bound/pulls/4")
+                .await
+                .is_err(),
+            "a pull request from a branch the run did not advance"
+        );
+        assert!(
+            run.call(Method::PATCH, "/repos/o/bound/pulls/5")
+                .await
+                .is_err(),
+            "a same-named branch on another repository"
+        );
+        assert!(
+            run.call(Method::PATCH, "/repos/o/bound/pulls/6")
+                .await
+                .is_err(),
+            "a pull request GitHub does not know"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_branch_created_through_post_git_refs_counts_as_advanced() {
+        let run = with_open_prs("created-head").await;
+        run.written(
+            Method::POST,
+            "/repos/o/bound/git/refs",
+            None,
+            StatusCode::CREATED,
+            serde_json::json!({ "ref": format!("refs/heads/{BRANCH}") }),
+        )
+        .await;
+        run.call(Method::PATCH, "/repos/o/bound/pulls/3")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_failed_advance_opens_no_follow_up() {
+        let run = with_open_prs("failed-head").await;
+        assert!(
+            run.call(
+                Method::PATCH,
+                &format!("/repos/o/other/git/refs/heads/{BRANCH}")
+            )
+            .await
+            .is_err(),
+            "the run may not move o/other's branch"
+        );
+        run.written(
+            Method::PATCH,
+            &format!("/repos/o/bound/git/refs/heads/{BRANCH}"),
+            None,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({ "ref": format!("refs/heads/{BRANCH}"), "message": "not a fast forward" }),
+        )
+        .await;
+        for (method, path) in PR_FOLLOW_UPS {
+            assert!(
+                run.call(method.clone(), path).await.is_err(),
+                "{method} {path}"
+            );
+        }
+        assert!(
+            run.call(Method::PATCH, "/repos/o/bound/pulls/5")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_lookup_that_fails_refuses_the_follow_up() {
+        let run = Run::declaring_both("no-lookup");
+        run.allow.record_advanced("o/bound", BRANCH);
+        let why = run
+            .call(Method::PATCH, "/repos/o/bound/pulls/3")
+            .await
+            .unwrap_err();
+        assert!(why.contains("looking up o/bound#3's head"), "{why}");
     }
 }

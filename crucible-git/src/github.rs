@@ -207,6 +207,21 @@ impl GitHub {
         Ok(self.repo(repo).await?.node_id)
     }
 
+    /// The repository (`owner/name`) and branch pull request `number` on `repo` merges from.
+    pub async fn pull_head(&self, repo: &str, number: u64) -> Result<(String, String)> {
+        let token = self.token().await?;
+        let url = self
+            .api
+            .join(&format!("repos/{repo}/pulls/{number}"))
+            .context("building the pull request URL")?;
+        let pull: PullHead = self.call(self.http.get(url), &token).await?;
+        let head = pull.head;
+        let from = head
+            .repo
+            .with_context(|| format!("{repo}#{number}'s head repository no longer exists"))?;
+        Ok((from.full_name, head.branch))
+    }
+
     async fn repo(&self, repo: &str) -> Result<RepoInfo> {
         let token = self.token().await?;
         let url = self
@@ -275,6 +290,23 @@ struct Pull {
     draft: bool,
     #[serde(default)]
     node_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullHead {
+    head: HeadRef,
+}
+
+#[derive(Deserialize)]
+struct HeadRef {
+    #[serde(rename = "ref")]
+    branch: String,
+    repo: Option<HeadRepo>,
+}
+
+#[derive(Deserialize)]
+struct HeadRepo {
+    full_name: String,
 }
 
 #[derive(Deserialize)]

@@ -577,11 +577,13 @@ token included, however much more its owner could reach: reads of a bound or
 public repository; pushes, git data writes (blobs, trees, commits and branch refs, which GitHub
 signs when the token is a GitHub App's), and opening a pull request (spending the bound's count),
 on a bound one;
-labels, reviewers and edits on pull requests the run opened. Its `[outputs.issue]` bound adds
-reads of that repository, opening an issue on it (spending that bound's count), and edits, comments
-and labels on issues the run opened; with no declaration a run opens none. GraphQL is parsed and
-scoped field by field the same way. A task's request carrying a credential of its own, such as the engine's own
-clone or publish push, is relayed with it untouched, and one carrying none that the bound does not
+labels, reviewers and edits on pull requests the run opened, and those plus comments on an
+existing pull request whose head branch, on a bound repository, the run moved with a REST ref
+write GitHub accepted (`crucible-git` reads the pull request's head with the run's credential to
+check). Its `[outputs.issue]` bound adds reads of that repository, opening an issue on it
+(spending that bound's count), and edits, comments and labels on issues the run opened; with no
+declaration a run opens none. GraphQL is parsed and scoped field by field the same way. A task's
+request carrying a credential of its own, such as the engine's own clone or publish push, is relayed with it untouched, and one carrying none that the bound does not
 lend the token to goes out anonymously, so public downloads work as they would without
 `crucible-git`. The pod needs the safe sysctl
 `net.ipv4.ip_unprivileged_port_start` for `crucible-git` to bind 443, and `run_jwks_uri` must be

@@ -51,11 +51,13 @@ pub struct Allow {
     created: Mutex<Created>,
 }
 
-/// The pull requests and issues this run opened, the only ones its follow-up writes may touch.
+/// The pull requests and issues this run opened, and the branches it advanced: what its follow-up
+/// writes may touch.
 #[derive(Default)]
 struct Created {
     numbers: HashSet<(OutputKind, String, u64)>,
     nodes: HashMap<String, OutputKind>,
+    branches: HashSet<(String, String)>,
 }
 
 impl Allow {
@@ -155,6 +157,23 @@ impl Allow {
         self.created.lock().is_ok_and(|c| {
             c.numbers
                 .contains(&(kind, repo.to_ascii_lowercase(), number))
+        })
+    }
+
+    /// Remember that this run moved `branch` on `repo`.
+    pub fn record_advanced(&self, repo: &str, branch: &str) {
+        if let Ok(mut created) = self.created.lock() {
+            created
+                .branches
+                .insert((repo.to_ascii_lowercase(), branch.to_string()));
+        }
+    }
+
+    /// Whether this run moved `branch` on `repo`.
+    pub fn advanced(&self, repo: &str, branch: &str) -> bool {
+        self.created.lock().is_ok_and(|c| {
+            c.branches
+                .contains(&(repo.to_ascii_lowercase(), branch.to_string()))
         })
     }
 

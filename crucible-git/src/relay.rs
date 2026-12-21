@@ -32,7 +32,7 @@ use tracing::Instrument as _;
 /// The largest request body buffered for a decision (a GraphQL document).
 const DECIDED_BODY_LIMIT: usize = 1024 * 1024;
 
-/// The largest response buffered to learn which pull request a request opened.
+/// The largest response buffered to learn what a request opened or advanced.
 const READ_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Request headers never forwarded: hop-by-hop, framing reqwest redoes, and the proxy's own.
@@ -297,12 +297,13 @@ impl Relay {
                         }
                     }
                 }
-                policy::record_created(
+                policy::record_written(
                     &self.allow,
                     host,
                     &parts.method,
                     &path,
                     decided_body.as_deref(),
+                    status,
                     &bytes,
                 )
                 .await;
