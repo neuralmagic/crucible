@@ -147,4 +147,46 @@ mod tests {
         assert!(!error.contains("did you mean"));
         assert!(error.contains("declared fields: []"));
     }
+
+    fn routed_plan(field: &str) -> Plan {
+        serde_json::from_value(json!({"version":2,"budget":{"usd":1},"task":[
+            {"name":"scan","kind":"command","command":"true","emits":{"items":"list"}},
+            {"name":"gate","kind":"route","needs":"human","depends_on":["scan"],
+             "decider":{"kind":"human"},"questions":{
+                 "ready":{"type":"noul","instructions":"Ready?"},
+                 "selected":{"type":"pick","instructions":"Which?","source":{"task":"scan","field":"items"},"multiple":true}
+             }},
+            {"name":"read","kind":"command","command":"true","inputs":{"decision":{"task":"gate","field":field}}}
+        ]})).unwrap()
+    }
+
+    #[test]
+    fn named_route_inputs_resolve_answer_and_pick_types_without_serialized_emits() {
+        use crate::plan::ir::inputs::InputDelivery;
+        use crucible_contract::emits::FieldType;
+
+        for (field, expected) in [("ready", FieldType::Object), ("selected", FieldType::List)] {
+            let original = routed_plan(field);
+            let wire = serde_json::to_value(&original.tasks[1]).unwrap();
+            let validated = original.validate().unwrap();
+            let gate = &validated.plan().tasks[1];
+            assert!(gate.emits.is_empty());
+            assert_eq!(serde_json::to_value(gate).unwrap(), wire);
+            let read = &validated.plan().tasks[2];
+            assert_eq!(read.depends_on, vec!["gate".into()]);
+            let InputDelivery::Named(inputs) = &read.inputs else {
+                panic!("named delivery missing");
+            };
+            assert_eq!(inputs.types.values().collect::<Vec<_>>(), [&expected]);
+        }
+    }
+
+    #[test]
+    fn named_route_inputs_suggest_declared_questions_for_unknown_fields() {
+        let error = routed_plan("raedy").validate().unwrap_err().to_string();
+        assert!(error.contains("gate.raedy"), "{error}");
+        assert!(error.contains("did you mean"), "{error}");
+        assert!(error.contains("ready"), "{error}");
+        assert!(error.contains("selected"), "{error}");
+    }
 }
