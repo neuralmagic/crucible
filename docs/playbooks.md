@@ -455,8 +455,8 @@ crucible plan run --manifest crucible.toml --param topic=slag --max-cost 1 --max
 A string parameter that sets `"multiline": True` takes its value in a text area on the control
 plane's launch, schedule and ask forms. The value is still one string.
 
-A `list<string>` parameter with `choices` takes any subset of them, shown as one checkbox per
-choice on those forms. An entry outside the choices, or one picked twice, is refused:
+A `list<string>` parameter with `choices` takes any subset of them, shown as buttons
+to toggle, or past five choices as a dropdown to tick them in. An entry outside the choices, or one picked twice, is refused:
 
 ```python
 params = {
@@ -490,8 +490,8 @@ show a value greyed out in its empty input, the one the pack would choose itself
 
 The field is an object from each release to one string. It is only shown, never submitted.
 
-A `list<string>` parameter can take `choices_from` too, without `keyed_by`. The forms show one
-checkbox per value, and a launch may pick each value once:
+A `list<string>` parameter can take `choices_from` too, without `keyed_by`. The forms
+show it the same way, and a launch may pick each value once:
 
 ```python
 "target_release": {"type": "list<string>", "default": [],

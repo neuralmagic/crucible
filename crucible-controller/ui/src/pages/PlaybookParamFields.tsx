@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Mono } from '../ui';
-import { CheckField, CheckGroupField, FormGrid, SelectField, TextAreaField, TextField } from './formControls';
+import { CheckField, FormGrid, PickSeveralField, SelectField, TextAreaField, TextField } from './formControls';
 import {
   boundValues,
   confirmation,
@@ -93,20 +93,20 @@ export function PlaybookParamFields({
     const placeholder = placeholderFor(spec, bound) ?? undefined;
     if (offered !== null && spec.valueType === 'list') {
       const text = field.value.trim();
-      const checked = text === '' ? [] : listEntries(text);
+      const picked = text === '' ? [] : listEntries(text);
       return (
-        <CheckGroupField
+        <PickSeveralField
           key={spec.name}
           id={field.id}
           label={field.label}
+          name={spec.name}
           required={field.required}
           disabled={field.disabled}
           hint={about ?? undefined}
           error={field.error}
           options={offered}
-          checked={checked}
-          onToggle={(choice, on) => {
-            const next = on ? [...checked, choice] : checked.filter((entry) => entry !== choice);
+          picked={picked}
+          onChange={(next) => {
             onChange(spec.name, JSON.stringify(offered.filter((entry) => next.includes(entry))));
           }}
         />

@@ -250,6 +250,8 @@ pub struct Launcher {
     pub answers: Vec<form::Answer>,
     /// Fields that take a typed value in place of their offered choices.
     pub typing: std::collections::BTreeSet<usize>,
+    /// The open list and filter text of each field picked from a dropdown.
+    pub searches: std::collections::BTreeMap<usize, rune_kit::ComboboxState>,
     pub cost: TextEdit,
     pub time: TextEdit,
     /// How long the run may wait for Kueue admission; empty is unbounded.

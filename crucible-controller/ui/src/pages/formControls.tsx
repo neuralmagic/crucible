@@ -1,4 +1,5 @@
 import { Checkbox } from '@base-ui-components/react/checkbox';
+import { Combobox } from '@base-ui-components/react/combobox';
 import { Field } from '@base-ui-components/react/field';
 import { NumberField } from '@base-ui-components/react/number-field';
 import { Select } from '@base-ui-components/react/select';
@@ -542,54 +543,120 @@ export function CheckField({ id, label, checked, onChange, description, required
   );
 }
 
-export interface CheckGroupFieldProps {
+/// The most options shown as buttons; a longer list is a dropdown.
+const MOST_BUTTONS = 5;
+
+export interface PickSeveralFieldProps {
   id: string;
   label: ReactNode;
+  /** The label as text, for assistive technology. */
+  name: string;
   options: readonly string[];
-  checked: readonly string[];
-  onToggle: (value: string, on: boolean) => void;
+  picked: readonly string[];
+  onChange: (picked: string[]) => void;
   required?: boolean;
   disabled?: boolean;
   hint?: ReactNode;
   error?: string | null;
 }
 
-export function CheckGroupField({
+/** Any number of the options: a button each for a few, a filterable dropdown for more. */
+export function PickSeveralField({
   id,
   label,
+  name,
   options,
-  checked,
-  onToggle,
+  picked,
+  onChange,
   required = false,
   disabled = false,
   hint,
   error,
-}: CheckGroupFieldProps) {
-  const stale = checked.filter((value) => !options.includes(value));
+}: PickSeveralFieldProps) {
+  const shown = (value: string) => (options.includes(value) ? value : `${value} (not offered)`);
+  const without = (value: string) => picked.filter((entry) => entry !== value);
+  const stale = picked.filter((value) => !options.includes(value));
   return (
-    <fieldset className="m-0 grid gap-1.5 border-0 p-0" disabled={disabled}>
+    <fieldset className="m-0 grid gap-1.5 border-0 p-0 disabled:opacity-60" disabled={disabled}>
       <legend className={cn(LABEL, 'mb-1.5 p-0')}>
         {label}
         {required && <span className="ml-1 text-red">*</span>}
       </legend>
       {hint !== undefined && <p className={cn(HINT, 'm-0')}>{hint}</p>}
-      <div className="grid gap-1.5">
-        {[...options, ...stale].map((value, index) => (
-          <div key={value} className="flex items-center gap-2">
-            <Check
-              id={`${id}-${String(index)}`}
-              label={value}
-              checked={checked.includes(value)}
-              onChange={(on) => {
-                onToggle(value, on);
+      {options.length <= MOST_BUTTONS ? (
+        <div id={id} className="flex flex-wrap gap-1.5">
+          {[...options, ...stale].map((value) => (
+            <Button
+              key={value}
+              selected={picked.includes(value)}
+              onClick={() => {
+                onChange(picked.includes(value) ? without(value) : [...picked, value]);
               }}
-            />
-            <label htmlFor={`${id}-${String(index)}`} className="cursor-pointer font-mono text-data-lg text-ink">
-              {stale.includes(value) ? `${value} (not offered)` : value}
-            </label>
-          </div>
-        ))}
-      </div>
+            >
+              {shown(value)}
+            </Button>
+          ))}
+        </div>
+      ) : (
+        <>
+          <Combobox.Root multiple items={options} value={[...picked]} onValueChange={onChange} disabled={disabled}>
+            <Combobox.Trigger
+              id={id}
+              aria-label={name}
+              className={cn(CONTROL, MONO_CONTROL, 'flex cursor-pointer items-center justify-between gap-2 text-left')}
+            >
+              <span className="text-ink-3">{picked.length === 0 ? 'None picked' : `${String(picked.length)} picked`}</span>
+              <Combobox.Icon className="text-ink-3">▾</Combobox.Icon>
+            </Combobox.Trigger>
+            <Combobox.Portal>
+              <Combobox.Positioner className="z-50 outline-none" sideOffset={2}>
+                <Combobox.Popup className="w-[var(--anchor-width)] border border-rule-hard bg-surface shadow-lg">
+                  <Combobox.Input
+                    placeholder="Filter"
+                    aria-label={`Filter ${name}`}
+                    className={cn(CONTROL, MONO_CONTROL, 'border-0 border-b')}
+                  />
+                  <Combobox.Empty className={cn(MONO_CONTROL, 'text-ink-3 not-empty:px-2 not-empty:py-1.5')}>
+                    nothing matches
+                  </Combobox.Empty>
+                  <Combobox.List className="max-h-60 overflow-y-auto">
+                    {(value: string) => (
+                      <Combobox.Item
+                        key={value}
+                        value={value}
+                        className={cn(
+                          MONO_CONTROL,
+                          'flex cursor-pointer items-center gap-2 px-2 py-1.5 text-ink outline-none data-[highlighted]:bg-hi'
+                        )}
+                      >
+                        <span className="flex size-3.5 shrink-0 items-center justify-center border border-rule-hard bg-surface">
+                          <Combobox.ItemIndicator className="size-2 bg-ink" />
+                        </span>
+                        {value}
+                      </Combobox.Item>
+                    )}
+                  </Combobox.List>
+                </Combobox.Popup>
+              </Combobox.Positioner>
+            </Combobox.Portal>
+          </Combobox.Root>
+          {picked.length > 0 ? (
+            <div className="flex flex-wrap gap-1.5">
+              {picked.map((value) => (
+                <Button
+                  key={value}
+                  aria-label={`Remove ${value}`}
+                  onClick={() => {
+                    onChange(without(value));
+                  }}
+                >
+                  {shown(value)} ×
+                </Button>
+              ))}
+            </div>
+          ) : null}
+        </>
+      )}
       {error ? (
         <p role="alert" className="m-0 max-w-[66ch] text-data-lg text-red">
           {error}

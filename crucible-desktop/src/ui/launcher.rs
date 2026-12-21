@@ -1,10 +1,12 @@
 //! The launch sheet: a registered playbook's params schema as a form, its ceilings, and the
 //! button that starts it.
 
+use std::collections::BTreeSet;
+
 use rune::{El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, DescriptionList, Dialog, Field, Loader,
-    SegmentedControl, Select, Switch, TextArea, TextInput,
+    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, DescriptionList,
+    Dialog, Field, Loader, SegmentedControl, Select, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -12,7 +14,7 @@ use crate::form::{Answer, Confirmation, Kind, Scale, duration, minutes};
 use crate::live::Target;
 use crate::ui::desk::{field, pills};
 use crate::ui::{Paint, Tone};
-use crate::{App, Stage};
+use crate::{App, Launcher, Stage};
 
 /// The sheet's width, its side padding, and the width its fields fill.
 const SHEET: f32 = 520.0;
@@ -432,28 +434,16 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 })
                 .build(p.k),
             (Kind::MultiChoice(values), _) => {
-                let mut boxes = row()
-                    .key(format!("launch-picks-{}", field.name))
-                    .w_full()
-                    .gap(16.0)
-                    .flex_wrap();
-                for (n, value) in values.iter().enumerate() {
-                    let picked =
-                        matches!(held, Some(Answer::MultiChoice(picks)) if picks.contains(&n));
-                    boxes = boxes.child(
-                        Checkbox::new(picked)
-                            .label(value.clone())
-                            .on_toggle(move |app: &mut App| {
-                                if let Some(Answer::MultiChoice(picks)) = answer_at(app, i)
-                                    && !picks.remove(&n)
-                                {
-                                    picks.insert(n);
-                                }
-                            })
-                            .build(p.k),
-                    );
+                let none = BTreeSet::new();
+                let picks = match held {
+                    Some(Answer::MultiChoice(picks)) => picks,
+                    _ => &none,
+                };
+                if values.len() <= MOST_BUTTONS {
+                    toggles(i, &field.name, values, picks, p)
+                } else {
+                    dropdown(launcher, i, &field.name, values, picks, width, p, layer)
                 }
-                boxes
             }
             (Kind::Choice(values), _) if values.len() <= 4 && !field.offer.allow_other => {
                 let mut picks: Vec<String> = Vec::new();
@@ -589,6 +579,117 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .as_ref()
                 .map(|s| schedule_fields(s, app, p)),
         )
+}
+
+/// The most choices of a pick-several field shown as buttons; a longer list is a dropdown.
+const MOST_BUTTONS: usize = 5;
+
+fn toggle(app: &mut App, i: usize, n: usize) {
+    if let Some(Answer::MultiChoice(picks)) = answer_at(app, i)
+        && !picks.remove(&n)
+    {
+        picks.insert(n);
+    }
+}
+
+/// Every choice as a button that stays pressed while it is picked.
+fn toggles(i: usize, name: &str, values: &[String], picks: &BTreeSet<usize>, p: &Paint) -> El {
+    let buttons = values.iter().enumerate().map(|(n, value)| {
+        let picked = picks.contains(&n);
+        Button::new(value.clone())
+            .variant(if picked {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .pressed(picked)
+            .on_press(move |app: &mut App| toggle(app, i, n))
+            .build(p.k)
+            .key(format!("launch-pick-{name}-{n}"))
+    });
+    row()
+        .key(format!("launch-picks-{name}"))
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .children(buttons)
+}
+
+/// The choices as a filterable list that stays open while they are ticked, over a button per
+/// pick that removes it.
+#[allow(clippy::too_many_arguments)]
+fn dropdown(
+    launcher: &Launcher,
+    i: usize,
+    name: &str,
+    values: &[String],
+    picks: &BTreeSet<usize>,
+    width: f32,
+    p: &Paint,
+    layer: &mut Vec<El>,
+) -> El {
+    let options: Vec<ComboboxOption> = values
+        .iter()
+        .enumerate()
+        .map(|(n, value)| ComboboxOption::new(n.to_string(), value.clone()))
+        .collect();
+    let closed = ComboboxState::default();
+    let ticked: BTreeSet<String> = picks.iter().map(usize::to_string).collect();
+    let (ink, hairline) = (p.c.text_base, p.k.c.std_border);
+    let list = Combobox::new(
+        format!("launch-picks-{name}"),
+        launcher.searches.get(&i).unwrap_or(&closed),
+        &options,
+        move |app: &mut App| match app.remote.launcher.as_mut() {
+            Some(launcher) => launcher.searches.entry(i).or_default(),
+            None => &mut app.provider_scratch,
+        },
+    )
+    .label(name)
+    .placeholder(match picks.len() {
+        0 => "None picked".to_string(),
+        n => format!("{n} picked"),
+    })
+    .search_placeholder("Filter")
+    .width(width)
+    .max_height(240.0)
+    .show_check(false)
+    .option_leading(move |option| {
+        let on = ticked.contains(&option.id);
+        Some(
+            el().size(16.0, 16.0)
+                .center()
+                .radius(4.0)
+                .border(1.0, if on { ink } else { hairline })
+                .child(
+                    icon(&oc::CHECK, 12.0)
+                        .color(ink)
+                        .opacity(if on { 1.0 } else { 0.0 }),
+                ),
+        )
+    })
+    .on_choose(move |app: &mut App, id: &str, _: &mut Tx| {
+        if let Ok(n) = id.parse() {
+            toggle(app, i, n);
+        }
+    })
+    .build(p.k, layer);
+    let picked = picks.iter().filter_map(|n| {
+        let (n, value) = (*n, values.get(*n)?);
+        Some(
+            Button::new(format!("{value}  ×"))
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |app: &mut App| toggle(app, i, n))
+                .build(p.k)
+                .label(format!("Remove {value}"))
+                .key(format!("launch-picked-{name}-{n}")),
+        )
+    });
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(list)
+        .children((!picks.is_empty()).then(|| row().w_full().gap(6.0).flex_wrap().children(picked)))
 }
 
 const CHOOSE: f32 = 84.0;

@@ -295,16 +295,59 @@ test.describe('playbook launch form', () => {
 
     const component = page.locator('#launch-param-component');
     await expect(component).toBeDisabled();
-    await page.getByRole('checkbox', { name: '3.7 Fast-1' }).click();
+    await page.getByRole('button', { name: '3.7 Fast-1' }).click();
     await expect(component).toBeEnabled();
     await component.selectOption('flashinfer');
-    await page.getByRole('checkbox', { name: '3.6.0 GA' }).click();
+    await page.getByRole('button', { name: '3.6.0 GA' }).click();
     await expect(component).toBeDisabled();
     await expect(page.getByText('Applies when releases has exactly one pick.')).toBeVisible();
 
     await page.getByRole('button', { name: 'Launch', exact: true }).click();
     await expect.poll(() => sent).toMatchObject({ params: { releases: '["3.6.0 GA","3.7 Fast-1"]' } });
     expect((sent as { params: object }).params).not.toHaveProperty('component');
+  });
+
+  test('picks from a long list in a dropdown that filters', async ({ page }) => {
+    await stubApi(page);
+    await page.route('**/api/playbooks/survey/schema', (route: Route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          type: 'object',
+          properties: {
+            releases: {
+              type: 'array',
+              items: { type: 'string', enum: ['3.7', '3.6', '3.5', '3.4', '3.3', '3.2'] },
+              uniqueItems: true,
+              default: [],
+            },
+          },
+        }),
+      }),
+    );
+    let sent: unknown = null;
+    await page.route('**/api/playbooks/survey/launch', (route: Route) => {
+      sent = JSON.parse(route.request().postData() ?? '{}');
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ key: 'RUN-0001' }) });
+    });
+    await ready(page, LAUNCH);
+
+    const trigger = page.locator('#launch-param-releases');
+    await expect(trigger).toHaveText(/None picked/);
+    await trigger.click();
+    await page.getByRole('option', { name: '3.5' }).click();
+    await page.getByRole('option', { name: '3.7' }).click();
+    await page.getByPlaceholder('Filter').fill('3.2');
+    await expect(page.getByRole('option')).toHaveCount(1);
+    await page.getByRole('option', { name: '3.2' }).click();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('option')).toHaveCount(0);
+    await expect(trigger).toHaveText(/3 picked/);
+    await page.getByRole('button', { name: 'Remove 3.5' }).click();
+
+    await page.getByRole('button', { name: 'Launch', exact: true }).click();
+    await expect.poll(() => sent).toMatchObject({ params: { releases: '["3.7","3.2"]' } });
   });
 
   test('asks for a confirmation only when the picked value is flagged', async ({ page }) => {
