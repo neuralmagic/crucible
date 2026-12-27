@@ -78,7 +78,11 @@ impl<'p> Schedule<'p, '_> {
             ledger.run_ceiling.clone(),
             cfg.width,
         )
-        .children(initial.len(), cfg.prior, &ledger.rows)
+        .children(
+            initial.len(),
+            cfg.prior.map(|p| &p.child_holds),
+            &ledger.rows,
+        )
         .journaled(cfg.journal)
         .clocked(cfg.clock)
         .counted(ledger.dispatches, ledger.dispatch_ceiling, BTreeSet::new());

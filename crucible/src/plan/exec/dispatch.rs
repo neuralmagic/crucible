@@ -253,7 +253,7 @@ pub(crate) fn run_batch_with_retries<'a>(
             ledger.run_ceiling.clone(),
             cfg.width,
         )
-        .children(items.len(), cfg.prior, &ledger.rows)
+        .children(items.len(), cfg.prior.map(|p| &p.child_holds), &ledger.rows)
         .journaled(cfg.journal)
         .clocked(cfg.clock)
         .graced(ledger.grace, exempt.graced.clone())

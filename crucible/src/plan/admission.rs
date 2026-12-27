@@ -299,13 +299,12 @@ impl<'j> Admission<'j> {
     pub(crate) fn children(
         self,
         count: usize,
-        prior: Option<&crate::plan::exec::Prior>,
+        prior: Option<&BTreeMap<TaskName, f64>>,
         rows: &BTreeSet<TaskName>,
     ) -> Self {
         let mut tally = self.tally();
         if let Some(prior) = prior {
             tally.pending = prior
-                .child_holds
                 .iter()
                 .filter(|(key, _)| !rows.contains(*key))
                 .map(|(key, value)| (key.clone(), *value))
