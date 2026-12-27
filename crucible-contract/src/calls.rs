@@ -1027,6 +1027,9 @@ impl CallStatus {
 /// A call as the controller holds it, answered by every poll.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallState {
+    /// Total spend reported by a terminal child playbook, including its own children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     pub call: CallId,
     pub status: CallStatus,
     #[serde(default)]
@@ -1444,6 +1447,7 @@ mod tests {
         assert_eq!(round_trip(&response), response);
 
         let state = CallState {
+            cost_usd: None,
             run_number: Some(12),
             links: vec![NamedLink {
                 label: "Commit".into(),

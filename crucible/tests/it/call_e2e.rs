@@ -256,17 +256,21 @@ impl Controller {
                             reply(&mut conn, "404 Not Found", b"", "text/plain");
                             continue;
                         };
+                        let version = request.values.get("version").and_then(|v| v.as_str());
                         let running = held.load(Ordering::SeqCst);
                         let report = report_for(&request);
                         json_reply(
                             &mut conn,
                             "200 OK",
                             &CallState {
+                                cost_usd: (version != Some("unmetered")).then_some(0.05),
                                 run_number: None,
                                 links: Vec::new(),
                                 call: CallId(id.to_string()),
                                 status: if running {
                                     CallStatus::Running
+                                } else if version == Some("failed-child") {
+                                    CallStatus::Failed
                                 } else {
                                     CallStatus::Passed
                                 },
@@ -341,7 +345,7 @@ impl Controller {
 }
 
 fn command(dir: &Path, controller: Option<&Controller>, resume: bool) -> Command {
-    command_with(dir, controller, resume, &[])
+    command_with(dir, controller, resume, &[], "5m")
 }
 
 fn command_with(
@@ -349,6 +353,7 @@ fn command_with(
     controller: Option<&Controller>,
     resume: bool,
     params: &[String],
+    max_time: &str,
 ) -> Command {
     let mut args = vec![
         "plan",
@@ -358,7 +363,7 @@ fn command_with(
         "--max-cost",
         "1",
         "--max-time",
-        "5m",
+        max_time,
     ];
     if resume {
         args.push("--resume");
@@ -446,7 +451,11 @@ fn a_call_dispatches_waits_and_hands_its_result_to_dependents() {
     assert_eq!(ship.interface_digest, interface().digest().unwrap());
     assert_eq!(ship.values["version"], "1.2.3");
     assert_eq!(ship.values["mode"], "fast");
-    assert_eq!(ship.budget.and_then(|b| b.wall_clock_secs), Some(600));
+    assert!(
+        ship.budget
+            .and_then(|b| b.wall_clock_secs)
+            .is_some_and(|s| s > 0 && s <= 300)
+    );
     let notes = &ship.files["notes"];
     assert_eq!(notes.path.as_deref(), Some("notes.md"));
     assert_eq!(seen.uploads[&notes.digest], b"release notes\n");
@@ -511,9 +520,12 @@ fn a_dispatch_whose_answer_is_lost_is_resent_under_the_same_identity() {
     );
 }
 
-fn interrupt_and_resume(dir: &Path, controller: &Controller) {
+fn interrupt_and_resume(dir: &Path, controller: &Controller, limit: &str) {
     controller.hold.store(true, Ordering::SeqCst);
-    let mut first = command(dir, Some(controller), false).spawn().unwrap();
+    let mut first = command(dir, Some(controller), false)
+        .args(["--max-dispatches", limit])
+        .spawn()
+        .unwrap();
     let started = std::time::Instant::now();
     while controller.seen.lock().unwrap().polls.is_empty() {
         assert!(
@@ -534,7 +546,10 @@ fn interrupt_and_resume(dir: &Path, controller: &Controller) {
     );
 
     controller.hold.store(false, Ordering::SeqCst);
-    let out = command(dir, Some(controller), true).output().unwrap();
+    let out = command(dir, Some(controller), true)
+        .args(["--max-dispatches", limit])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", describe(&out));
 }
 
@@ -554,7 +569,7 @@ workflow(type = "playbook", tasks = [plan, ship])
 "#;
     let dir = pack("resume", workflow);
     let controller = Controller::start();
-    interrupt_and_resume(&dir, &controller);
+    interrupt_and_resume(&dir, &controller, "2");
     assert_eq!(results(&dir)["ship"]["status"], "pass");
     let seen = controller.seen.lock().unwrap();
     assert_eq!(
@@ -581,7 +596,7 @@ workflow(type = "playbook", tasks = [search])
 "#;
     let dir = pack("resume-mapped-round", workflow);
     let controller = Controller::start();
-    interrupt_and_resume(&dir, &controller);
+    interrupt_and_resume(&dir, &controller, "20");
     let seen = controller.seen.lock().unwrap();
     let keys: Vec<_> = seen
         .dispatched
@@ -596,6 +611,8 @@ workflow(type = "playbook", tasks = [search])
         ]
     );
     assert_eq!(seen.calls.len(), 2);
+    assert_eq!(seen.dispatched[0].budget.unwrap().cost_usd, Some(1.0));
+    assert_eq!(seen.dispatched[1].budget.unwrap().cost_usd, Some(0.95));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -720,7 +737,7 @@ workflow(type = "playbook", tasks = [ship])
         "media_type": "text/markdown",
     });
     let params = [format!("notes={value}")];
-    let out = command_with(&dir, Some(&controller), false, &params)
+    let out = command_with(&dir, Some(&controller), false, &params, "5m")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", describe(&out));
@@ -757,6 +774,7 @@ workflow(type = "playbook", tasks = [ship])
         Some(&controller),
         false,
         &[format!("notes={tampered}")],
+        "5m",
     )
     .output()
     .unwrap();
@@ -801,4 +819,84 @@ workflow(type = "playbook", tasks = [plan, fan])
         assert_eq!(results[task]["status"], "pass", "{task}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sibling_playbooks_share_the_parent_ceiling_and_return_unused_budget() {
+    let workflow = r#"
+load("@crucible//calls", "playbook")
+release = playbook("release")
+a = call(name = "a", target = release, params = {"version": "a"}, budget = budget(cost = 0.65))
+b = call(name = "b", target = release, params = {"version": "b"}, budget = budget(cost = 0.65))
+c = call(name = "c", target = release, params = {"version": "c"}, depends_on = [a, b])
+workflow(type = "playbook", tasks = [a,b,c])
+"#;
+    let dir = pack("budget-shared", workflow);
+    let controller = Controller::start();
+    let out = command(&dir, Some(&controller), false).output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    let seen = controller.seen.lock().unwrap();
+    let cap = |name: &str| {
+        seen.dispatched
+            .iter()
+            .find(|r| r.task == name)
+            .unwrap()
+            .budget
+            .unwrap()
+            .cost_usd
+            .unwrap()
+    };
+    assert!((cap("a") + cap("b") - 1.0).abs() < 1e-9);
+    assert!((cap("c") - 0.9).abs() < 1e-9);
+    for name in ["a", "b", "c"] {
+        assert_eq!(results(&dir)[name]["cost_usd"], 0.05);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_failed_child_reports_spend_and_missing_evidence_retains_the_reservation() {
+    for (version, cost) in [("failed-child", 0.05), ("unmetered", 0.4)] {
+        let workflow = r#"
+load("@crucible//calls", "playbook")
+release = playbook("release")
+a = call(name = "a", target = release, params = {"version": "VERSION"}, budget = budget(cost = 0.4))
+workflow(type = "playbook", tasks = [a])
+"#;
+        let dir = pack(version, &workflow.replace("VERSION", version));
+        let controller = Controller::start();
+        let out = command(&dir, Some(&controller), false).output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            version == "unmetered",
+            "{}",
+            describe(&out)
+        );
+        assert_eq!(results(&dir)["a"]["cost_usd"], cost);
+        assert_eq!(controller.seen.lock().unwrap().dispatched.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn the_parent_deadline_cancels_an_unsettled_child_and_charges_its_reservation() {
+    let workflow = r#"
+load("@crucible//calls", "playbook")
+release = playbook("release")
+a = call(name = "a", target = release, params = {"version": "slow"}, budget = budget(cost = 0.4))
+workflow(type = "playbook", tasks = [a])
+"#;
+    let dir = pack("deadline-child", workflow);
+    let controller = Controller::start();
+    controller.hold.store(true, Ordering::SeqCst);
+    let out = command_with(&dir, Some(&controller), false, &[], "3s")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", describe(&out));
+    let seen = controller.seen.lock().unwrap();
+    assert_eq!(seen.dispatched.len(), 1, "{}", describe(&out));
+    assert_eq!(seen.cancelled.len(), 1);
+    assert!(seen.calls.contains_key(&seen.cancelled[0]));
+    assert_eq!(results(&dir)["a"]["cost_usd"], 0.4);
+    let _ = std::fs::remove_dir_all(dir);
 }

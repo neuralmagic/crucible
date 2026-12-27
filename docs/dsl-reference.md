@@ -390,7 +390,7 @@ Takes one positional argument, `name`.
 | `params` | `dict[str, value]` | The target's parameters, each bound to a literal, `param(name)`, `producer.field`, `producer.files["path"]`, or in a mapped call `item()`. A producer is made a dependency. Every binding is checked against the lock's interface: an unknown name, an unbound required parameter, a field of another type, or a file to a non-file parameter is refused. |
 | `over` | `each(...) \| list[str] \| repeat(N) \| producer.field` | Dispatch one target run per item, at most 64. |
 | `max_fanout` | `int` | Deprecated. Write `over = each(producer.field, max = N)`. |
-| `budget` | `budget(cost = usd, wall_clock = duration)` | The target run's own ceilings, in place of the controller's launch defaults. The caller's ceilings keep running while it waits. |
+| `budget` | `budget(cost = usd, wall_clock = duration)` | Optional child ceilings. The caller reserves cost from its remaining budget and caps the child deadline at its own. |
 | `depends_on` | `list[task]` | Dependencies besides the producers its params read. |
 | `required` | `bool` | False makes the call advisory. |
 | `join` | `"all" \| "passed" \| "settled"` | As on any task. |

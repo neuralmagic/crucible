@@ -317,7 +317,7 @@ struct TaskResultWire {
     #[serde(default)]
     note: String,
     #[serde(default)]
-    cost_usd: f64,
+    cost_usd: Option<f64>,
     #[serde(default)]
     secs: f64,
     /// What the task emitted, verbatim. Kept on the attempt's `task_results` row, and a passing
@@ -353,6 +353,7 @@ pub struct ParsedPlan {
 /// A run's session log, folded into the rows ingest will write.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParsedRun {
+    child_cost: f64,
     identity_digest: Option<String>,
     cost_usd: Option<f64>,
     /// Wall-clock seconds the run took (the last budget checkpoint's `elapsed_secs`), or `None` if
@@ -416,6 +417,22 @@ pub(crate) fn validate_terminal_session(content: &str) -> Result<(), TerminalSes
 }
 
 impl ParsedRun {
+    pub(crate) fn total_cost(&self) -> Option<f64> {
+        self.cost_usd.or_else(|| {
+            (!self.task_results.is_empty()
+                && self
+                    .task_results
+                    .iter()
+                    .all(|row| row.cost_usd == Some(0.0)))
+            .then_some(0.0)
+        })
+    }
+
+    fn direct_cost(&self) -> Option<f64> {
+        self.cost_usd
+            .map(|total| (total - self.child_cost).max(0.0))
+    }
+
     /// Reject a file that yielded not one recognized event. [`parse_session`] skips lines it can't
     /// read, so an HTML error page from a bad fetch, a truncated download, or the wrong file
     /// entirely folds into an all-default `ParsedRun` and would otherwise be written as a real run
@@ -522,6 +539,7 @@ fn blocked_cause(blocked: &TaskBlocked, note: &str) -> String {
 pub(crate) fn parse_session(content: &str) -> ParsedRun {
     let mut run = ParsedRun::default();
     let mut blocks: Vec<PlanTaskWire> = Vec::new();
+    let mut calls = std::collections::BTreeSet::new();
     let mut tokens = TokenAccumulator::default();
     for line in content.lines() {
         let line = line.trim();
@@ -552,6 +570,13 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                 tasks,
                 nested,
             } => {
+                calls.extend(
+                    tasks
+                        .iter()
+                        .chain(&nested)
+                        .filter(|t| t.kind == "call")
+                        .map(|t| t.name.clone()),
+                );
                 blocks.extend(
                     tasks
                         .iter()
@@ -634,7 +659,7 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                     status: status.as_str().to_string(),
                     note,
                     // NaN/inf would poison the column; drop those to NULL rather than store them.
-                    cost_usd: Some(cost_usd).filter(|c| c.is_finite()),
+                    cost_usd: cost_usd.filter(|c| c.is_finite() && *c >= 0.0),
                     // The plan executor emits 0.0 for a duration it never measured; no real task
                     // runs in zero time, so 0 is "unknown", not a measurement.
                     secs: Some(secs).filter(|s| s.is_finite() && *s > 0.0),
@@ -670,8 +695,17 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
     // A session with no budget checkpoint still spent what its tasks spent: the playbook lane runs
     // a graph once and publishes per-task costs without a running total. Summing the engine's own
     // numbers is what keeps that spend on the ledger.
+    let blocks = Blocks::from_admitted(&blocks, &[]);
+    if !calls.is_empty() {
+        run.child_cost = count_spend(
+            run.task_results
+                .iter()
+                .filter(|row| calls.contains(&blocks.template(&row.task)))
+                .map(|row| (row.task.as_str(), row.cost_usd.unwrap_or(0.0))),
+            &blocks,
+        );
+    }
     if run.cost_usd.is_none() {
-        let blocks = Blocks::from_admitted(&blocks, &[]);
         let spent = count_spend(
             run.task_results
                 .iter()
@@ -750,7 +784,7 @@ async fn write_parsed_run(
             .context("recording a task result")?;
     }
 
-    let booked = ledger.then_some(parsed.cost_usd).flatten();
+    let booked = ledger.then(|| parsed.direct_cost()).flatten();
     let now = crate::clock::now_rfc3339();
     if let Some(cost) = booked {
         crate::ledger::ledger_append(&mut *tx, &now, Some(run_id), "run", cost)
@@ -953,6 +987,28 @@ pub async fn adopt_session_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_cost_is_distinct_from_missing_child_evidence() {
+        let free = parse_session(
+            r#"{"v":1,"kind":"task_result","task":"x","status":"pass","cost_usd":0.0}"#,
+        );
+        let missing = parse_session(r#"{"v":1,"kind":"task_result","task":"x","status":"pass"}"#);
+        assert_eq!(free.total_cost(), Some(0.0));
+        assert_eq!(missing.total_cost(), None);
+    }
+
+    #[test]
+    fn a_child_counts_against_the_parent_budget_but_is_billed_once() {
+        let log = r#"{"v":1,"kind":"plan_admitted","plan_version":1,"tasks":[{"name":"round","kind":"block"}],"nested":[{"name":"round/run","kind":"call"}]}
+{"v":1,"kind":"task_result","task":"round[round-1]/run[a]","status":"pass","cost_usd":0.25}
+{"v":1,"kind":"task_result","task":"round[round-1]/run[b]","status":"fail","cost_usd":0.25}
+{"v":1,"kind":"task_result","task":"round[round-1]/run","status":"fail","cost_usd":0.5}
+{"v":1,"kind":"budget","spent":0.75}"#;
+        let run = parse_session(log);
+        assert_eq!(run.total_cost(), Some(0.75));
+        assert_eq!(run.direct_cost(), Some(0.25));
+    }
 
     #[test]
     fn terminal_session_evidence_requires_a_decodable_shutdown_outcome() {

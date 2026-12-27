@@ -207,6 +207,17 @@ pub fn fold(log: &str, plan: &ValidPlan, elapsed: Duration) -> Result<Prior, Res
                 estimate_usd,
                 ..
             } => {
+                let name = TaskName(task.clone());
+                if estimate_usd.is_finite()
+                    && estimate_usd > 0.0
+                    && row_task(plan, &name).is_some_and(|t| t.task.child_budget().is_some())
+                {
+                    if prior.child_holds.insert(name, estimate_usd).is_none() {
+                        prior.dispatches += 1;
+                    }
+                    started.insert(task);
+                    continue;
+                }
                 if attempt == 1 {
                     prior.dispatches += 1;
                 }
@@ -227,6 +238,7 @@ pub fn fold(log: &str, plan: &ValidPlan, elapsed: Duration) -> Result<Prior, Res
                 if !prior.admitted {
                     return Err(ResumeError::NotAdmitted { task: task.clone() });
                 }
+                prior.child_holds.remove(&TaskName(task.clone()));
                 held.remove(task);
                 if let Some((node, _)) = TaskName(task.clone()).instance_of() {
                     held.remove(node);

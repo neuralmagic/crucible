@@ -372,6 +372,18 @@ impl TaskRunner for WithCalls<'_, '_> {
         self.inner.keep_worktrees(live);
     }
 
+    fn isolated(&self) -> Option<Box<crate::plan::task_runner::Isolated<'_>>> {
+        let inner = self.inner.isolated()?;
+        let ctx = self.ctx;
+        Some(Box::new(move |b, files, lane, left| {
+            if is_call(b.task) {
+                run(b.task, b.attempt, &b.inputs, Some(lane), ctx)
+            } else {
+                inner(b, files, lane, left)
+            }
+        }))
+    }
+
     fn run_many(
         &mut self,
         batch: &[BatchItem<'_>],
@@ -450,6 +462,12 @@ pub fn run(
     };
     let key = CallKey::of(&task.name, attempt);
     let deadline = lane.and_then(Lane::deadline);
+    let reservation = lane.and_then(|lane| lane.reservation);
+    let uncertain = if reservation.is_some() {
+        TransportFailure::permanent
+    } else {
+        TransportFailure::new
+    };
     let recorded = ctx.dispatched.and_then(|d| d.get(&key)).cloned();
     let call = match recorded {
         Some(call) => call,
@@ -475,6 +493,25 @@ pub fn run(
                     }
                 }
             }
+            let mut bounds = *budget;
+            if let Some(usd) = reservation {
+                let limit = bounds.get_or_insert_default();
+                limit.cost_usd = Some(usd);
+                if let Some(end) = &deadline {
+                    let remaining = end
+                        .at()
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_secs();
+                    if remaining == 0 {
+                        return failed(format!("call {alias}: less than one second remains"));
+                    }
+                    limit.wall_clock_secs = Some(
+                        limit
+                            .wall_clock_secs
+                            .map_or(remaining, |secs| secs.min(remaining)),
+                    );
+                }
+            }
             let request = DispatchRequest {
                 task: key.task.clone(),
                 instance: key.instance.clone(),
@@ -483,7 +520,7 @@ pub fn run(
                 interface_digest: interface_digest.clone(),
                 values,
                 files,
-                budget: *budget,
+                budget: bounds,
             };
             match dispatch_once(controller, &request, deadline.as_ref()) {
                 Ok(Dispatch::Created(created)) => {
@@ -508,11 +545,11 @@ pub fn run(
                 }
                 Err(error) => {
                     return Attempt {
-                        outcome: AttemptOutcome::Transport(TransportFailure::new(
+                        outcome: AttemptOutcome::Transport(uncertain(
                             TransportCause::Orchestrator,
                             format!("dispatching call {alias}: {}", error.note()),
                         )),
-                        cost_usd: 0.0,
+                        cost_usd: reservation.unwrap_or_default(),
                         repairs: Vec::new(),
                     };
                 }
@@ -527,17 +564,17 @@ pub fn run(
             }
             return Attempt {
                 outcome: AttemptOutcome::TimedOut(deadline),
-                cost_usd: 0.0,
+                cost_usd: reservation.unwrap_or_default(),
                 repairs: Vec::new(),
             };
         }
         Waited::Lost(note) => {
             return Attempt {
-                outcome: AttemptOutcome::Transport(TransportFailure::new(
+                outcome: AttemptOutcome::Transport(uncertain(
                     TransportCause::Orchestrator,
                     format!("following call {alias}: {note}"),
                 )),
-                cost_usd: 0.0,
+                cost_usd: reservation.unwrap_or_default(),
                 repairs: Vec::new(),
             };
         }
@@ -563,7 +600,12 @@ pub fn run(
     };
     Attempt {
         outcome,
-        cost_usd: 0.0,
+        cost_usd: reservation.map_or(0.0, |reserved| {
+            state
+                .cost_usd
+                .filter(|usd| usd.is_finite() && *usd >= 0.0)
+                .unwrap_or(reserved)
+        }),
         repairs: Vec::new(),
     }
 }

@@ -296,6 +296,17 @@ uncommitted state. This has two effects:
 - The engine **discards** the edits of the task. Only the declared output leaves the task.
   Use isolation for review and analysis. Do not use it for a task whose diff must be kept.
 
+The CLI fills available slots as isolated tasks and calls finish. For example, if a review
+depends only on candidate A, it can start while candidate B is running. A shared workspace
+edit still waits for the isolated tasks to finish. A dependency on a mapped task waits for
+all its instances. To pipeline individual items, put their stages in an isolated mapped block.
+
+A child playbook reserves part of the caller's remaining budget before dispatch. An explicit
+child cost limit is capped at the unreserved amount. Without one, the engine divides the
+available budget by the initial number of lanes up to the concurrency limit. A completed
+child releases unused funds, including on failure. If the controller cannot report spend,
+the caller charges the full reservation. Resume reuses outstanding reservations.
+
 A runner that cannot isolate rejects the task. It does not run the task in the shared
 workspace.
 

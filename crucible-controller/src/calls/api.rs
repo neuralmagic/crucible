@@ -477,6 +477,7 @@ fn ordinal(n: u32) -> String {
 
 pub(crate) fn state_of(record: CallRecord) -> Option<CallState> {
     Some(CallState {
+        cost_usd: None,
         run_number: record.detail.get("run_number").and_then(Value::as_u64),
         links: record
             .detail
@@ -506,9 +507,30 @@ async fn found(state: &ApiState, run: &str, call: &str) -> Result<CallRecord, Re
     }
 }
 
-fn answer(record: CallRecord) -> Response {
+async fn answer(api: &ApiState, record: CallRecord) -> Response {
     match state_of(record) {
-        Some(state) => axum::Json(state).into_response(),
+        Some(mut state) => {
+            if state.status.ended()
+                && let crucible_contract::calls::TargetHandle::Playbook { run } = &state.handle
+            {
+                let ctx = ctx(api);
+                match crate::runs::task_evidence::run_session(ctx.db.blobs(), &ctx.scratch_dir, run)
+                    .await
+                {
+                    Ok(Some(session)) => {
+                        let child = crate::runs::ingest::parse_session(&session);
+                        if child.outcome.is_some() {
+                            state.cost_usd = child.total_cost();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%run, %error, "child spend unavailable, retaining reservation")
+                    }
+                }
+            }
+            axum::Json(state).into_response()
+        }
         None => refuse(StatusCode::CONFLICT, "the call is still being dispatched"),
     }
 }
@@ -522,7 +544,7 @@ async fn poll(
         return not_this_run();
     }
     match found(&state, &run, &call).await {
-        Ok(record) => answer(record),
+        Ok(record) => answer(&state, record).await,
         Err(response) => response,
     }
 }
@@ -542,7 +564,7 @@ async fn cancel(
     let ctx = ctx(&state);
     let backends = backends(&state);
     match cancel_one(&backends, &ctx, record, "cancelled by its calling run").await {
-        Ok(record) => answer(record),
+        Ok(record) => answer(&state, record).await,
         Err(e) => ApiError::from(e).into_response(),
     }
 }
@@ -1125,7 +1147,7 @@ mod tests {
                 "\n",
                 r#"{"v":1,"kind":"task_started","task":"hello","attempt":1,"estimate_usd":0.0}"#,
                 "\n",
-                r#"{"v":1,"kind":"task_result","task":"hello","status":"pass","output":{"greeting":"hi"}}"#,
+                r#"{"v":1,"kind":"task_result","task":"hello","status":"pass","cost_usd":0.25,"output":{"greeting":"hi"}}"#,
                 "\n",
                 r#"{"v":1,"kind":"shutdown","outcome":"finished","reason":""}"#,
                 "\n",
@@ -1143,6 +1165,7 @@ mod tests {
         let (_, passed) = crate::testing::call(&app, get(&poll, &token)).await;
         let passed: CallState = serde_json::from_value(passed).expect("state");
         assert_eq!(passed.status, CallStatus::Passed, "{}", passed.note);
+        assert_eq!(passed.cost_usd, Some(0.25));
         assert_eq!(passed.result, json!({"greeting": "hi"}));
         assert_eq!(
             passed.progress.nodes[0].status,

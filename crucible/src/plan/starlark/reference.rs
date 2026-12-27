@@ -642,8 +642,8 @@ pub fn functions() -> Vec<Function> {
                 Kwarg::new(
                     "budget",
                     "budget(cost = usd, wall_clock = duration)",
-                    "The target run's own ceilings, in place of the controller's launch \
-                     defaults. The caller's ceilings keep running while it waits.",
+                    "Optional child ceilings. The caller reserves cost from its remaining \
+                     budget and caps the child deadline at its own.",
                 ),
                 Kwarg::new(
                     "depends_on",

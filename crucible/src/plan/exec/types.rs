@@ -154,6 +154,7 @@ pub struct Prior {
     /// What the attempts that started and never settled are charged, since their process died
     /// before it could say what they spent.
     pub reserved_usd: f64,
+    pub child_holds: BTreeMap<TaskName, f64>,
     pub calls: BTreeMap<crate::plan::call_run::CallKey, crucible_contract::calls::CallId>,
     pub frames: BTreeMap<TaskName, String>,
     pub worktrees: BTreeSet<TaskName>,

@@ -347,3 +347,60 @@ fn unavailable_exports_run_both_their_own_and_enclosing_catch_handlers() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn an_isolated_dependent_releases_a_slow_sibling_before_the_join() {
+    let dir = pack("refill", |dir| {
+        let signal = dir.join("release");
+        let wait = format!(
+            "for i in $(seq 1 200); do if test -e '{}' ; then echo '{{}}'; exit 0; fi; sleep 0.025; done; exit 1",
+            signal.display()
+        );
+        let release = format!(
+            "test -s inputs/fast/value && touch '{}' && echo '{{}}'",
+            signal.display()
+        );
+        json!([
+            with(
+                command("fast", "echo ok > value && echo '{}'"),
+                json!({"isolation":"worktree","emits_files":["value"]})
+            ),
+            with(command("held", &wait), json!({"isolation":"worktree"})),
+            with(
+                command("release", &release),
+                json!({"isolation":"worktree","depends_on":["fast"]})
+            ),
+            with(
+                command("join", "echo '{}'"),
+                json!({"depends_on":["held","release"]})
+            )
+        ])
+    });
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    assert_eq!(rows(&dir).last().unwrap(), "join");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_isolated_mapped_pipeline_advances_the_first_finished_item() {
+    let dir = pack("pipeline", |dir| {
+        let signal = dir.join("advance");
+        let wait = format!(
+            r#"import time, pathlib; p = pathlib.Path("{}"); assert i["item"] == "fast" or any(p.exists() or time.sleep(0.025) for _ in range(200)); print("{{}}")"#,
+            signal.display()
+        );
+        let advance = format!(
+            r#"import pathlib; pathlib.Path("{}").touch(); print("{{}}")"#,
+            signal.display()
+        );
+        json!([{
+            "kind": "block", "name": "jobs", "over": ["fast","slow"], "isolation": "worktree",
+            "task": [python("first", &wait), with(python("second", &advance), json!({"depends_on":["first"]}))]
+        }])
+    });
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    assert_eq!(row(&dir, "jobs[slow]/second")["status"], "pass");
+    let _ = std::fs::remove_dir_all(dir);
+}
