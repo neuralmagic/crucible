@@ -3049,6 +3049,12 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
                 "evaluate",
                 "c = evaluate(name = \"c\", run = \"true\", execution = {\"kind\": \"container\", \"image\": \"alpine:3.21\"}{extra})\nworkflow(type = \"playbook\", tasks = [c])\n",
             ),
+            (
+                "command",
+                r#"a = task.Command(name = "a", run = "true")
+c = task.Command(name = "c", run = "true", isolated = True, observe = [a]{extra})
+workflow.Playbook(tasks = [a, c])"#,
+            ),
         ];
         // `over` excludes `session` and `revise`, so a constructor taking both needs two
         // templates.
@@ -3068,7 +3074,7 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
         for (function, template) in cases {
             std::fs::write(
                 pack.join("crucible.toml"),
-                if template.contains("inputs = ") {
+                if template.contains("inputs = ") || template.contains("observe = ") {
                     "edition = 3\n"
                 } else {
                     "edition = 1\n"

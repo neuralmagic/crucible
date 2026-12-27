@@ -263,7 +263,7 @@ pub struct Task {
     pub depends_on: Vec<TaskName>,
     #[serde(
         default,
-        skip_serializing_if = "crate::plan::ir::inputs::InputDelivery::is_legacy"
+        skip_serializing_if = "crate::plan::ir::inputs::InputDelivery::is_default"
     )]
     pub inputs: crate::plan::ir::inputs::InputDelivery,
     #[serde(skip)]

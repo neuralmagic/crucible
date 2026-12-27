@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use crate::plan::ir::types::TaskName;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crucible_contract::emits::FieldType;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,10 @@ pub enum InputError {
     },
     #[error("named inputs require an agent, command, or evaluate task; got {kind}")]
     Kind { kind: &'static str },
+    #[error(
+        "observe requires an isolated top-level command and a nonempty list of other main tasks outside depends_on"
+    )]
+    Observation,
     #[error("named inputs require plan IR v2; version {version} cannot carry them")]
     Version { version: u32 },
 }
@@ -62,6 +67,7 @@ pub enum InputDelivery {
     #[default]
     Legacy,
     Named(NamedInputs),
+    Observed(BTreeSet<TaskName>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,12 +85,16 @@ impl InputDelivery {
     }
 
     pub fn is_legacy(&self) -> bool {
+        !matches!(self, Self::Named(_))
+    }
+
+    pub fn is_default(&self) -> bool {
         matches!(self, Self::Legacy)
     }
 
     pub fn bindings(&self) -> impl Iterator<Item = (&InputName, &OutputRef)> {
         match self {
-            Self::Legacy => None,
+            Self::Legacy | Self::Observed(_) => None,
             Self::Named(named) => Some(&named.bindings),
         }
         .into_iter()
@@ -96,6 +106,7 @@ impl Serialize for InputDelivery {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Legacy => serializer.serialize_none(),
+            Self::Observed(tasks) => BTreeMap::from([("$observe", tasks)]).serialize(serializer),
             Self::Named(named) => named.bindings.serialize(serializer),
         }
     }
@@ -103,7 +114,22 @@ impl Serialize for InputDelivery {
 
 impl<'de> Deserialize<'de> for InputDelivery {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        BTreeMap::deserialize(deserializer).map(Self::named)
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Snapshot {
+            #[serde(rename = "$observe")]
+            tasks: BTreeSet<TaskName>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Observed(Snapshot),
+            Named(BTreeMap<InputName, OutputRef>),
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Observed(s) => Self::Observed(s.tasks),
+            Wire::Named(bindings) => Self::named(bindings),
+        })
     }
 }
 

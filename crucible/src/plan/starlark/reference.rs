@@ -289,6 +289,11 @@ pub fn functions() -> Vec<Function> {
                 vec![
                     name_kwarg(),
                     Kwarg::new(
+                        "observe",
+                        "list[task | string]",
+                        "Edition 3 isolated top-level commands may read passing peer outputs available at dispatch under their task names. No waiting or file staging. Mutually exclusive with inputs. Observers run again on rerun.",
+                    ),
+                    Kwarg::new(
                         "run",
                         "str | dict",
                         "A shell string run through `sh -c`, or `{\"executable\": \"tool\", \"args\": [...]}` executed without shell expansion.",

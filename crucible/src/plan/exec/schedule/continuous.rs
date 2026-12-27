@@ -8,13 +8,16 @@ use crate::diagram::IllegalTransition;
 use crate::plan::admission::Admission;
 use crate::plan::attempt::{Attempt, BatchItem, TransportFailure};
 use crate::plan::exec::dispatch::{enforce_emits, settle_attempt, transport_result};
-use crate::plan::exec::frame::{FrameId, Unit};
+use crate::plan::exec::engine_settled::decide_from_output;
+use crate::plan::exec::frame::{FrameId, Unit, settled_event};
 use crate::plan::exec::halt::Overrun;
 use crate::plan::exec::handler;
 use crate::plan::exec::run_ledger::RunLedger;
 use crate::plan::exec::schedule::Schedule;
-use crate::plan::exec::types::{Prepared, Settles, TaskResult, note_refused_completion};
-use crate::plan::ir::{Stage, Task, TaskKind};
+use crate::plan::exec::types::{
+    Prepared, Settles, TaskResult, measured_failure, note_refused_completion,
+};
+use crate::plan::ir::{Decider, Stage, Task, TaskKind, declared_questions};
 use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::TaskRunner;
 
@@ -226,6 +229,40 @@ impl<'p> Schedule<'p, '_> {
                                 .iter()
                                 .any(|d| !frame.results.contains_key(d))
                         {
+                            continue;
+                        }
+                        if let TaskKind::Route {
+                            questions,
+                            decider: Decider::Output { task: source },
+                        } = &next.task
+                            && next.over.is_none()
+                            && next.stage == Stage::Iteration
+                            && self.loop_at(f, next, ledger).is_none()
+                        {
+                            let mut ready = Vec::new();
+                            self.visit(f, next, ledger, &mut ready)?;
+                            if !ready.is_empty() {
+                                let prepared = handler::prepare(
+                                    self.plan,
+                                    cfg,
+                                    f,
+                                    next,
+                                    ledger.results(f)?,
+                                    Vec::new(),
+                                    ledger,
+                                )?;
+                                ledger
+                                    .machine(f, &next.name)?
+                                    .advance(TaskEvent::Dispatched)?;
+                                let result = match declared_questions(&next.name, questions) {
+                                    Ok(q) => decide_from_output(&prepared.inputs, &q, source),
+                                    Err(e) => measured_failure(e.to_string()),
+                                };
+                                let event = settled_event(&result);
+                                admission.count_decision();
+                                ledger.dispatches = admission.dispatches();
+                                ledger.record(f, next, result, event, Settles::Node)?;
+                            }
                             continue;
                         }
                         if !self.independent(f, next, ledger)? {

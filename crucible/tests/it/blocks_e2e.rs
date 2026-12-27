@@ -404,3 +404,34 @@ fn an_isolated_mapped_pipeline_advances_the_first_finished_item() {
     assert_eq!(row(&dir, "jobs[slow]/second")["status"], "pass");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn an_observer_reads_only_passed_peers_without_waiting_for_later_work() {
+    let dir = pack("observe", |_| json!([command("placeholder", "true")]));
+    std::fs::write(
+        dir.join("crucible.toml"),
+        r#"edition = 3
+[agent]
+backend = "command"
+agent_cmd = "true"
+goal = "observe"
+[workflow]
+type = "playbook"
+file = "workflow.star"
+"#,
+    )
+    .unwrap();
+    let source = r#"
+first = task.Command(name="first", run="echo '{\"number\":7}'", emits={"number":"integer"})
+ready = task.Command(name="ready", depends_on=[first], run="echo '{}'")
+peek = task.Command(name="peek", isolated=True, depends_on=[ready], observe=["first", "last"],
+                    run="python3 -c 'import os,json; d=json.loads(os.environ[\"CRUCIBLE_INPUTS\"]); assert \"last\" not in d; print(json.dumps(d[\"first\"]))'", emits={"number":"integer"})
+last = task.Command(name="last", depends_on=[peek], run="echo '{}'")
+workflow.Playbook(tasks=[first, ready, peek, last])
+"#;
+    std::fs::write(dir.join("workflow.star"), source).unwrap();
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    assert_eq!(row(&dir, "peek")["output"]["number"], 7);
+    let _ = std::fs::remove_dir_all(dir);
+}
