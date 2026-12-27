@@ -319,6 +319,20 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
             }
         }
     }
+    if let crate::plan::ir::inputs::InputDelivery::Observed(names) = &t.inputs
+        && (t.over.is_some()
+            || t.isolation.is_none()
+            || !matches!(t.task, TaskKind::Command { .. })
+            || names.is_empty()
+            || names.iter().any(|name| {
+                name == &t.name || t.depends_on.contains(name) || !scope.observes(name)
+            }))
+    {
+        return Err(PlanError::Input {
+            task: task(),
+            error: crate::plan::ir::inputs::InputError::Observation,
+        });
+    }
     if !t.inputs.is_legacy() {
         if !matches!(
             t.task,

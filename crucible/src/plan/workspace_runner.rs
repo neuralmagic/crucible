@@ -223,6 +223,23 @@ fn tree_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+fn staged_inputs<'a>(producers: impl IntoIterator<Item = &'a Staged>) -> Vec<StagedInput> {
+    producers
+        .into_iter()
+        .flat_map(|producer| {
+            producer
+                .task
+                .emits_files
+                .iter()
+                .map(|declared| StagedInput {
+                    name: producer.name.clone(),
+                    producer: producer.task.name.clone(),
+                    declared: declared.path.clone(),
+                })
+        })
+        .collect()
+}
+
 impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
     fn prepare(&mut self) {
         self.dispatch.prepare();
@@ -288,20 +305,7 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
     /// worktree does not exist until it is dispatched, and a batch of isolated tasks has one
     /// root each with a different ancestor set, so a single shared `inputs/` cannot serve them.
     fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
-        let files = producers
-            .iter()
-            .flat_map(|producer| {
-                producer
-                    .task
-                    .emits_files
-                    .iter()
-                    .map(|declared| StagedInput {
-                        name: producer.name.clone(),
-                        producer: producer.task.name.clone(),
-                        declared: declared.path.clone(),
-                    })
-            })
-            .collect();
+        let files = staged_inputs(producers.iter().copied());
         self.staged.insert(task.name.clone(), files);
         Ok(())
     }
@@ -325,6 +329,41 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
             CapturedFiles::new(&self.paths.state).drop(task);
         }
         outcome
+    }
+
+    fn isolated(&self) -> Option<Box<crate::plan::task_runner::Isolated<'_>>> {
+        let pending = crate::plan::worktree::capture_diff(&self.paths.workspace).ok()?;
+        let parent = tracing::Span::current();
+        let (dispatch, paths, frozen_injects, captured_bytes, param_files) = (
+            &self.dispatch,
+            &self.paths,
+            &self.frozen_injects,
+            &self.captured_bytes,
+            &self.param_files,
+        );
+        Some(Box::new(move |b, files, lane, budget_left| {
+            let _parent = parent.enter();
+            let staged = staged_inputs(files);
+            run_task(
+                &Cx {
+                    dispatch,
+                    paths,
+                    frozen_injects,
+                    captured_bytes,
+                    staged: Some(&staged),
+                    param_files,
+                },
+                b.task,
+                Job {
+                    attempt: b.attempt,
+                    inputs: &b.inputs,
+                    deadline: lane.deadline(),
+                    budget_left,
+                    lane: Some(lane),
+                },
+                Some(&pending),
+            )
+        }))
     }
 
     /// Isolated tasks that are ready together run concurrently, each in its own worktree.

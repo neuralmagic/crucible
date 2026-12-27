@@ -1147,7 +1147,16 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
     loop {
         let before = rerun.len();
         for task in plan.tasks_topo() {
-            if task.depends_on.iter().any(|dep| rerun.contains(dep)) {
+            let observes = |task: &Task| {
+                matches!(
+                    task.inputs,
+                    crate::plan::ir::inputs::InputDelivery::Observed(_)
+                )
+            };
+            if observes(task)
+                || task.block().is_some_and(|b| b.task.iter().any(observes))
+                || task.depends_on.iter().any(|dep| rerun.contains(dep))
+            {
                 rerun.insert(task.name.clone());
             }
         }

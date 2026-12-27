@@ -71,7 +71,7 @@ pub(crate) fn resolve(tasks: &mut [Task]) {
 pub fn version(tasks: &[Task]) -> u32 {
     if crate::plan::ir::block::every_task(tasks)
         .iter()
-        .any(|(_, t)| !t.inputs.is_legacy())
+        .any(|(_, t)| !t.inputs.is_default())
     {
         2
     } else {

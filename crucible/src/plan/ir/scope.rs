@@ -172,6 +172,22 @@ impl<'c, 'a> Scope<'c, 'a> {
         self.here.path(&t.name)
     }
 
+    pub(crate) fn observes(&self, name: &TaskName) -> bool {
+        match self.here.block {
+            None => self.find(name).is_some_and(|t| t.stage == Stage::Iteration),
+            Some(block) => {
+                self.here.parent == Some(0)
+                    && block.independent_loop()
+                    && &block.name != name
+                    && !self.in_list(name)
+                    && self
+                        .outer(0)
+                        .and_then(|root| root.find(name))
+                        .is_some_and(Task::independent_loop)
+            }
+        }
+    }
+
     pub fn in_block(&self) -> bool {
         self.here.block.is_some()
     }

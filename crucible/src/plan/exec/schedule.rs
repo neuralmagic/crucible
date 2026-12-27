@@ -1,5 +1,7 @@
 //! The scan that walks a run's frames depth first and dispatches what is ready.
 
+mod continuous;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -196,6 +198,10 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 revise::run(self.plan, self.cfg, f, body, runner, ledger)?;
                 continue;
             }
+            if self.continuous(&dispatch, runner, ledger)? {
+                runner.keep_worktrees(&live_worktrees(ledger, self.cfg.prior));
+                continue;
+            }
             if self.dispatch(&dispatch, runner, ledger)? {
                 self.conclude(&dispatch, ledger)?;
             }
@@ -300,7 +306,18 @@ impl<'p, 'c> Schedule<'p, 'c> {
             ledger.blocked(f, t, BlockedReason::DependencyDidNotPass, Settles::Node)?;
             return Ok(Walk::On);
         }
-        if let Some(halt) = ledger.ceiling_reached(cfg.wall_clock, f, t, spends) {
+        if let Some(halt) = ledger.ceiling_reached(cfg.wall_clock, f, t, spends)
+            && !(halt == RunHalt::Dispatch
+                && cfg.prior.is_some_and(|prior| {
+                    let path = frame.path(&t.name);
+                    prior.child_holds.contains_key(&path)
+                        || (t.over.is_some()
+                            && prior
+                                .child_holds
+                                .keys()
+                                .any(|key| key.is_instance_of(&path)))
+                }))
+        {
             ledger.halt(halt)?;
             if !(halt == RunHalt::Time && ledger.graced(f, t, spends)) {
                 ledger.blocked(f, t, halt.blocked(), Settles::Node)?;
@@ -308,7 +325,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
         }
         if t.block().is_some() {
-            if !dispatch.is_empty() {
+            if !dispatch.is_empty() && !(f == ROOT && t.independent_loop()) {
                 return Ok(Walk::Stop);
             }
             return block::open(self, f, t, ledger, dispatch);
@@ -352,7 +369,9 @@ impl<'p, 'c> Schedule<'p, 'c> {
             return Ok(Walk::On);
         }
         let worktree = ledger.frame(f)?.worktree.as_ref();
-        let isolated = ledger.frame(f)?.isolated(t) || worktree.is_some();
+        let isolated = ledger.frame(f)?.isolated(t)
+            || worktree.is_some()
+            || matches!(t.task, TaskKind::Call { .. });
         if worktree.is_some() && !dispatch.is_empty() {
             let mut shared = false;
             for (g, _) in dispatch.iter() {

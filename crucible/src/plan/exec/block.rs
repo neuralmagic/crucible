@@ -240,7 +240,7 @@ pub(crate) fn enter<'p>(
     Ok(Walk::On)
 }
 
-fn finished(
+pub(crate) fn finished(
     plan: &ValidPlan,
     ledger: &RunLedger<'_, '_>,
     id: FrameId,
@@ -360,7 +360,7 @@ fn journal(cfg: ExecCfg<'_>, event: &SessionEvent) {
     }
 }
 
-fn close<'p>(
+pub(crate) fn close<'p>(
     schedule: &dyn Walker<'p>,
     f: FrameId,
     t: &'p Task,

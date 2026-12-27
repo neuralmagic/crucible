@@ -187,6 +187,8 @@ pub struct Admission<'j> {
 #[derive(Default)]
 struct Tally {
     settled: f64,
+    pending: BTreeMap<TaskName, f64>,
+    share: f64,
     live: BTreeMap<u64, f64>,
     next: u64,
     closed: bool,
@@ -194,8 +196,11 @@ struct Tally {
 }
 
 impl Tally {
+    fn committed(&self) -> f64 {
+        self.settled + self.live.values().sum::<f64>() + self.pending.values().sum::<f64>()
+    }
     fn reached(&self, budget: f64) -> bool {
-        self.settled + self.live.values().sum::<f64>() >= budget
+        self.committed() >= budget
     }
 }
 
@@ -204,6 +209,7 @@ impl Tally {
 pub struct Lane<'a> {
     admission: &'a Admission<'a>,
     id: u64,
+    pub(crate) reservation: Option<f64>,
     task: TaskName,
     attempt: u32,
     deadline: Option<Deadline>,
@@ -281,12 +287,33 @@ impl<'j> Admission<'j> {
             width,
             tally: Mutex::new(Tally {
                 settled: spent,
+                share: budget,
                 ..Tally::default()
             }),
             journal_file: None,
             journal_buf: Mutex::default(),
             clock: None,
         }
+    }
+
+    pub(crate) fn children(
+        self,
+        count: usize,
+        prior: Option<&BTreeMap<TaskName, f64>>,
+        rows: &BTreeSet<TaskName>,
+    ) -> Self {
+        let mut tally = self.tally();
+        if let Some(prior) = prior {
+            tally.pending = prior
+                .iter()
+                .filter(|(key, _)| !rows.contains(*key))
+                .map(|(key, value)| (key.clone(), *value))
+                .collect();
+        }
+        let width = u32::try_from(count.clamp(1, self.width.get())).unwrap_or(u32::MAX);
+        tally.share = (self.budget - tally.settled).max(0.0) / f64::from(width);
+        drop(tally);
+        self
     }
 
     /// Record every admitted lane in `journal` before it runs.
@@ -319,6 +346,10 @@ impl<'j> Admission<'j> {
         }
     }
 
+    pub(crate) fn sync_dispatches(&self, count: u64) {
+        self.tally().dispatches = count;
+    }
+
     pub fn dispatches(&self) -> u64 {
         self.tally().dispatches
     }
@@ -349,13 +380,17 @@ impl<'j> Admission<'j> {
     }
 
     fn admit(&self, lane: &BatchItem<'_>) -> Result<Lane<'_>, Refusal> {
-        let task = lane.task;
+        self.admit_task(lane.task, lane.attempt)
+    }
+
+    pub(crate) fn admit_task(&self, task: &Task, attempt: u32) -> Result<Lane<'_>, Refusal> {
         let ceiling = self.ceiling(&task.name);
         if ceiling.as_ref().is_some_and(RunCeiling::reached) {
             return Err(Refusal::WallClockCeiling);
         }
         let mut tally = self.tally();
-        let counts = lane.attempt == 1;
+        let resumed = tally.pending.remove(&task.name);
+        let counts = attempt == 1 && resumed.is_none();
         if counts
             && !self.uncapped.contains(&task.name)
             && tally.dispatches >= self.dispatch_ceiling
@@ -363,8 +398,19 @@ impl<'j> Admission<'j> {
             return Err(Refusal::DispatchCeiling);
         }
         let spends = task.task.spends();
-        if spends && (tally.closed || tally.reached(self.budget)) {
+        if spends && resumed.is_none() && (tally.closed || tally.reached(self.budget)) {
             tally.closed = true;
+            return Err(Refusal::CostCeiling);
+        }
+        let reservation = resumed.or_else(|| {
+            task.task.child_budget().map(|requested| {
+                requested
+                    .cost_usd
+                    .unwrap_or(tally.share)
+                    .min(self.budget - tally.committed())
+            })
+        });
+        if reservation.is_some_and(|usd| !usd.is_finite() || usd <= 0.0) {
             return Err(Refusal::CostCeiling);
         }
         if counts {
@@ -372,7 +418,7 @@ impl<'j> Admission<'j> {
         }
         let id = tally.next;
         tally.next += 1;
-        tally.live.insert(id, 0.0);
+        tally.live.insert(id, reservation.unwrap_or_default());
         drop(tally);
         let run = self.clock.map(|clock| clock.started(&task.name));
         // Synced, so a resumed run can charge an attempt whose process died before it settled
@@ -380,19 +426,21 @@ impl<'j> Admission<'j> {
         if let Err(error) = self.append(
             &SessionEvent::TaskStarted {
                 task: task.name.0.clone(),
-                attempt: lane.attempt,
-                estimate_usd: estimate_usd(task, self.budget, self.width),
+                attempt,
+                estimate_usd: reservation
+                    .unwrap_or_else(|| estimate_usd(task, self.budget, self.width)),
                 at: Some(stamp()),
             },
             true,
         ) {
-            tracing::warn!(task = %task.name, attempt = lane.attempt, %error, "journaling an attempt start failed");
+            tracing::warn!(task = %task.name, attempt = attempt, %error, "journaling an attempt start failed");
         }
         Ok(Lane {
             admission: self,
+            reservation,
             id,
             task: task.name.clone(),
-            attempt: lane.attempt,
+            attempt,
             deadline: Deadline::for_attempt(Instant::now(), task.timeout, ceiling),
             run,
         })
@@ -400,7 +448,7 @@ impl<'j> Admission<'j> {
 
     /// Count what an admitted lane cost and retire its running figure. The lane's transcript
     /// flushes with it: a settled lane is what a resume replays.
-    fn settle(&self, lane: Lane<'_>, attempt: &Attempt) {
+    pub(crate) fn settle(&self, lane: Lane<'_>, attempt: &Attempt) {
         let mut tally = self.tally();
         tally.live.remove(&lane.id);
         tally.settled += attempt.cost_usd;
@@ -422,7 +470,7 @@ impl<'j> Admission<'j> {
     /// stretch (an agent mid-tool-call) still reaches the file within the cadence instead of
     /// waiting for the next event or the lane's settle. The channel closes when the lane ends;
     /// the flusher exits without lag.
-    fn with_journal_flusher<T>(&self, lane: impl FnOnce() -> T) -> T {
+    pub(crate) fn with_journal_flusher<T>(&self, lane: impl FnOnce() -> T) -> T {
         if self.journal_file.is_none() {
             return lane();
         }

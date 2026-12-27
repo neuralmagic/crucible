@@ -1000,6 +1000,7 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
             "emits",
             "depends_on",
             "inputs",
+            "observe",
             "needs",
             "required",
             "isolated",

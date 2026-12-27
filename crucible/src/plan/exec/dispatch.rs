@@ -55,7 +55,7 @@ impl Exempt {
 
 /// Declared-output check: a passing attempt whose JSON lacks a promised field is a
 /// measured failure at the producing task, not a mystery downstream.
-fn enforce_emits(task: &Task, outcome: AttemptOutcome) -> AttemptOutcome {
+pub(crate) fn enforce_emits(task: &Task, outcome: AttemptOutcome) -> AttemptOutcome {
     // Declared fields are owed by a passing attempt only, so a task that settled itself skipped or
     // failed is read before they are checked: checking them would turn an honest skip into a
     // spurious failure and would replace a task's own verdict with a drift complaint.
@@ -97,7 +97,7 @@ fn emits_violation(emits: &crate::plan::ir::Emits, value: &Value) -> Option<Stri
 }
 
 /// A finished attempt as the task's result, or the transport note when it should be retried.
-fn settle_attempt(
+pub(crate) fn settle_attempt(
     outcome: AttemptOutcome,
     attempts: u32,
     cost_usd: f64,
@@ -140,7 +140,7 @@ fn settle_attempt(
 
 /// A task that died on transport and will not be retried: the retries ran out, a retry could not
 /// have fixed the failure, or a ceiling refused the next attempt with retries still allowed.
-fn transport_result(
+pub(crate) fn transport_result(
     attempts: u32,
     max_attempts: u32,
     cost_usd: f64,
@@ -253,6 +253,7 @@ pub(crate) fn run_batch_with_retries<'a>(
             ledger.run_ceiling.clone(),
             cfg.width,
         )
+        .children(items.len(), cfg.prior.map(|p| &p.child_holds), &ledger.rows)
         .journaled(cfg.journal)
         .clocked(cfg.clock)
         .graced(ledger.grace, exempt.graced.clone())

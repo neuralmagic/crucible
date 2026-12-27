@@ -347,3 +347,143 @@ fn unavailable_exports_run_both_their_own_and_enclosing_catch_handlers() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn an_isolated_dependent_releases_a_slow_sibling_before_the_join() {
+    let dir = pack("refill", |dir| {
+        let signal = dir.join("release");
+        let wait = format!(
+            "for i in $(seq 1 200); do if test -e '{}' ; then echo '{{}}'; exit 0; fi; sleep 0.025; done; exit 1",
+            signal.display()
+        );
+        let release = format!(
+            "test -s inputs/fast/value && touch '{}' && echo '{{}}'",
+            signal.display()
+        );
+        json!([
+            with(
+                command("fast", "echo ok > value && echo '{}'"),
+                json!({"isolation":"worktree","emits_files":["value"]})
+            ),
+            with(command("held", &wait), json!({"isolation":"worktree"})),
+            with(
+                command("release", &release),
+                json!({"isolation":"worktree","depends_on":["fast"]})
+            ),
+            with(
+                command("join", "echo '{}'"),
+                json!({"depends_on":["held","release"]})
+            )
+        ])
+    });
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    assert_eq!(rows(&dir).last().unwrap(), "join");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_isolated_mapped_pipeline_advances_the_first_finished_item() {
+    let dir = pack("pipeline", |dir| {
+        let signal = dir.join("advance");
+        let wait = format!(
+            r#"import time, pathlib; p = pathlib.Path("{}"); assert i["item"] == "fast" or any(p.exists() or time.sleep(0.025) for _ in range(200)); print("{{}}")"#,
+            signal.display()
+        );
+        let advance = format!(
+            r#"import pathlib; pathlib.Path("{}").touch(); print("{{}}")"#,
+            signal.display()
+        );
+        json!([{
+            "kind": "block", "name": "jobs", "over": ["fast","slow"], "isolation": "worktree",
+            "task": [python("first", &wait), with(python("second", &advance), json!({"depends_on":["first"]}))]
+        }])
+    });
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    assert_eq!(row(&dir, "jobs[slow]/second")["status"], "pass");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn observer_pack(tag: &str) -> PathBuf {
+    let dir = pack(tag, |_| json!([command("placeholder", "true")]));
+    std::fs::write(
+        dir.join("crucible.toml"),
+        r#"edition = 3
+[agent]
+backend = "command"
+agent_cmd = "true"
+goal = "observe"
+[workflow]
+type = "playbook"
+file = "workflow.star"
+"#,
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn an_observer_reads_only_passed_peers_without_waiting_for_later_work() {
+    let dir = observer_pack("observe");
+    let source = r#"
+first = task.Command(name="first", run="echo '{\"number\":7}'", emits={"number":"integer"})
+ready = task.Command(name="ready", depends_on=[first], run="echo '{}'")
+peek = task.Command(name="peek", isolated=True, depends_on=[ready], observe=["first", "last"],
+                    run="python3 -c 'import os,json; d=json.loads(os.environ[\"CRUCIBLE_INPUTS\"]); assert \"last\" not in d; print(json.dumps(d[\"first\"]))'", emits={"number":"integer"})
+last = task.Command(name="last", depends_on=[peek], run="echo '{}'")
+workflow.Playbook(tasks=[first, ready, peek, last])
+"#;
+    std::fs::write(dir.join("workflow.star"), source).unwrap();
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    assert_eq!(row(&dir, "peek")["output"]["number"], 7);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn isolated_loops_advance_and_observe_each_other_before_either_finishes() {
+    let dir = observer_pack("overlap");
+    let source = r#"
+def worker(name, peer):
+    tick = task.Command(name="tick", isolated=True, observe=[peer],
+                        run="python3 tick.py " + name, emits={"more":"boolean","number":"integer"})
+    return task.Block(name=name, tasks=[tick], result=tick, isolated=True,
+                      loop=task.Loop(again=tick.more, rounds=2))
+workflow.Playbook(tasks=[worker("first","second"),worker("second","first")])
+"#;
+    let script = r#"import json,os,sys,time
+from pathlib import Path
+i = json.loads(os.environ["CRUCIBLE_INPUTS"])
+root = Path("ROOT")
+def wait(name):
+    assert any((root / name).exists() or time.sleep(0.02) for _ in range(250))
+if sys.argv[1] == "first":
+    if i["round"] == 2:
+        (root / "advanced").touch()
+        wait("seen")
+elif i["round"] == 1:
+    wait("advanced")
+else:
+    assert i["first"]["number"] == 1
+    (root / "seen").touch()
+print(json.dumps({"number":i["round"],"more":i["round"]==1}))
+"#;
+    let manifest = dir.join("crucible.toml");
+    let config = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{config}\n[workspace]\ninject = ['tick.py']\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tick.py"),
+        script.replace("ROOT", &dir.to_string_lossy()),
+    )
+    .unwrap();
+    std::fs::write(dir.join("workflow.star"), source).unwrap();
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    assert_eq!(shutdown(&dir)["dispatches"], 8);
+    let _ = std::fs::remove_dir_all(dir);
+}

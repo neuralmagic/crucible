@@ -101,10 +101,12 @@ impl TaskName {
     }
 
     /// The node and bracketed key this name is an instance or round of; `None` for a declared
-    /// name. A declared name may not contain a bracket, so the split is exact.
+    /// name. Only the final key belongs to the task. Earlier keys select enclosing blocks.
     pub fn instance_of(&self) -> Option<(&str, &str)> {
-        let (node, rest) = self.0.split_once('[')?;
-        Some((node, rest.strip_suffix(']')?))
+        let raw = self.0.strip_suffix(']')?;
+        let start = raw.rfind("]/").map_or(0, |end| end + 2);
+        let bracket = start + raw[start..].find('[')?;
+        Some((&raw[..bracket], &raw[bracket + 1..]))
     }
 
     pub fn is_instance_of(&self, node: &TaskName) -> bool {

@@ -15,4 +15,6 @@ A loop may declare a round limit, a duration limit, or both. Run cost, time, and
 
 A block's catch section diagnoses failure and its ensure section performs cleanup. These sections remain visible in the compiled graph. A catch section that was unnecessary is distinct from pending work in a run view. A block publishes its result task or explicitly named typed exports under [[RFC-0001:C-WORKFLOW]]; its private body tasks do not become dependencies in the enclosing graph.
 
-The compiled template graph is renderable before execution and identical for the same pack and parameters. Runtime item counts, round counts, and outcomes can vary. Independent asks under [[RFC-0002:C-ASKS]] remain appropriate when discovered work needs a separate budget, isolation, and verdict."""
+The compiled template graph is renderable before execution and identical for the same pack and parameters. Runtime item counts, round counts, and outcomes can vary. Independent asks under [[RFC-0002:C-ASKS]] remain appropriate when discovered work needs a separate budget, isolation, and verdict.
+
+An isolated top-level command may name main tasks to observe. At dispatch it receives the JSON outputs of named tasks that have passed by then. An isolated command in a top-level isolated loop may observe the latest completed round of a sibling isolated loop. Neither loop may have handlers. Observation adds no wait, file access or completion requirement. A rerun executes observers afresh because a different completion order can change their inputs."""

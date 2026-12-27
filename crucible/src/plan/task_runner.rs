@@ -15,6 +15,9 @@ pub struct Staged {
     pub task: Task,
 }
 
+/// Independent attempts run against one immutable snapshot. Each receives its own staged files.
+pub type Isolated<'a> = dyn Fn(&BatchItem<'_>, &[Staged], &Lane<'_>, f64) -> Attempt + Sync + 'a;
+
 /// Runs one attempt of an `Agent` or `Command` task. The engine implements this against the
 /// harness and broker; tests program it directly. `TopK` never reaches the runner: reducers
 /// are engine-owned.
@@ -57,6 +60,11 @@ pub trait TaskRunner {
     /// What the run may still spend, called before each dispatch. A runner that takes repair
     /// turns starts none once an attempt's own spend reaches it; the default takes none.
     fn budget_left(&mut self, _usd: f64) {}
+
+    /// Return an executor for independent work with no shared checkout or settlement hook.
+    fn isolated(&self) -> Option<Box<Isolated<'_>>> {
+        None
+    }
 
     /// Run several isolation-marked tasks, possibly concurrently, each as a lane `admission`
     /// admits as it starts; a refused lane never runs. The executor only batches tasks that are

@@ -539,9 +539,11 @@ pub(crate) fn dispatch_node(
     let Some(keys) = fan_out_keys(f, node, ledger, |keys, frame| {
         keys.iter()
             .filter(|key| {
-                !frame
-                    .results
-                    .contains_key(&TaskName::instance(&node.name, key))
+                let name = TaskName::instance(&node.name, key);
+                !frame.results.contains_key(&name)
+                    && !cfg
+                        .prior
+                        .is_some_and(|prior| prior.child_holds.contains_key(&frame.path(&name)))
             })
             .count()
     })?

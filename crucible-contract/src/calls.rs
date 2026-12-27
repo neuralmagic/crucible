@@ -1027,6 +1027,9 @@ impl CallStatus {
 /// A call as the controller holds it, answered by every poll.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallState {
+    /// Total spend reported by a terminal child playbook, including its own children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     pub call: CallId,
     pub status: CallStatus,
     #[serde(default)]
@@ -1444,6 +1447,7 @@ mod tests {
         assert_eq!(round_trip(&response), response);
 
         let state = CallState {
+            cost_usd: None,
             run_number: Some(12),
             links: vec![NamedLink {
                 label: "Commit".into(),
@@ -1465,7 +1469,19 @@ mod tests {
         };
         assert!(state.status.ended());
         assert!(!CallStatus::Running.ended());
-        assert_eq!(round_trip(&state), state);
+        let legacy = serde_json::to_value(&state).unwrap();
+        assert!(legacy.get("cost_usd").is_none());
+        assert_eq!(serde_json::from_value::<CallState>(legacy).unwrap(), state);
+        for cost in [0.0, 0.25] {
+            let metered = CallState {
+                handle: TargetHandle::Playbook {
+                    run: "child-1".into(),
+                },
+                cost_usd: Some(cost),
+                ..state.clone()
+            };
+            assert_eq!(round_trip(&metered), metered);
+        }
         let view = CallView {
             task: "ship".into(),
             instance: None,

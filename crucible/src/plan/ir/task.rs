@@ -175,6 +175,17 @@ pub enum TaskKind {
 }
 
 impl TaskKind {
+    pub fn child_budget(&self) -> Option<crucible_contract::calls::CallBudget> {
+        match self {
+            Self::Call {
+                target: crucible_contract::calls::CallKind::Playbook,
+                budget,
+                ..
+            } => Some(budget.unwrap_or_default()),
+            _ => None,
+        }
+    }
+
     /// Stable wire label for the kind (`SessionEvent::TaskResult.task_kind`, UI classes).
     pub fn label(&self) -> &'static str {
         match self {
@@ -204,11 +215,11 @@ impl TaskKind {
                 ..
             } => true,
             TaskKind::Block(block) => block.spends(),
+            TaskKind::Call { .. } => self.child_budget().is_some(),
             TaskKind::Command { .. }
             | TaskKind::Evaluate { .. }
             | TaskKind::Report { .. }
             | TaskKind::TopK { .. }
-            | TaskKind::Call { .. }
             | TaskKind::Route {
                 decider: Decider::Output { .. } | Decider::Human { .. },
                 ..
@@ -216,7 +227,7 @@ impl TaskKind {
         }
     }
 
-    /// What this task asks a model for, if it asks one. Agrees with [`TaskKind::spends`].
+    /// What this task asks a model for, if it asks one.
     /// A block asks nothing itself and spends through the tasks it holds.
     pub fn model_ask(&self) -> Option<ModelAsk> {
         match self {
@@ -252,7 +263,7 @@ pub struct Task {
     pub depends_on: Vec<TaskName>,
     #[serde(
         default,
-        skip_serializing_if = "crate::plan::ir::inputs::InputDelivery::is_legacy"
+        skip_serializing_if = "crate::plan::ir::inputs::InputDelivery::is_default"
     )]
     pub inputs: crate::plan::ir::inputs::InputDelivery,
     #[serde(skip)]
@@ -341,6 +352,13 @@ impl Task {
     pub fn in_prepared_worktree(&self) -> bool {
         self.isolation == Some(crate::plan::ir::types::Isolation::Worktree)
             || self.block_worktree.is_some()
+    }
+
+    pub(crate) fn independent_loop(&self) -> bool {
+        matches!(self.isolation, Some(Isolation::Worktree))
+            && self.block().is_some_and(|block| {
+                block.looping.is_some() && block.catch.is_empty() && block.ensure.is_empty()
+            })
     }
 
     pub fn block(&self) -> Option<&Block> {

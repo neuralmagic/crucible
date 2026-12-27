@@ -184,6 +184,7 @@ Takes one positional argument, `name`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
+| `observe` | `list[task \| string]` | Edition 3 isolated commands may read passing peer outputs available at dispatch under their task names. In a top-level isolated loop only sibling isolated loops are visible, through their latest completed round. No waiting or file staging. Mutually exclusive with inputs. Observers run again on rerun. |
 | `run` | `str \| dict` | A shell string run through `sh -c`, or `{"executable": "tool", "args": [...]}` executed without shell expansion. |
 | `execution` | `dict` | Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument. |
 | `image` | `str` | Container image required to execute this command. Runners without container support refuse it. |
@@ -390,7 +391,7 @@ Takes one positional argument, `name`.
 | `params` | `dict[str, value]` | The target's parameters, each bound to a literal, `param(name)`, `producer.field`, `producer.files["path"]`, or in a mapped call `item()`. A producer is made a dependency. Every binding is checked against the lock's interface: an unknown name, an unbound required parameter, a field of another type, or a file to a non-file parameter is refused. |
 | `over` | `each(...) \| list[str] \| repeat(N) \| producer.field` | Dispatch one target run per item, at most 64. |
 | `max_fanout` | `int` | Deprecated. Write `over = each(producer.field, max = N)`. |
-| `budget` | `budget(cost = usd, wall_clock = duration)` | The target run's own ceilings, in place of the controller's launch defaults. The caller's ceilings keep running while it waits. |
+| `budget` | `budget(cost = usd, wall_clock = duration)` | Optional child ceilings. The caller reserves cost from its remaining budget and caps the child deadline at its own. |
 | `depends_on` | `list[task]` | Dependencies besides the producers its params read. |
 | `required` | `bool` | False makes the call advisory. |
 | `join` | `"all" \| "passed" \| "settled"` | As on any task. |

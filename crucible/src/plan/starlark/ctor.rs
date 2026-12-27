@@ -220,7 +220,7 @@ pub(crate) fn constructor(
         });
     }
 
-    if named.contains_key("inputs")
+    if (named.contains_key("inputs") || named.contains_key("observe"))
         && state.context_mut().edition_at(at)? != crate::manifest::edition::Edition::Three
     {
         return Err(CompileError::NamedInputsEdition);
@@ -650,6 +650,10 @@ fn dsl_task(
     note_explicit_knobs(named, state, &name);
     let reads = take_param_reads(named, state, &name)?;
     let inputs = match named.remove("inputs") {
+        None if named.contains_key("observe") => {
+            let names = task_names("observe", take_value(named, "observe")?)?;
+            crate::plan::ir::inputs::InputDelivery::Observed(names.into_iter().collect())
+        }
         None => crate::plan::ir::inputs::InputDelivery::Legacy,
         Some(Value::Map(entries)) => {
             let mut bindings = BTreeMap::new();

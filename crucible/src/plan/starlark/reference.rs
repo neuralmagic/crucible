@@ -289,6 +289,11 @@ pub fn functions() -> Vec<Function> {
                 vec![
                     name_kwarg(),
                     Kwarg::new(
+                        "observe",
+                        "list[task | string]",
+                        "Edition 3 isolated commands may read passing peer outputs available at dispatch under their task names. In a top-level isolated loop only sibling isolated loops are visible, through their latest completed round. No waiting or file staging. Mutually exclusive with inputs. Observers run again on rerun.",
+                    ),
+                    Kwarg::new(
                         "run",
                         "str | dict",
                         "A shell string run through `sh -c`, or `{\"executable\": \"tool\", \"args\": [...]}` executed without shell expansion.",
@@ -642,8 +647,8 @@ pub fn functions() -> Vec<Function> {
                 Kwarg::new(
                     "budget",
                     "budget(cost = usd, wall_clock = duration)",
-                    "The target run's own ceilings, in place of the controller's launch \
-                     defaults. The caller's ceilings keep running while it waits.",
+                    "Optional child ceilings. The caller reserves cost from its remaining \
+                     budget and caps the child deadline at its own.",
                 ),
                 Kwarg::new(
                     "depends_on",

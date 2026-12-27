@@ -459,7 +459,7 @@ impl Plan {
         if wire_version == 1
             && every_task(&self.tasks)
                 .iter()
-                .any(|(_, t)| !t.inputs.is_legacy())
+                .any(|(_, t)| !t.inputs.is_default())
         {
             return Err(one(
                 String::new(),
