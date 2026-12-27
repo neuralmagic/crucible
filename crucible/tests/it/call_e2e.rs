@@ -511,6 +511,33 @@ fn a_dispatch_whose_answer_is_lost_is_resent_under_the_same_identity() {
     );
 }
 
+fn interrupt_and_resume(dir: &Path, controller: &Controller) {
+    controller.hold.store(true, Ordering::SeqCst);
+    let mut first = command(dir, Some(controller), false).spawn().unwrap();
+    let started = std::time::Instant::now();
+    while controller.seen.lock().unwrap().polls.is_empty() {
+        assert!(
+            first.try_wait().unwrap().is_none(),
+            "run ended before dispatch"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "the call was never polled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    first.kill().unwrap();
+    let _ = first.wait();
+    assert!(
+        events(dir).iter().any(|e| e["kind"] == "call_dispatched"),
+        "the dispatch is recorded before the call waits"
+    );
+
+    controller.hold.store(false, Ordering::SeqCst);
+    let out = command(dir, Some(controller), true).output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+}
+
 #[test]
 fn a_resumed_run_attaches_to_the_call_it_dispatched() {
     let workflow = r#"
@@ -527,26 +554,7 @@ workflow(type = "playbook", tasks = [plan, ship])
 "#;
     let dir = pack("resume", workflow);
     let controller = Controller::start();
-    controller.hold.store(true, Ordering::SeqCst);
-    let mut first = command(&dir, Some(&controller), false).spawn().unwrap();
-    let started = std::time::Instant::now();
-    while controller.seen.lock().unwrap().polls.is_empty() {
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(60),
-            "the call was never polled"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    first.kill().unwrap();
-    let _ = first.wait();
-    assert!(
-        events(&dir).iter().any(|e| e["kind"] == "call_dispatched"),
-        "the dispatch is recorded before the call waits"
-    );
-
-    controller.hold.store(false, Ordering::SeqCst);
-    let out = command(&dir, Some(&controller), true).output().unwrap();
-    assert!(out.status.success(), "{}", describe(&out));
+    interrupt_and_resume(&dir, &controller);
     assert_eq!(results(&dir)["ship"]["status"], "pass");
     let seen = controller.seen.lock().unwrap();
     assert_eq!(
@@ -555,6 +563,39 @@ workflow(type = "playbook", tasks = [plan, ship])
         "a resumed run attaches to the recorded call and dispatches nothing"
     );
     assert!(seen.cancelled.is_empty(), "an interruption cancels nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_mapped_call_resumes_in_its_round_and_dispatches_again_in_the_next() {
+    let workflow = r#"
+load("@crucible//calls", "playbook")
+release = playbook("release")
+ship = call(name = "ship", target = release,
+            params = {"version": item()}, over = ["org/repo"])
+check = command(name = "check", depends_on = [ship],
+                run = "echo '{\"again\":true}'", emits = {"again": "boolean"})
+search = block(name = "search", tasks = [ship, check], result = check,
+               loop = loop(again = check.again, rounds = 2))
+workflow(type = "playbook", tasks = [search])
+"#;
+    let dir = pack("resume-mapped-round", workflow);
+    let controller = Controller::start();
+    interrupt_and_resume(&dir, &controller);
+    let seen = controller.seen.lock().unwrap();
+    let keys: Vec<_> = seen
+        .dispatched
+        .iter()
+        .map(|r| (r.task.as_str(), r.instance.as_deref(), r.attempt))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("search[round-1]/ship", Some("org/repo"), 1),
+            ("search[round-2]/ship", Some("org/repo"), 1),
+        ]
+    );
+    assert_eq!(seen.calls.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
