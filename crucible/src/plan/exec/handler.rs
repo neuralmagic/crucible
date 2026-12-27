@@ -261,6 +261,22 @@ pub(crate) fn prepare<'p>(
     producers.extend(extra);
     producers.extend(frame.prev_files.clone());
     let mut inputs = inputs_for(&visible, t, results, &producers);
+    if let crate::plan::ir::inputs::InputDelivery::Observed(names) = &t.inputs {
+        let root = ledger.results(crate::plan::exec::frame::ROOT)?;
+        for name in names {
+            let row = root.get(name).or_else(|| {
+                plan.get(name)?.block()?.looping.as_ref()?;
+                let n = crate::plan::exec::inputs::last_round(root, name)?;
+                root.get(&TaskName::round(name, n))
+            });
+            if let Some(row) = row
+                && row.status == crucible_contract::session::TaskStatus::Pass
+                && let Some(value) = &row.output
+            {
+                inputs.insert(name.clone(), value.clone());
+            }
+        }
+    }
     cfg.add_run_inputs(t, &mut inputs);
     frame.add_inputs(&mut inputs);
     if let Some(outcome) = outcome(ledger, f, t, &reported, &producers)? {

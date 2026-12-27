@@ -55,7 +55,7 @@ pub enum InputError {
     #[error("named inputs require an agent, command, or evaluate task; got {kind}")]
     Kind { kind: &'static str },
     #[error(
-        "observe requires an isolated top-level command and a nonempty list of other main tasks outside depends_on"
+        "observe requires an isolated command naming independent main tasks or sibling isolated loops outside depends_on"
     )]
     Observation,
     #[error("named inputs require plan IR v2; version {version} cannot carry them")]

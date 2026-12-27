@@ -176,16 +176,6 @@ pub(crate) fn inputs_for(
 ) -> BTreeMap<TaskName, Value> {
     let plan = visible.plan();
     let mut inputs = dependency_inputs(visible, t, results, staged);
-    if let crate::plan::ir::inputs::InputDelivery::Observed(names) = &t.inputs {
-        for name in names {
-            if let Some(row) = results.get(name)
-                && row.status == TaskStatus::Pass
-                && let Some(output) = &row.output
-            {
-                inputs.insert(name.clone(), output.clone());
-            }
-        }
-    }
     if matches!(
         t.task,
         TaskKind::Command { .. } | TaskKind::Evaluate { .. } | TaskKind::Call { .. }

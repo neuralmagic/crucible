@@ -17,4 +17,4 @@ A block's catch section diagnoses failure and its ensure section performs cleanu
 
 The compiled template graph is renderable before execution and identical for the same pack and parameters. Runtime item counts, round counts, and outcomes can vary. Independent asks under [[RFC-0002:C-ASKS]] remain appropriate when discovered work needs a separate budget, isolation, and verdict.
 
-An isolated top-level command may name main tasks to observe. At dispatch it receives the JSON outputs of named tasks that have passed by then. Observation adds no wait, file access or completion requirement. A rerun executes observers afresh because a different completion order can change their inputs."""
+An isolated top-level command may name main tasks to observe. At dispatch it receives the JSON outputs of named tasks that have passed by then. An isolated command in a top-level isolated loop may observe the latest completed round of a sibling isolated loop. Neither loop may have handlers. Observation adds no wait, file access or completion requirement. A rerun executes observers afresh because a different completion order can change their inputs."""

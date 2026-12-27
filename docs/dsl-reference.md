@@ -184,7 +184,7 @@ Takes one positional argument, `name`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
-| `observe` | `list[task \| string]` | Edition 3 isolated top-level commands may read passing peer outputs available at dispatch under their task names. No waiting or file staging. Mutually exclusive with inputs. Observers run again on rerun. |
+| `observe` | `list[task \| string]` | Edition 3 isolated commands may read passing peer outputs available at dispatch under their task names. In a top-level isolated loop only sibling isolated loops are visible, through their latest completed round. No waiting or file staging. Mutually exclusive with inputs. Observers run again on rerun. |
 | `run` | `str \| dict` | A shell string run through `sh -c`, or `{"executable": "tool", "args": [...]}` executed without shell expansion. |
 | `execution` | `dict` | Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument. |
 | `image` | `str` | Container image required to execute this command. Runners without container support refuse it. |

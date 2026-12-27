@@ -7,9 +7,10 @@ use std::sync::mpsc;
 use crate::diagram::IllegalTransition;
 use crate::plan::admission::Admission;
 use crate::plan::attempt::{Attempt, BatchItem, TransportFailure};
+use crate::plan::exec::block;
 use crate::plan::exec::dispatch::{enforce_emits, settle_attempt, transport_result};
 use crate::plan::exec::engine_settled::decide_from_output;
-use crate::plan::exec::frame::{FrameId, Unit, settled_event};
+use crate::plan::exec::frame::{FrameId, ROOT, Unit, settled_event};
 use crate::plan::exec::halt::Overrun;
 use crate::plan::exec::handler;
 use crate::plan::exec::run_ledger::RunLedger;
@@ -220,6 +221,19 @@ impl<'p> Schedule<'p, '_> {
                     if running == 0 || cfg.stop_requested() || ledger.concluded(f) {
                         continue;
                     }
+                    let frame = ledger.frame(f)?;
+                    let f = if frame.parent == Some(ROOT)
+                        && let Some(owner) = frame.block()
+                        && owner.independent_loop()
+                        && block::finished(self.plan, ledger, f)?
+                    {
+                        let next = block::close(self, ROOT, owner, f, ledger)?;
+                        admission.sync_dispatches(ledger.dispatches);
+                        let Some(next) = next else { continue };
+                        next
+                    } else {
+                        f
+                    };
                     for &next in self.lists.get(&ledger.frame(f)?.list).into_iter().flatten() {
                         let frame = ledger.frame(f)?;
                         if frame.results.contains_key(&next.name)
@@ -259,8 +273,8 @@ impl<'p> Schedule<'p, '_> {
                                     Err(e) => measured_failure(e.to_string()),
                                 };
                                 let event = settled_event(&result);
-                                admission.count_decision();
-                                ledger.dispatches = admission.dispatches();
+                                ledger.count_dispatch();
+                                admission.sync_dispatches(ledger.dispatches);
                                 ledger.record(f, next, result, event, Settles::Node)?;
                             }
                             continue;

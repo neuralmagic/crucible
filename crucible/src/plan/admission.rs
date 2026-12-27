@@ -347,8 +347,8 @@ impl<'j> Admission<'j> {
         }
     }
 
-    pub(crate) fn count_decision(&self) {
-        self.tally().dispatches += 1;
+    pub(crate) fn sync_dispatches(&self, count: u64) {
+        self.tally().dispatches = count;
     }
 
     pub fn dispatches(&self) -> u64 {

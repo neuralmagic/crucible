@@ -325,7 +325,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
         }
         if t.block().is_some() {
-            if !dispatch.is_empty() {
+            if !dispatch.is_empty() && !(f == ROOT && t.independent_loop()) {
                 return Ok(Walk::Stop);
             }
             return block::open(self, f, t, ledger, dispatch);

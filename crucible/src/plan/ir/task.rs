@@ -354,6 +354,13 @@ impl Task {
             || self.block_worktree.is_some()
     }
 
+    pub(crate) fn independent_loop(&self) -> bool {
+        matches!(self.isolation, Some(Isolation::Worktree))
+            && self.block().is_some_and(|block| {
+                block.looping.is_some() && block.catch.is_empty() && block.ensure.is_empty()
+            })
+    }
+
     pub fn block(&self) -> Option<&Block> {
         match &self.task {
             TaskKind::Block(block) => Some(block),

@@ -320,17 +320,12 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
         }
     }
     if let crate::plan::ir::inputs::InputDelivery::Observed(names) = &t.inputs
-        && (scope.in_block()
-            || t.over.is_some()
+        && (t.over.is_some()
             || t.isolation.is_none()
             || !matches!(t.task, TaskKind::Command { .. })
             || names.is_empty()
             || names.iter().any(|name| {
-                name == &t.name
-                    || t.depends_on.contains(name)
-                    || scope
-                        .find(name)
-                        .is_none_or(|source| source.stage != Stage::Iteration)
+                name == &t.name || t.depends_on.contains(name) || !scope.observes(name)
             }))
     {
         return Err(PlanError::Input {
