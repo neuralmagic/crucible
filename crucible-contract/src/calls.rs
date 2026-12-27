@@ -1469,7 +1469,19 @@ mod tests {
         };
         assert!(state.status.ended());
         assert!(!CallStatus::Running.ended());
-        assert_eq!(round_trip(&state), state);
+        let legacy = serde_json::to_value(&state).unwrap();
+        assert!(legacy.get("cost_usd").is_none());
+        assert_eq!(serde_json::from_value::<CallState>(legacy).unwrap(), state);
+        for cost in [0.0, 0.25] {
+            let metered = CallState {
+                handle: TargetHandle::Playbook {
+                    run: "child-1".into(),
+                },
+                cost_usd: Some(cost),
+                ..state.clone()
+            };
+            assert_eq!(round_trip(&metered), metered);
+        }
         let view = CallView {
             task: "ship".into(),
             instance: None,

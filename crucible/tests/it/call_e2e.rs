@@ -263,7 +263,11 @@ impl Controller {
                             &mut conn,
                             "200 OK",
                             &CallState {
-                                cost_usd: (version != Some("unmetered")).then_some(0.05),
+                                cost_usd: match version {
+                                    Some("unmetered") => None,
+                                    Some("free-child") => Some(0.0),
+                                    _ => Some(0.05),
+                                },
                                 run_number: None,
                                 links: Vec::new(),
                                 call: CallId(id.to_string()),
@@ -852,6 +856,31 @@ workflow(type = "playbook", tasks = [a,b,c])
         assert_eq!(results(&dir)[name]["cost_usd"], 0.05);
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn zero_spend_releases_the_reservation_but_missing_spend_keeps_it() {
+    for (version, remaining) in [("free-child", 1.0), ("unmetered", 0.6)] {
+        let workflow = r#"
+load("@crucible//calls", "playbook")
+release = playbook("release")
+a = call(name = "a", target = release, params = {"version": "VERSION"}, budget = budget(cost = 0.4))
+b = call(name = "b", target = release, params = {"version": "b"}, depends_on = [a])
+workflow(type = "playbook", tasks = [a, b])
+"#;
+        let dir = pack(
+            &format!("settle-{version}"),
+            &workflow.replace("VERSION", version),
+        );
+        let controller = Controller::start();
+        let out = command(&dir, Some(&controller), false).output().unwrap();
+        assert!(out.status.success(), "{}", describe(&out));
+        let seen = controller.seen.lock().unwrap();
+        assert_eq!(seen.dispatched.len(), 2);
+        assert_eq!(seen.dispatched[1].task, "b");
+        assert_eq!(seen.dispatched[1].budget.unwrap().cost_usd, Some(remaining));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[test]
